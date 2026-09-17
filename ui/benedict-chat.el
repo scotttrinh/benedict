@@ -67,6 +67,8 @@
 (require 'benedict-session)
 (require 'benedict-core)
 (require 'benedict-retry)
+(require 'benedict-project)
+(require 'benedict-workspace)
 (require 'vui)
 (require 'benedict-chat-widgets)
 (require 'benedict-chat-blocks)
@@ -190,7 +192,27 @@ and a full rebuild is both correct and, being user-initiated, rare."
   (vui-mount (vui-component 'benedict-chat-root :handle benedict-chat--handle)
              (buffer-name))
   (dolist (entry (benedict-session-path session))
-    (benedict-chat--append-entry session entry)))
+    (benedict-chat--append-entry session entry))
+  (when-let* ((issues (benedict-session-get session :benedict-recovery-issues)))
+    (vui-stream-append
+     benedict-chat--handle
+     (vui-text
+      (concat "Recovery required:\n"
+              (mapconcat (lambda (issue) (concat "  • " (plist-get issue :message)))
+                         issues "\n") "\n")
+      :face 'warning)))
+  (when-let* ((calls (benedict-session-get session :benedict-unknown-tool-calls)))
+    (vui-stream-append
+     benedict-chat--handle
+     (vui-text
+      (concat "Unknown tool outcomes (not replayed):\n"
+              (mapconcat
+               (lambda (call)
+                 (format "  • %s (%s): %s"
+                         (plist-get call :name) (plist-get call :id)
+                         (plist-get call :reason)))
+               calls "\n") "\n")
+      :face 'warning))))
 
 ;;;; Hook handlers
 
@@ -449,8 +471,44 @@ queues it as steering rather than starting a second run, so this is the
 same command whether the agent is idle or working."
   (interactive (list (read-string "Benedict: ")))
   (let ((session (benedict-chat--session-or-error)))
+    (when-let* ((issues (benedict-session-get session :benedict-recovery-issues)))
+      (user-error "Resolve workspace recovery first: %s"
+                  (mapconcat (lambda (issue) (plist-get issue :message)) issues "; ")))
     (unless (string-empty-p (string-trim text))
       (benedict-session-submit session text))))
+
+;;;###autoload
+(defun benedict-chat-new-project-session (directory model)
+  "Create and display a durable project session for DIRECTORY using MODEL.
+
+Interactively, DIRECTORY defaults to the current project and MODEL is read as
+a provider-prefixed model name.  Return the created workspace."
+  (interactive
+   (list (read-directory-name "Project directory: " default-directory nil t)
+         (read-string "Model (provider/model): ")))
+  (let* ((workspace (benedict-workspace-create :directory directory :model model))
+         (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
+    (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
+    workspace))
+
+;;;###autoload
+(defun benedict-chat-resume-project-session (session-id)
+  "Resume and display stored SESSION-ID without replaying side effects.
+
+Interactively, offer sessions for the current project by recency.  If no
+current project sessions exist, offer every stored workspace.  Return the
+reconstructed workspace."
+  (interactive
+   (let* ((root (ignore-errors (benedict-project-root default-directory)))
+          (summaries (or (and root (benedict-workspace-list root))
+                         (benedict-workspace-list)))
+          (ids (mapcar #'benedict-workspace-summary-session-id summaries)))
+     (unless ids (user-error "No stored Benedict project sessions"))
+     (list (completing-read "Resume session: " ids nil t nil nil (car ids)))))
+  (let* ((workspace (benedict-workspace-resume session-id))
+         (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
+    (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
+    workspace))
 
 ;;;###autoload
 (defun benedict-chat-abort ()

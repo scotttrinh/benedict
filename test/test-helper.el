@@ -53,6 +53,8 @@ Each may only require from itself and the layers before it; see
 (require 'benedict-provider-vercel)
 (require 'benedict-store)
 (require 'benedict-eval)
+(require 'benedict-project)
+(require 'benedict-workspace)
 (require 'benedict-chat-widgets)
 (require 'benedict-chat-blocks)
 (require 'benedict-chat-render)

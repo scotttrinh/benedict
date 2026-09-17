@@ -1811,7 +1811,35 @@ models, hooks, and tools from the current image.  Credentials and executable
 state are never loaded from transcript metadata; closures, pending callbacks,
 process objects, and recorded forms therefore cannot be a resume mechanism.
 
-### 9.3.1 Visible request retry
+### 9.3.1 Project workspace assembly and recovery
+
+`benedict-workspace-create` is the distro's explicit project-session
+constructor.  It resolves an absolute root once through `project.el`, using the
+explicit directory as fallback; attaches and installs the store before the
+first entry; and makes its extension assembly visible at one call site.  Project
+operations bind the captured root as `default-directory` rather than consulting
+the current buffer.
+
+The first entry is a non-context note carrying `:benedict-workspace`, a
+versioned, persistence-safe plist.  Version 1 records the absolute root, the
+provider-prefixed model name, a tool-profile name, named extension settings,
+the system prompt, and reserved parent/child identity fields.  It records no
+closures, credentials, buffers, processes, or forms.  Tool profiles and named
+extension assemblers are registries in the current image.  Resume resolves the
+model and each name afresh, creates a new executable session around the loaded
+transcript, reattaches the existing store, and never evaluates transcript data.
+
+`benedict-workspace-list` reads logs as history metadata and sorts them by log
+recency, optionally filtering by the exact recorded project root.  Resume keeps
+the transcript browsable when a recorded root, model, tool profile, or extension
+is unavailable and returns structured issues whose actions include choosing a
+replacement or browsing history.  Such a session cannot submit until its
+recovery issues are resolved.  Unanswered tool calls are displayed as unknown
+outcomes and are never implicitly dispatched.  The store reader's existing
+partial-final-record rule applies unchanged: every complete record remains
+available and the truncation is reported.
+
+### 9.3.2 Visible request retry
 
 The shipped `benedict-retry` extension observes terminal assistant entries and
 schedules a new run; it does not extend the session state machine.  Its
@@ -2658,7 +2686,7 @@ adapter must never signal" is actually enforced, by wrapping the parser in
 inside a process filter propagates nowhere useful, so without it a parser bug
 leaves the session wedged in `provider-wait` rather than failing visibly.
 
-**D20. Model-stream retries are visible new runs.** *(§4.3, §7.3.1, §9.3.1)*
+**D20. Model-stream retries are visible new runs.** *(§4.3, §7.3.1, §9.3.2)*
 An invisible retry hides a real provider attempt, and after delivered deltas it
 would also append retried content on top of the kernel's accumulator. Therefore
 the shared provider-stream path disables transport retry altogether: every

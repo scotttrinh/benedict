@@ -51,6 +51,8 @@
 (autoload 'benedict-chat-retry "benedict-chat" nil t)
 (autoload 'benedict-chat-next-sibling "benedict-chat" nil t)
 (autoload 'benedict-chat-previous-sibling "benedict-chat" nil t)
+(autoload 'benedict-chat-new-project-session "benedict-chat" nil t)
+(autoload 'benedict-chat-resume-project-session "benedict-chat" nil t)
 
 (provide 'benedict)
 

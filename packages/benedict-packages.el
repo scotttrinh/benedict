@@ -60,6 +60,14 @@
     (benedict-recovery
      :feature benedict-recovery :files ("ext/benedict-recovery.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-project
+     :feature benedict-project :files ("ext/benedict-project.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-workspace
+     :feature benedict-workspace :files ("ext/benedict-workspace.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")
+                (benedict-project "0.1.0") (benedict-recovery "0.1.0")
+                (benedict-store "0.1.0")))
     (benedict-headless
      :feature benedict-headless :files ("ui/benedict-headless.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
@@ -69,12 +77,14 @@
              "ui/benedict-chat-render.el" "ui/benedict-chat.el"
              "ui/benedict-ui.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
-                (benedict-retry "0.1.0") (markdown-mode "2.5") (vui "1.3.0")))
+                (benedict-project "0.1.0") (benedict-retry "0.1.0")
+                (benedict-workspace "0.1.0") (markdown-mode "2.5") (vui "1.3.0")))
     (benedict-distro
      :feature benedict-distro :files ("distro/benedict-distro.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
                 (benedict-eval "0.1.0") (benedict-recovery "0.1.0")
                 (benedict-retry "0.1.0") (benedict-store "0.1.0")
+                (benedict-workspace "0.1.0")
                 (benedict-ui "0.1.0") (benedict-headless "0.1.0"))))
   "Ordered manifest for the independently installable Benedict packages.")
 
