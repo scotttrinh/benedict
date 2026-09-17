@@ -53,6 +53,7 @@
 (autoload 'benedict-chat-previous-sibling "benedict-chat" nil t)
 (autoload 'benedict-chat-new-project-session "benedict-chat" nil t)
 (autoload 'benedict-chat-resume-project-session "benedict-chat" nil t)
+(autoload 'benedict-chat-repair-workspace "benedict-chat" nil t)
 
 (provide 'benedict)
 

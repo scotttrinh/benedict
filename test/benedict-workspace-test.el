@@ -155,8 +155,14 @@
                 (should-not (benedict-workspace-ready-p resumed))
                 (let ((benedict-workspace-tool-profiles
                        '((replacement . benedict-workspace--all-tools))))
-                  (benedict-workspace-repair
-                   resumed :root new-root :tool-profile 'replacement :extensions nil))
+                  (let ((buffer (benedict-chat-for-session
+                                 (benedict-workspace-session resumed))))
+                    (unwind-protect
+                        (with-current-buffer buffer
+                          (benedict-chat-repair-workspace
+                           new-root nil 'replacement t))
+                      (benedict-chat-detach (benedict-workspace-session resumed))
+                      (kill-buffer buffer))))
                 (should (benedict-workspace-ready-p resumed))
                 (should (equal (plist-get
                                 (benedict-workspace-configuration-for-session
@@ -166,7 +172,13 @@
                 (benedict-test-with-manual-defer
                   (benedict-session-submit (benedict-workspace-session resumed) "go")
                   (benedict-test-drain))
-                (should (= (length (benedict-provider-fake-requests script)) 1))))
+                (should (= (length (benedict-provider-fake-requests script)) 1))
+                (let ((again (benedict-workspace-resume id)))
+                  (should (equal (benedict-workspace-root again)
+                                 (file-name-as-directory new-root)))
+                  (should (eq (plist-get (benedict-workspace-configuration again)
+                                         :tool-profile)
+                              'replacement)))))
           (when (file-directory-p old-root) (delete-directory old-root t))
           (delete-directory new-root t))))))
 
@@ -189,20 +201,103 @@
                            (setq tool-cwd default-directory)
                            (benedict-tool-result :content "ok"))))
               (let* ((workspace (benedict-workspace-create :directory root :model model))
-                     (session (benedict-workspace-session workspace)))
-                (benedict-session-add-hook
-                 session 'benedict-request-prepare-functions
-                 (lambda (request next _fail)
-                   (setq provider-cwd default-directory)
-                   (funcall next request)))
-                (let ((default-directory ambient))
-                  (benedict-test-with-manual-defer
-                    (benedict-session-submit session "go")
-                    (benedict-test-drain)))
+                     (session (benedict-workspace-session workspace))
+                     (original (symbol-function 'benedict-provider-stream)))
+                (cl-letf (((symbol-function 'benedict-provider-stream)
+                           (lambda (used-model request handler)
+                             (setq provider-cwd default-directory)
+                             (funcall original used-model request handler))))
+                  (let ((default-directory ambient))
+                    (benedict-test-with-manual-defer
+                      (benedict-session-submit session "go")
+                      (benedict-test-drain))))
                 (should (equal provider-cwd (file-name-as-directory root)))
                 (should (equal tool-cwd (file-name-as-directory root)))))
           (delete-directory root t)
           (delete-directory ambient t))))))
+
+(ert-deftest benedict-workspace-root-wrappers-enclose-async-resumption ()
+  "Resumed outer filters still reach provider and handler inside the root."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-root-" t))
+             (ambient (make-temp-file "benedict-project-ambient-" t))
+             held-prepare held-dispatch provider-cwd tool-cwd
+             (script (benedict-provider-fake-script
+                      '(((:tool-call async-cwd nil)) ((:text "done")))))
+             (model (benedict-provider-fake-model script)))
+        (unwind-protect
+            (progn
+              (benedict-tool-register
+               (benedict-tool-create
+                :id 'async-cwd :description "Observe cwd." :parameters nil :sync t
+                :handler (lambda (_invocation)
+                           (setq tool-cwd default-directory)
+                           (benedict-tool-result :content "ok"))))
+              (let* ((workspace (benedict-workspace-create :directory root :model model))
+                     (session (benedict-workspace-session workspace))
+                     (original (symbol-function 'benedict-provider-stream)))
+                (benedict-session-add-hook
+                 session 'benedict-request-prepare-functions
+                 (lambda (request next _fail)
+                   (setq held-prepare (lambda () (funcall next request)))) -50)
+                (benedict-session-add-hook
+                 session 'benedict-tool-dispatch-functions
+                 (lambda (invocation next)
+                   (setq held-dispatch (lambda () (funcall next invocation)))) -50)
+                (cl-letf (((symbol-function 'benedict-provider-stream)
+                           (lambda (used-model request handler)
+                             (setq provider-cwd default-directory)
+                             (funcall original used-model request handler))))
+                  (let ((default-directory ambient))
+                    (benedict-test-with-manual-defer
+                      (benedict-session-submit session "go")
+                      (benedict-test-run-until (lambda () held-prepare))
+                      (funcall held-prepare)
+                      (benedict-test-run-until (lambda () held-dispatch))
+                      (funcall held-dispatch)
+                      (benedict-test-drain))))
+                (should (equal provider-cwd (file-name-as-directory root)))
+                (should (equal tool-cwd (file-name-as-directory root)))))
+          (delete-directory root t)
+          (delete-directory ambient t))))))
+
+(ert-deftest benedict-workspace-resume-reports-profile-with-unregistered-tool ()
+  "A still-registered profile cannot smuggle a missing tool into execution."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (benedict-workspace-tool-profiles '((selected . ignored)))
+             (tool (benedict-tool-create :id 'vanishing :description "Gone."
+                                         :parameters nil :sync t
+                                         :handler (lambda (_) nil))))
+        (unwind-protect
+            (progn
+              (benedict-workspace-register-tool-profile 'selected
+                                                        (lambda () '(vanishing)))
+              (benedict-tool-register tool)
+              (let* ((created (benedict-workspace-create
+                               :directory root :model model :tool-profile 'selected))
+                     (id (benedict-session-id (benedict-workspace-session created))))
+                (benedict-tool-unregister 'vanishing)
+                (let ((resumed (benedict-workspace-resume id)))
+                  (should (eq (plist-get (car (benedict-workspace-issues resumed)) :kind)
+                              'tools))
+                  (should-not (benedict-session-tool-list
+                               (benedict-workspace-session resumed))))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-list-skips-malformed-configuration ()
+  "Session browsing excludes workspace notes that fail version validation."
+  (benedict-test-with-store-dir store-dir
+    (let* ((session (benedict-session-create :id "malformed-workspace"))
+           (store (benedict-store-open (benedict-session-id session))))
+      (benedict-store-install)
+      (benedict-store-attach session store)
+      (benedict-session-note session "bad"
+                             '(:benedict-workspace (:version 1 :root relative)))
+      (should-not (benedict-workspace-list)))))
 
 (ert-deftest benedict-workspace-rejects-executable-extension-settings ()
   "Malformed durable data is rejected before an assembler can observe it."

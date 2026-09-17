@@ -198,7 +198,11 @@ and a full rebuild is both correct and, being user-initiated, rare."
      benedict-chat--handle
      (vui-text
       (concat "Recovery required:\n"
-              (mapconcat (lambda (issue) (concat "  • " (plist-get issue :message)))
+              (mapconcat (lambda (issue)
+                           (format "  • %s  [actions: %s; run M-x benedict-chat-repair-workspace]"
+                                   (plist-get issue :message)
+                                   (mapconcat #'symbol-name
+                                              (plist-get issue :actions) ", ")))
                          issues "\n") "\n")
       :face 'warning)))
   (when-let* ((calls (benedict-session-get session :benedict-unknown-tool-calls)))
@@ -508,6 +512,46 @@ reconstructed workspace."
   (let* ((workspace (benedict-workspace-resume session-id))
          (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
     (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
+    workspace))
+
+;;;###autoload
+(defun benedict-chat-repair-workspace (root model tool-profile disable-extensions)
+  "Repair the current chat workspace and redraw its recovery state.
+
+ROOT, MODEL, and TOOL-PROFILE replace recorded values when non-nil.
+DISABLE-EXTENSIONS replaces the extension list with nil.  Interactively,
+prompt only for recovery categories currently present.  Signal `user-error'
+outside a recoverable workspace chat buffer."
+  (interactive
+   (let* ((session (benedict-chat--session-or-error))
+          (workspace (benedict-session-get session :benedict-workspace))
+          (kinds (mapcar (lambda (issue) (plist-get issue :kind))
+                         (and workspace (benedict-workspace-issues workspace)))))
+     (unless workspace (user-error "This chat has no project workspace"))
+     (list (when (memq 'root kinds)
+             (read-directory-name "Replacement project root: "))
+           (when (memq 'model kinds)
+             (read-string "Replacement model (provider/model): "))
+           (when (memq 'tools kinds)
+             (intern (completing-read
+                      "Replacement tool profile: "
+                      (mapcar (lambda (entry) (symbol-name (car entry)))
+                              benedict-workspace-tool-profiles)
+                      nil t)))
+           (and (memq 'extension kinds)
+                (y-or-n-p "Disable unavailable extensions? ")))))
+  (let* ((session (benedict-chat--session-or-error))
+         (workspace (benedict-session-get session :benedict-workspace))
+         replacements)
+    (unless workspace (user-error "This chat has no project workspace"))
+    (when root (setq replacements (append replacements (list :root root))))
+    (when model (setq replacements (append replacements (list :model model))))
+    (when tool-profile
+      (setq replacements (append replacements (list :tool-profile tool-profile))))
+    (when disable-extensions
+      (setq replacements (append replacements (list :extensions nil))))
+    (apply #'benedict-workspace-repair workspace replacements)
+    (benedict-chat-revert)
     workspace))
 
 ;;;###autoload

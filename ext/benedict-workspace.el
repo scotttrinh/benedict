@@ -69,14 +69,16 @@ Each function receives SESSION, absolute ROOT, and persistence-safe SETTINGS.")
   (mapcar #'benedict-tool-id (benedict-tool-list)))
 
 (defun benedict-workspace-register-tool-profile (name resolver)
-  "Register RESOLVER under durable tool profile NAME and return NAME."
+  "Register RESOLVER under durable tool profile NAME and return NAME.
+Signal `benedict-workspace-error' when NAME or RESOLVER is invalid."
   (unless (and (symbolp name) (functionp resolver))
     (signal 'benedict-workspace-error (list "Invalid tool profile" name resolver)))
   (setf (alist-get name benedict-workspace-tool-profiles nil nil #'eq) resolver)
   name)
 
 (defun benedict-workspace-register-extension (name assembler)
-  "Register ASSEMBLER under durable extension NAME and return NAME."
+  "Register ASSEMBLER under durable extension NAME and return NAME.
+Signal `benedict-workspace-error' when NAME or ASSEMBLER is invalid."
   (unless (and (symbolp name) (functionp assembler))
     (signal 'benedict-workspace-error (list "Invalid extension assembler" name assembler)))
   (setf (alist-get name benedict-workspace-extension-assemblers nil nil #'eq) assembler)
@@ -184,7 +186,7 @@ processes, windows, overlays, and hash tables are not durable configuration."
     (if-let* ((resolver (alist-get (plist-get config :tool-profile)
                                    benedict-workspace-tool-profiles nil nil #'eq)))
         (condition-case error
-            (setq tools (funcall resolver))
+            (setq tools (benedict-tool-resolve (funcall resolver)))
           (error
            (push (benedict-workspace--issue
                   'tools (plist-get config :tool-profile)
@@ -247,10 +249,11 @@ processes, windows, overlays, and hash tables are not durable configuration."
   (benedict-session-put session :benedict-project-root root)
   (benedict-session-put session :benedict-recovery-issues issues)
   (benedict-session-put session :benedict-unknown-tool-calls unknown)
+  (benedict-session-put session :benedict-workspace nil)
   (benedict-session-add-hook session 'benedict-request-prepare-functions
-                             #'benedict-workspace--prepare-request -100)
+                             #'benedict-workspace--prepare-request 100)
   (benedict-session-add-hook session 'benedict-tool-dispatch-functions
-                             #'benedict-workspace--dispatch-in-root -100)
+                             #'benedict-workspace--dispatch-in-root 100)
   session)
 
 (cl-defun benedict-workspace-create (&key directory model (tool-profile 'all)
@@ -284,9 +287,11 @@ configuration note, which is the session's first entry.  Signal
       (setq issues (benedict-workspace--assemble-extensions session config nil))
       (when issues (signal 'benedict-workspace-error issues))
       (benedict-workspace--attach-runtime session root nil nil)
-      (benedict-workspace--make :session session :root root
-                                :configuration config :issues nil
-                                :unknown-tool-calls nil))))
+      (let ((workspace (benedict-workspace--make
+                        :session session :root root :configuration config
+                        :issues nil :unknown-tool-calls nil)))
+        (benedict-session-put session :benedict-workspace workspace)
+        workspace))))
 
 (cl-defun benedict-workspace-resume (session-id &key directory)
   "Reconstruct SESSION-ID from its log and return a workspace.
@@ -294,7 +299,9 @@ configuration note, which is the session's first entry.  Signal
 DIRECTORY selects the store directory, not the recorded project root.  Missing
 roots, models, profiles, and extensions become actionable issues; the returned
 session remains usable for browsing.  Recorded forms are never evaluated and
-unknown tool calls are reported without replay."
+unknown tool calls are reported without replay.  Signal
+`benedict-workspace-config-error' when no supported configuration exists, and
+propagate store conditions for an unreadable log."
   (let* ((transcript (benedict-store-load session-id :directory directory))
          (probe (benedict-session-create :transcript transcript))
          (config (benedict-workspace--validate-config
@@ -321,12 +328,14 @@ unknown tool calls are reported without replay."
     (let ((unknown (benedict-recovery-unknown-tool-calls session)))
       (setq issues (nreverse issues))
       (benedict-workspace--attach-runtime session root issues unknown)
-      (benedict-workspace--make :session session :root root :configuration config
-                                :issues issues
-                                :unknown-tool-calls unknown))))
+      (let ((workspace (benedict-workspace--make
+                        :session session :root root :configuration config
+                        :issues issues :unknown-tool-calls unknown)))
+        (benedict-session-put session :benedict-workspace workspace)
+        workspace))))
 
 (defun benedict-workspace-repair (workspace &rest replacements)
-  "Repair WORKSPACE with durable REPLACEMENTS and return WORKSPACE.
+  "Mutate WORKSPACE using durable REPLACEMENTS and return WORKSPACE.
 
 REPLACEMENTS is a plist accepting `:root', `:model', `:tool-profile', and
 `:extensions'.  Omitted fields keep their recorded values; supplying an empty
@@ -372,6 +381,7 @@ not successful."
             (benedict-workspace-issues workspace) nil)
       (benedict-workspace--attach-runtime
        session root nil (benedict-workspace-unknown-tool-calls workspace))
+      (benedict-session-put session :benedict-workspace workspace)
       workspace)))
 
 (defun benedict-workspace-ready-p (workspace)
@@ -393,7 +403,10 @@ logs are skipped so one damaged history does not hide the rest."
       (condition-case nil
           (let* ((transcript (benedict-store-load-file file))
                  (session (benedict-session-create :transcript transcript))
-                 (config (benedict-workspace-configuration-for-session session))
+                 (config (when-let* ((candidate
+                                      (benedict-workspace-configuration-for-session
+                                       session)))
+                           (benedict-workspace--validate-config candidate)))
                  (configured-root (and config (plist-get config :root))))
             (when (and config (or (null wanted) (equal wanted configured-root)))
               (push (benedict-workspace-summary--make

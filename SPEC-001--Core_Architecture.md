@@ -1828,6 +1828,9 @@ closures, credentials, buffers, processes, or forms.  Tool profiles and named
 extension assemblers are registries in the current image.  Resume resolves the
 model and each name afresh, creates a new executable session around the loaded
 transcript, reattaches the existing store, and never evaluates transcript data.
+Resolving a tool profile also resolves every returned tool spec against the
+current registry; a profile naming a removed tool becomes a tools recovery
+issue rather than an executable selection.
 Before either writing or reconstructing configuration, the workspace validates
 the complete record, including extension names, inert extension data, prompt,
 and identity fields.  Function values and image-local objects such as buffers,
@@ -1845,6 +1848,8 @@ provider or tool dispatch.  `benedict-workspace-repair` replaces selected
 root/model/tool-profile/extension data, validates and resolves the whole
 candidate, runs named assemblers only after successful resolution, and then
 persists a new configuration note on the active branch before lifting the gate.
+The chat recovery command exposes that operation for the current workspace,
+including replacement values and disabling unavailable extensions.
 Unanswered tool calls are displayed as unknown
 outcomes and are never implicitly dispatched.  The store reader's existing
 partial-final-record rule applies unchanged: every complete record remains
@@ -1852,9 +1857,10 @@ available and the truncation is reported.
 
 Workspace request preparation, provider dispatch, tool handler entry, and
 extension assembly dynamically bind the captured absolute root as
-`default-directory`.  The binding is established by session-local preparation
-and dispatch hooks, so changing the selected buffer or its directory cannot
-retarget an operation.  Callbacks that initiate later project operations must
+`default-directory`.  Final-depth session-local preparation and dispatch hooks
+place the binding directly around provider and handler entry, so an earlier
+asynchronous filter may resume from any ambient buffer without retargeting the
+operation.  Callbacks that initiate later project operations must
 capture and bind the root again, as with other dynamic execution context.
 
 ### 9.3.2 Visible request retry
