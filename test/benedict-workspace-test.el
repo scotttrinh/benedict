@@ -143,7 +143,8 @@
     (benedict-test-with-store-dir store-dir
       (let* ((old-root (make-temp-file "benedict-project-old-" t))
              (new-root (make-temp-file "benedict-project-new-" t))
-             (script (benedict-provider-fake-script '(((:text "repaired")))))
+             (script (benedict-provider-fake-script
+                      '(((:text "repaired")) ((:text "again")))))
              (model (benedict-provider-fake-model script))
              (workspace (benedict-workspace-create :directory old-root :model model))
              (id (benedict-session-id (benedict-workspace-session workspace))))
@@ -162,23 +163,24 @@
                           (benedict-chat-repair-workspace
                            new-root nil 'replacement t))
                       (benedict-chat-detach (benedict-workspace-session resumed))
-                      (kill-buffer buffer))))
-                (should (benedict-workspace-ready-p resumed))
-                (should (equal (plist-get
-                                (benedict-workspace-configuration-for-session
-                                 (benedict-workspace-session resumed))
-                                :tool-profile)
-                               'replacement))
-                (benedict-test-with-manual-defer
-                  (benedict-session-submit (benedict-workspace-session resumed) "go")
-                  (benedict-test-drain))
-                (should (= (length (benedict-provider-fake-requests script)) 1))
-                (let ((again (benedict-workspace-resume id)))
-                  (should (equal (benedict-workspace-root again)
-                                 (file-name-as-directory new-root)))
-                  (should (eq (plist-get (benedict-workspace-configuration again)
-                                         :tool-profile)
-                              'replacement)))))
+                      (kill-buffer buffer)))
+                  (should (benedict-workspace-ready-p resumed))
+                  (should (equal (plist-get
+                                  (benedict-workspace-configuration-for-session
+                                   (benedict-workspace-session resumed))
+                                  :tool-profile)
+                                 'replacement))
+                  (benedict-test-with-manual-defer
+                    (benedict-session-submit (benedict-workspace-session resumed) "go")
+                    (benedict-test-drain))
+                  (let ((again (benedict-workspace-resume id)))
+                    (should (benedict-workspace-ready-p again))
+                    (should (equal (benedict-workspace-root again)
+                                   (file-name-as-directory new-root)))
+                    (benedict-test-with-manual-defer
+                      (benedict-session-submit (benedict-workspace-session again) "more")
+                      (benedict-test-drain))
+                    (should (= (length (benedict-provider-fake-requests script)) 2))))))
           (when (file-directory-p old-root) (delete-directory old-root t))
           (delete-directory new-root t))))))
 
@@ -298,6 +300,90 @@
       (benedict-session-note session "bad"
                              '(:benedict-workspace (:version 1 :root relative)))
       (should-not (benedict-workspace-list)))))
+
+(ert-deftest benedict-workspace-collects-root-and-extension-issues-together ()
+  "Compound recovery exposes every choice before invoking any assembler."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (called nil)
+             (benedict-workspace-extension-assemblers nil))
+        (benedict-workspace-register-extension 'present
+                                               (lambda (&rest _) (setq called t)))
+        (let* ((created (benedict-workspace-create
+                         :directory root :model model
+                         :extensions '((present . nil))))
+               (id (benedict-session-id (benedict-workspace-session created))))
+          (delete-directory root t)
+          (setq benedict-workspace-extension-assemblers nil called nil)
+          (let ((resumed (benedict-workspace-resume id)))
+            (should (equal (sort (mapcar (lambda (issue) (plist-get issue :kind))
+                                        (benedict-workspace-issues resumed))
+                                 (lambda (a b) (string< (symbol-name a) (symbol-name b))))
+                           '(extension root)))
+            (should-not called)))))))
+
+(ert-deftest benedict-workspace-missing-extension-prevents-partial-attachment ()
+  "A missing peer preflight stops available extensions before repair to none."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (attached 0)
+             (benedict-workspace-extension-assemblers nil))
+        (unwind-protect
+            (progn
+              ;; Create with both names present, then remove one before resume.
+              (benedict-workspace-register-extension
+               'available (lambda (session _root _settings)
+                            (cl-incf attached)
+                            (benedict-session-put session :attached t)))
+              (benedict-workspace-register-extension 'missing (lambda (&rest _)))
+              (let* ((created (benedict-workspace-create
+                               :directory root :model model
+                               :extensions '((available . nil) (missing . nil))))
+                     (id (benedict-session-id (benedict-workspace-session created))))
+                (setq attached 0)
+                (setf (alist-get 'missing benedict-workspace-extension-assemblers
+                                 nil 'remove #'eq) nil)
+                (let ((resumed (benedict-workspace-resume id)))
+                  (should-not (benedict-session-get
+                               (benedict-workspace-session resumed) :attached))
+                  (should (zerop attached))
+                  (benedict-workspace-repair resumed :extensions nil)
+                  (should (benedict-workspace-ready-p resumed))
+                  (should (zerop attached)))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-assembler-failure-rolls-back-earlier-attachment ()
+  "A later assembler failure restores session state and calls prior cleanup."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (cleaned 0)
+             (benedict-workspace-extension-assemblers nil)
+             (workspace (benedict-workspace-create :directory root :model model))
+             (session (benedict-workspace-session workspace)))
+        (unwind-protect
+            (progn
+              (benedict-workspace-register-extension
+               'first
+               (lambda (target _root _settings)
+                 (benedict-session-put target :partial t))
+               (lambda (&rest _) (cl-incf cleaned)))
+              (benedict-workspace-register-extension
+               'second (lambda (&rest _) (error "attach failed")))
+              (should-error
+               (benedict-workspace-repair
+                workspace :extensions '((first . nil) (second . nil)))
+               :type 'benedict-workspace-error)
+              (should-not (benedict-session-get session :partial))
+              (should (= cleaned 1))
+              (should-not (plist-get (benedict-workspace-configuration workspace)
+                                     :extensions)))
+          (delete-directory root t))))))
 
 (ert-deftest benedict-workspace-rejects-executable-extension-settings ()
   "Malformed durable data is rejected before an assembler can observe it."

@@ -43,8 +43,13 @@
 Each function receives no arguments and returns tool ids or tool objects.")
 
 (defvar benedict-workspace-extension-assemblers nil
-  "Alist mapping durable extension names to assembler functions.
-Each function receives SESSION, absolute ROOT, and persistence-safe SETTINGS.")
+  "Alist mapping durable extension names to attachment descriptors.")
+
+(cl-defstruct (benedict-workspace-extension
+               (:constructor benedict-workspace-extension--create) (:copier nil))
+  "Current-image operations for one durable extension name."
+  (attach nil :documentation "Function of SESSION, ROOT, and SETTINGS.")
+  (detach nil :documentation "Optional rollback function of SESSION, ROOT, and SETTINGS."))
 
 (cl-defstruct (benedict-workspace (:constructor benedict-workspace--make)
                                   (:copier nil))
@@ -76,12 +81,18 @@ Signal `benedict-workspace-error' when NAME or RESOLVER is invalid."
   (setf (alist-get name benedict-workspace-tool-profiles nil nil #'eq) resolver)
   name)
 
-(defun benedict-workspace-register-extension (name assembler)
-  "Register ASSEMBLER under durable extension NAME and return NAME.
-Signal `benedict-workspace-error' when NAME or ASSEMBLER is invalid."
-  (unless (and (symbolp name) (functionp assembler))
-    (signal 'benedict-workspace-error (list "Invalid extension assembler" name assembler)))
-  (setf (alist-get name benedict-workspace-extension-assemblers nil nil #'eq) assembler)
+(defun benedict-workspace-register-extension (name assembler &optional cleanup)
+  "Register ASSEMBLER and optional CLEANUP under extension NAME.
+ASSEMBLER and CLEANUP receive SESSION, ROOT, and durable SETTINGS.  CLEANUP
+must undo ASSEMBLER's external attachments when later assembly fails.  Session
+hooks and properties are rolled back by the workspace itself.  Return NAME.
+Signal `benedict-workspace-error' when an argument is invalid."
+  (unless (and (symbolp name) (functionp assembler)
+               (or (null cleanup) (functionp cleanup)))
+    (signal 'benedict-workspace-error
+            (list "Invalid extension registration" name assembler cleanup)))
+  (setf (alist-get name benedict-workspace-extension-assemblers nil nil #'eq)
+        (benedict-workspace-extension--create :attach assembler :detach cleanup))
   name)
 
 (defun benedict-workspace--model-spec (model)
@@ -199,30 +210,54 @@ processes, windows, overlays, and hash tables are not durable configuration."
              (format "Tool profile %s is not registered" (plist-get config :tool-profile))
              'choose-tool-profile 'browse-history)
             issues))
+    (dolist (extension (plist-get config :extensions))
+      (unless (benedict-workspace-extension-p
+               (alist-get (car extension) benedict-workspace-extension-assemblers
+                          nil nil #'eq))
+        (push (benedict-workspace--issue
+               'extension (car extension)
+               (format "Extension %s is not registered" (car extension))
+               'disable-extension 'replace-extension 'browse-history)
+              issues)))
     (list model tools (nreverse issues))))
 
 (defun benedict-workspace--assemble-extensions (session config issues)
   "Attach CONFIG's named extensions to SESSION and return updated ISSUES."
-  (dolist (extension (plist-get config :extensions) issues)
-    (let* ((name (car-safe extension))
-           (settings (cdr-safe extension))
-           (assembler (alist-get name benedict-workspace-extension-assemblers
-                                 nil nil #'eq)))
-      (if assembler
+  (let ((saved-hooks (copy-tree (benedict-session-hooks session)))
+        (saved-properties (copy-tree (benedict-session-properties session)))
+        attached failure)
+    (catch 'failed
+      (dolist (extension (plist-get config :extensions))
+        (let* ((name (car extension))
+               (settings (cdr extension))
+               (descriptor (alist-get name benedict-workspace-extension-assemblers
+                                      nil nil #'eq)))
           (condition-case error
               (benedict-project-with-root (plist-get config :root)
-                (funcall assembler session (plist-get config :root) settings))
+                (funcall (benedict-workspace-extension-attach descriptor)
+                         session (plist-get config :root) settings)
+                (push extension attached))
             (error
-             (push (benedict-workspace--issue
-                    'extension name
-                    (format "Extension %s could not attach: %s"
-                            name (error-message-string error))
-                    'disable-extension 'browse-history)
-                   issues)))
-        (push (benedict-workspace--issue
-               'extension name (format "Extension %s is not registered" name)
-               'disable-extension 'browse-history)
-              issues)))))
+             (setq failure (cons name error))
+             (throw 'failed nil))))))
+    (when failure
+      (dolist (extension attached)
+        (when-let* ((descriptor
+                     (alist-get (car extension) benedict-workspace-extension-assemblers
+                                nil nil #'eq))
+                    (cleanup (benedict-workspace-extension-detach descriptor)))
+          (ignore-errors
+            (benedict-project-with-root (plist-get config :root)
+              (funcall cleanup session (plist-get config :root) (cdr extension))))))
+      (setf (benedict-session-hooks session) saved-hooks
+            (benedict-session-properties session) saved-properties)
+      (push (benedict-workspace--issue
+             'extension (car failure)
+             (format "Extension %s could not attach: %s"
+                     (car failure) (error-message-string (cdr failure)))
+             'disable-extension 'replace-extension 'browse-history)
+            issues))
+    issues))
 
 (defun benedict-workspace--prepare-request (request next fail)
   "Gate and root-bind workspace REQUEST before calling NEXT or FAIL."

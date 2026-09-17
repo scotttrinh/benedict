@@ -1828,6 +1828,11 @@ closures, credentials, buffers, processes, or forms.  Tool profiles and named
 extension assemblers are registries in the current image.  Resume resolves the
 model and each name afresh, creates a new executable session around the loaded
 transcript, reattaches the existing store, and never evaluates transcript data.
+Extension name resolution is a side-effect-free preflight across the complete
+configuration.  Assembly begins only when root, model, tools, and every
+extension resolve.  If an assembler fails, the workspace restores session
+hooks and properties and invokes cleanup registered by earlier assemblers, so
+partial attachments do not become the runtime represented by durable config.
 Resolving a tool profile also resolves every returned tool spec against the
 current registry; a profile naming a removed tool becomes a tools recovery
 issue rather than an executable selection.
