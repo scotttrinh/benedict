@@ -549,7 +549,16 @@ outside a recoverable workspace chat buffer."
     (when tool-profile
       (setq replacements (append replacements (list :tool-profile tool-profile))))
     (when disable-extensions
-      (setq replacements (append replacements (list :extensions nil))))
+      (let* ((missing (mapcar (lambda (issue) (plist-get issue :value))
+                              (seq-filter
+                               (lambda (issue)
+                                 (eq (plist-get issue :kind) 'extension))
+                               (benedict-workspace-issues workspace))))
+             (kept (seq-remove
+                    (lambda (extension) (memq (car extension) missing))
+                    (plist-get (benedict-workspace-configuration workspace)
+                               :extensions))))
+        (setq replacements (append replacements (list :extensions kept)))))
     (apply #'benedict-workspace-repair workspace replacements)
     (benedict-chat-revert)
     workspace))

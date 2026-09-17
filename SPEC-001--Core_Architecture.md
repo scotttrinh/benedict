@@ -1840,7 +1840,8 @@ Before either writing or reconstructing configuration, the workspace validates
 the complete record, including extension names, inert extension data, prompt,
 and identity fields.  Function values and image-local objects such as buffers,
 markers, processes, windows, overlays, and hash tables are invalid and never
-reach an assembler.
+reach an assembler.  Strings carrying text properties are likewise rejected;
+their visible text cannot conceal image-local property values in the log.
 
 `benedict-workspace-list` reads logs as history metadata and sorts them by log
 recency, optionally filtering by the exact recorded project root.  Resume keeps
@@ -1853,8 +1854,12 @@ provider or tool dispatch.  `benedict-workspace-repair` replaces selected
 root/model/tool-profile/extension data, validates and resolves the whole
 candidate, runs named assemblers only after successful resolution, and then
 persists a new configuration note on the active branch before lifting the gate.
+Candidate model, tools, prompt, root, hooks, and properties form one
+transaction.  Assembly or persistence failure cleans candidate attachments,
+restores the old runtime and active head, and leaves recovery gating unchanged.
 The chat recovery command exposes that operation for the current workspace,
-including replacement values and disabling unavailable extensions.
+including replacement values and disabling only the extension names reported
+unavailable while retaining valid configured extensions.
 Unanswered tool calls are displayed as unknown
 outcomes and are never implicitly dispatched.  The store reader's existing
 partial-final-record rule applies unchanged: every complete record remains

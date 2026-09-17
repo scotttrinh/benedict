@@ -351,9 +351,64 @@
                   (should-not (benedict-session-get
                                (benedict-workspace-session resumed) :attached))
                   (should (zerop attached))
-                  (benedict-workspace-repair resumed :extensions nil)
+                  (let ((buffer (benedict-chat-for-session
+                                 (benedict-workspace-session resumed))))
+                    (unwind-protect
+                        (with-current-buffer buffer
+                          (benedict-chat-repair-workspace nil nil nil t))
+                      (benedict-chat-detach (benedict-workspace-session resumed))
+                      (kill-buffer buffer)))
                   (should (benedict-workspace-ready-p resumed))
-                  (should (zerop attached)))))
+                  (should (= attached 1))
+                  (should (equal (mapcar #'car
+                                         (plist-get
+                                          (benedict-workspace-configuration resumed)
+                                          :extensions))
+                                 '(available))))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-rejects-propertized-durable-strings ()
+  "Hidden image-local text properties cannot enter a resumable config."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (unsafe (propertize "prompt" 'buffer (current-buffer))))
+        (unwind-protect
+            (should-error (benedict-workspace-create
+                           :directory root :model model :system-prompt unsafe)
+                          :type 'benedict-workspace-config-error)
+          (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-persistence-failure-rolls-back-repair ()
+  "A failed config-note write cleans candidate attachments and restores state."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (workspace (benedict-workspace-create :directory root :model model))
+             (session (benedict-workspace-session workspace))
+             (old-head (benedict-session-head session))
+             (cleaned 0)
+             (benedict-workspace-extension-assemblers nil))
+        (unwind-protect
+            (progn
+              (benedict-workspace-register-extension
+               'candidate
+               (lambda (target _root _settings)
+                 (benedict-session-put target :candidate-attached t))
+               (lambda (&rest _) (cl-incf cleaned)))
+              (cl-letf (((symbol-function 'benedict-store-append)
+                         (lambda (&rest _) (error "disk failed"))))
+                (should-error
+                 (benedict-workspace-repair
+                  workspace :extensions '((candidate . nil)))))
+              (should (= cleaned 1))
+              (should-not (benedict-session-get session :candidate-attached))
+              (should (equal (benedict-session-head session) old-head))
+              (should-not (plist-get (benedict-workspace-configuration workspace)
+                                     :extensions))
+              (should (benedict-workspace-ready-p workspace)))
           (delete-directory root t))))))
 
 (ert-deftest benedict-workspace-assembler-failure-rolls-back-earlier-attachment ()
