@@ -1828,16 +1828,34 @@ closures, credentials, buffers, processes, or forms.  Tool profiles and named
 extension assemblers are registries in the current image.  Resume resolves the
 model and each name afresh, creates a new executable session around the loaded
 transcript, reattaches the existing store, and never evaluates transcript data.
+Before either writing or reconstructing configuration, the workspace validates
+the complete record, including extension names, inert extension data, prompt,
+and identity fields.  Function values and image-local objects such as buffers,
+markers, processes, windows, overlays, and hash tables are invalid and never
+reach an assembler.
 
 `benedict-workspace-list` reads logs as history metadata and sorts them by log
 recency, optionally filtering by the exact recorded project root.  Resume keeps
 the transcript browsable when a recorded root, model, tool profile, or extension
 is unavailable and returns structured issues whose actions include choosing a
 replacement or browsing history.  Such a session cannot submit until its
-recovery issues are resolved.  Unanswered tool calls are displayed as unknown
+recovery issues are resolved.  The gate is a session-local request preparation
+hook, so direct, headless, retry, and frontend submissions all stop before
+provider or tool dispatch.  `benedict-workspace-repair` replaces selected
+root/model/tool-profile/extension data, validates and resolves the whole
+candidate, runs named assemblers only after successful resolution, and then
+persists a new configuration note on the active branch before lifting the gate.
+Unanswered tool calls are displayed as unknown
 outcomes and are never implicitly dispatched.  The store reader's existing
 partial-final-record rule applies unchanged: every complete record remains
 available and the truncation is reported.
+
+Workspace request preparation, provider dispatch, tool handler entry, and
+extension assembly dynamically bind the captured absolute root as
+`default-directory`.  The binding is established by session-local preparation
+and dispatch hooks, so changing the selected buffer or its directory cannot
+retarget an operation.  Callbacks that initiate later project operations must
+capture and bind the root again, as with other dynamic execution context.
 
 ### 9.3.2 Visible request retry
 

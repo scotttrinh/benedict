@@ -15,6 +15,7 @@
 
 (require 'cl-lib)
 (require 'seq)
+(require 'subr-x)
 (require 'benedict-core)
 (require 'benedict-provider)
 (require 'benedict-tool)
@@ -25,9 +26,16 @@
 (define-error 'benedict-workspace-error "Benedict workspace error" 'benedict-error)
 (define-error 'benedict-workspace-config-error
   "Invalid Benedict workspace configuration" 'benedict-workspace-error)
+(define-error 'benedict-workspace-recovery-required
+  "Benedict workspace recovery is required" 'benedict-workspace-error)
 
 (defconst benedict-workspace-config-version 1
   "Current durable workspace configuration version.")
+
+(defconst benedict-workspace--config-keys
+  '(:version :root :model :tool-profile :extensions :system-prompt
+    :parent-id :child-ids)
+  "Complete set of keys accepted in workspace configuration version 1.")
 
 (defvar benedict-workspace-tool-profiles
   '((all . benedict-workspace--all-tools))
@@ -93,14 +101,69 @@ Each function receives SESSION, absolute ROOT, and persistence-safe SETTINGS.")
 
 (defun benedict-workspace--validate-config (config)
   "Return CONFIG when its version and data shape are supported."
-  (unless (and (listp config)
+  (unless (and (proper-list-p config)
+               (cl-evenp (length config))
+               (let ((keys nil)
+                     (rest config))
+                 (while rest
+                   (push (pop rest) keys)
+                   (pop rest))
+                 (and (not (seq-difference keys benedict-workspace--config-keys))
+                      (not (seq-difference benedict-workspace--config-keys keys))
+                      (= (length keys) (length (delete-dups (copy-sequence keys))))))
                (eql (plist-get config :version) benedict-workspace-config-version)
                (stringp (plist-get config :root))
+               (file-name-absolute-p (plist-get config :root))
                (stringp (plist-get config :model))
+               (not (string-empty-p (plist-get config :model)))
                (symbolp (plist-get config :tool-profile))
-               (listp (plist-get config :extensions)))
+               (proper-list-p (plist-get config :extensions))
+               (or (null (plist-get config :system-prompt))
+                   (stringp (plist-get config :system-prompt)))
+               (or (null (plist-get config :parent-id))
+                   (stringp (plist-get config :parent-id)))
+               (proper-list-p (plist-get config :child-ids))
+               (seq-every-p #'stringp (plist-get config :child-ids))
+               (benedict-workspace--extensions-safe-p
+                (plist-get config :extensions)))
     (signal 'benedict-workspace-config-error (list config)))
   config)
+
+(defun benedict-workspace--durable-data-p (value &optional seen)
+  "Return non-nil when VALUE is inert persistence-safe data.
+
+SEEN tracks containers so cyclic configuration is rejected.  Function values,
+including function symbols, and image-local objects such as buffers, markers,
+processes, windows, overlays, and hash tables are not durable configuration."
+  (let ((seen (or seen (make-hash-table :test #'eq))))
+    (cond
+     ((or (null value) (stringp value) (numberp value) (characterp value)) t)
+     ((symbolp value) (not (functionp value)))
+     ((or (functionp value) (bufferp value) (markerp value) (processp value)
+          (windowp value) (overlayp value) (hash-table-p value)) nil)
+     ((or (consp value) (vectorp value))
+      (if (gethash value seen)
+          nil
+        (puthash value t seen)
+        (if (consp value)
+            (and (benedict-workspace--durable-data-p (car value) seen)
+                 (benedict-workspace--durable-data-p (cdr value) seen))
+          (seq-every-p (lambda (item)
+                         (benedict-workspace--durable-data-p item seen))
+                       value))))
+     (t nil))))
+
+(defun benedict-workspace--extensions-safe-p (extensions)
+  "Return non-nil when EXTENSIONS is a unique named durable alist."
+  (let (names valid)
+    (setq valid t)
+    (dolist (extension extensions valid)
+      (let ((name (car-safe extension)))
+        (unless (and (consp extension) (symbolp name) (not (keywordp name))
+                     (not (memq name names))
+                     (benedict-workspace--durable-data-p (cdr extension)))
+          (setq valid nil))
+        (push name names)))))
 
 (defun benedict-workspace--issue (kind value message &rest actions)
   "Return an actionable recovery issue for KIND, VALUE, MESSAGE, and ACTIONS."
@@ -145,7 +208,8 @@ Each function receives SESSION, absolute ROOT, and persistence-safe SETTINGS.")
                                  nil nil #'eq)))
       (if assembler
           (condition-case error
-              (funcall assembler session (plist-get config :root) settings)
+              (benedict-project-with-root (plist-get config :root)
+                (funcall assembler session (plist-get config :root) settings))
             (error
              (push (benedict-workspace--issue
                     'extension name
@@ -157,6 +221,37 @@ Each function receives SESSION, absolute ROOT, and persistence-safe SETTINGS.")
                'extension name (format "Extension %s is not registered" name)
                'disable-extension 'browse-history)
               issues)))))
+
+(defun benedict-workspace--prepare-request (request next fail)
+  "Gate and root-bind workspace REQUEST before calling NEXT or FAIL."
+  (let ((issues (benedict-session-get benedict-current-session
+                                      :benedict-recovery-issues))
+        (root (benedict-session-get benedict-current-session
+                                    :benedict-project-root)))
+    (if issues
+        (funcall fail
+                 (cons 'benedict-workspace-recovery-required
+                       (mapcar (lambda (issue) (plist-get issue :message)) issues)))
+      (benedict-project-with-root root
+        (funcall next request))))
+  nil)
+
+(defun benedict-workspace--dispatch-in-root (invocation next)
+  "Dispatch INVOCATION through NEXT with the workspace root as cwd."
+  (benedict-project-with-root
+      (benedict-session-get benedict-current-session :benedict-project-root)
+    (funcall next invocation)))
+
+(defun benedict-workspace--attach-runtime (session root issues unknown)
+  "Attach ROOT, ISSUES, UNKNOWN recovery state and operation hooks to SESSION."
+  (benedict-session-put session :benedict-project-root root)
+  (benedict-session-put session :benedict-recovery-issues issues)
+  (benedict-session-put session :benedict-unknown-tool-calls unknown)
+  (benedict-session-add-hook session 'benedict-request-prepare-functions
+                             #'benedict-workspace--prepare-request -100)
+  (benedict-session-add-hook session 'benedict-tool-dispatch-functions
+                             #'benedict-workspace--dispatch-in-root -100)
+  session)
 
 (cl-defun benedict-workspace-create (&key directory model (tool-profile 'all)
                                           extensions system-prompt)
@@ -174,6 +269,7 @@ configuration note, which is the session's first entry.  Signal
                        :tool-profile tool-profile :extensions (copy-tree extensions)
                        :system-prompt system-prompt
                        :parent-id nil :child-ids nil))
+         (_ (benedict-workspace--validate-config config))
          (resolved (benedict-workspace--resolve config))
          (issues (nth 2 resolved)))
     (when issues (signal 'benedict-workspace-error issues))
@@ -187,7 +283,7 @@ configuration note, which is the session's first entry.  Signal
                              (list :benedict-workspace config))
       (setq issues (benedict-workspace--assemble-extensions session config nil))
       (when issues (signal 'benedict-workspace-error issues))
-      (benedict-session-put session :benedict-project-root root)
+      (benedict-workspace--attach-runtime session root nil nil)
       (benedict-workspace--make :session session :root root
                                 :configuration config :issues nil
                                 :unknown-tool-calls nil))))
@@ -220,15 +316,63 @@ unknown tool calls are reported without replay."
             issues))
     (benedict-store-install)
     (benedict-store-attach session store)
-    (setq issues (benedict-workspace--assemble-extensions session config issues))
-    (benedict-session-put session :benedict-project-root root)
+    (unless issues
+      (setq issues (benedict-workspace--assemble-extensions session config issues)))
     (let ((unknown (benedict-recovery-unknown-tool-calls session)))
       (setq issues (nreverse issues))
-      (benedict-session-put session :benedict-recovery-issues issues)
-      (benedict-session-put session :benedict-unknown-tool-calls unknown)
+      (benedict-workspace--attach-runtime session root issues unknown)
       (benedict-workspace--make :session session :root root :configuration config
                                 :issues issues
                                 :unknown-tool-calls unknown))))
+
+(defun benedict-workspace-repair (workspace &rest replacements)
+  "Repair WORKSPACE with durable REPLACEMENTS and return WORKSPACE.
+
+REPLACEMENTS is a plist accepting `:root', `:model', `:tool-profile', and
+`:extensions'.  Omitted fields keep their recorded values; supplying an empty
+extension list disables every unavailable extension.  The candidate is fully
+validated and resolved before any assembler runs.  On success, mutate the
+workspace and its session, persist the repaired versioned configuration as a
+new note on the active branch, and lift the submission gate.  Signal
+`benedict-workspace-error' without changing WORKSPACE when reconstruction is
+not successful."
+  (let* ((old (benedict-workspace-configuration workspace))
+         (config (copy-tree old)))
+    (dolist (key '(:root :model :tool-profile :extensions))
+      (when (plist-member replacements key)
+        (setq config (plist-put config key (copy-tree (plist-get replacements key))))))
+    (when (plist-member replacements :root)
+      (setq config (plist-put config :root
+                              (file-name-as-directory
+                               (expand-file-name (plist-get replacements :root))))))
+    (when (plist-member replacements :model)
+      (setq config (plist-put config :model
+                              (benedict-workspace--model-spec
+                               (plist-get replacements :model)))))
+    (benedict-workspace--validate-config config)
+    (let* ((root (plist-get config :root))
+           (resolved (benedict-workspace--resolve config))
+           (issues (nth 2 resolved))
+           (session (benedict-workspace-session workspace)))
+      (unless (file-directory-p root)
+        (push (benedict-workspace--issue
+               'root root (format "Project root does not exist: %s" root)
+               'choose-root 'browse-history)
+              issues))
+      (when issues (signal 'benedict-workspace-error (nreverse issues)))
+      (setq issues (benedict-workspace--assemble-extensions session config nil))
+      (when issues (signal 'benedict-workspace-error (nreverse issues)))
+      (setf (benedict-session-model session) (car resolved)
+            (benedict-session-tool-selection session) (cadr resolved)
+            (benedict-session-system-prompt session) (plist-get config :system-prompt))
+      (benedict-session-note session "Repaired project session configuration"
+                             (list :benedict-workspace config))
+      (setf (benedict-workspace-root workspace) root
+            (benedict-workspace-configuration workspace) config
+            (benedict-workspace-issues workspace) nil)
+      (benedict-workspace--attach-runtime
+       session root nil (benedict-workspace-unknown-tool-calls workspace))
+      workspace)))
 
 (defun benedict-workspace-ready-p (workspace)
   "Return non-nil when WORKSPACE can submit another turn."
