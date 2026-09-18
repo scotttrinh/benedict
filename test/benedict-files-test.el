@@ -12,7 +12,7 @@
      (unwind-protect
          (progn (with-temp-file path (insert ,content)) ,@body)
        (when-let ((buffer (find-buffer-visiting path))) (kill-buffer buffer))
-       (delete-file path))))
+       (when (file-exists-p path) (delete-file path)))))
 
 (ert-deftest benedict-files-ranged-read-is-identifiable-and-bounded ()
   (benedict-files-test--with-file "one\ntwo\nthree"
@@ -408,6 +408,94 @@
                (lambda (&rest _arguments)
                  (signal 'coding-system-error '(broken-coding)))))
       (should-error (benedict-files-read path) :type 'benedict-files-error))))
+
+(ert-deftest benedict-files-final-byte-check-follows-race-seam ()
+  (benedict-files-test--with-file "old"
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity))
+          (benedict-files--before-write-function
+           (lambda (canonical) (with-temp-file canonical (insert "raced")))))
+      (should-error (benedict-files-write path "agent" identity)
+                    :type 'benedict-files-stale)
+      (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                     "raced")))))
+
+(ert-deftest benedict-files-final-visitor-check-protects-hard-link-dirtying ()
+  (let* ((directory (make-temp-file "benedict-hard-race-" t))
+         (target (expand-file-name "target" directory))
+         (alias (expand-file-name "alias" directory))
+         visitor)
+    (unwind-protect
+        (progn
+          (with-temp-file target (insert "old"))
+          (add-name-to-file target alias)
+          (setq visitor (find-file-noselect alias))
+          (let ((identity (plist-get (benedict-files-read target) :disk-identity))
+                (benedict-files--before-write-function
+                 (lambda (_canonical)
+                   (with-current-buffer visitor
+                     (goto-char (point-max)) (insert " unsaved")))))
+            (should-error (benedict-files-write target "agent" identity)
+                          :type 'benedict-files-dirty-buffer)
+            (should (equal (with-temp-buffer
+                             (insert-file-contents target) (buffer-string))
+                           "old"))
+            (with-current-buffer visitor
+              (should (equal (buffer-string) "old unsaved")))))
+      (when (buffer-live-p visitor) (kill-buffer visitor))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-refresh-never-reverts-newly-dirty-visitor ()
+  (benedict-files-test--with-file "old"
+    (let* ((visitor (find-file-noselect path))
+           (identity (plist-get (benedict-files-read path) :disk-identity))
+           (benedict-files--before-refresh-function
+            (lambda (_canonical)
+              (with-current-buffer visitor
+                (let ((buffer-file-name nil))
+                  (goto-char (point-max)) (insert " unsaved"))))))
+      (let ((result (benedict-files-write path "disk new" identity)))
+        (should (plist-get result :dirty-visitors))
+        (with-current-buffer visitor
+          (should (equal (buffer-string) "old unsaved"))
+          (should (buffer-modified-p)))
+        (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                       "disk new"))))))
+
+(ert-deftest benedict-files-disk-snapshot-decodes-the-same-bytes-on-race ()
+  (benedict-files-test--with-file "old"
+    (let ((original (symbol-function 'benedict-files--disk-bytes)) (calls 0))
+      (cl-letf (((symbol-function 'benedict-files--disk-bytes)
+                 (lambda (canonical)
+                   (cl-incf calls)
+                   (let ((bytes (funcall original canonical)))
+                     (with-temp-file canonical (insert "new"))
+                     bytes))))
+        (let ((snapshot (benedict-files--disk-text (file-truename path))))
+          (should (= calls 1))
+          (should (equal (car snapshot) "old"))
+          (should (equal (nth 2 snapshot) "old")))))))
+
+(ert-deftest benedict-files-post-write-disappearance-is-normalized ()
+  (benedict-files-test--with-file "old"
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity))
+          (benedict-files--before-refresh-function
+           (lambda (canonical) (delete-file canonical))))
+      (should-error (benedict-files-write path "new" identity)
+                    :type 'benedict-files-error))
+    (with-temp-file path (insert "old"))
+    (let* ((identity (plist-get (benedict-files-read path) :disk-identity))
+           (tool (benedict-tool-get 'write-file)) result
+           (benedict-files--before-refresh-function
+            (lambda (canonical) (delete-file canonical)))
+           (invocation (benedict-invocation-create
+                        :id "disappear" :name 'write-file :tool tool
+                        :arguments (list :path path :content "new"
+                                         :expected_identity identity))))
+      (funcall (benedict-tool-handler tool) invocation
+               (lambda (value) (setq result value)))
+      (should (benedict-tool-result-value-error-p result))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
+                  'benedict-files-error)))))
 
 (ert-deftest benedict-files-registered-tools-return-structured-meta-and-errors ()
   (benedict-files-test--with-file "hello"

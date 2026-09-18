@@ -36,6 +36,9 @@
 (defvar benedict-files--after-search-preflight-function nil
   "Internal test seam called after search size preflight and before source read.")
 
+(defvar benedict-files--before-refresh-function nil
+  "Internal test seam called after a write and before visitor refresh.")
+
 (defun benedict-files--path (path)
   "Canonicalize absolute PATH once, or signal benedict-files-error.
 Existing aliases and missing targets through their nearest existing ancestor,
@@ -75,14 +78,34 @@ Signal benedict-files-error for an existing non-regular PATH."
   "Return (TEXT CODING BYTES) for PATH, nil if missing.
 Signal benedict-files-error for an existing non-regular PATH."
   (when-let ((bytes (benedict-files--disk-bytes path)))
-    (condition-case error
-        (with-temp-buffer
-          (insert-file-contents path)
-          (list (buffer-string) buffer-file-coding-system bytes))
-      (file-error
-       (signal 'benedict-files-error (list (error-message-string error) path)))
-      (coding-system-error
-       (signal 'benedict-files-error (list (format "%S" error) path))))))
+    (pcase-let ((`(,text ,coding) (benedict-files--decode-bytes bytes path)))
+      (list text coding bytes))))
+
+(defun benedict-files--decode-bytes (bytes path)
+  "Return (TEXT CODING) decoded from the single snapshot BYTES for PATH.
+Signal `benedict-files-error' when coding detection or decoding fails."
+  (condition-case error
+      (let ((coding
+             (if (string-empty-p bytes) 'utf-8-unix
+               (with-temp-buffer
+                 (set-buffer-multibyte nil)
+                 (insert bytes)
+                 (detect-coding-region (point-min) (point-max) t)))))
+        (list (decode-coding-string bytes coding) coding))
+    (coding-system-error
+     (signal 'benedict-files-error (list (format "%S" error) path)))))
+
+(defun benedict-files--disk-bytes-bounded (path limit)
+  "Read at most LIMIT exact bytes from PATH or signal `benedict-files-error'."
+  (condition-case error
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally path nil 0 limit)
+        (buffer-string))
+    (file-error
+     (signal 'benedict-files-error (list (error-message-string error) path)))
+    (coding-system-error
+     (signal 'benedict-files-error (list (format "%S" error) path)))))
 
 (defun benedict-files--visiting-buffers (path)
   "Return every live buffer visiting canonical PATH, dirty buffers first."
@@ -122,20 +145,23 @@ A dirty visitor takes precedence over clean visitors."
   "Return (TEXT SOURCE MODIFIED TEXT-ID DISK-ID SIZE) for canonical PATH.
 Refresh a clean stale visiting buffer first.  Signal benedict-files-error for
 a missing or non-regular file."
-  (let ((disk-id (benedict-files--disk-identity path)))
-    (when (equal disk-id "missing")
-      (signal 'benedict-files-error (list "File does not exist" path)))
-    (if-let ((buffer (benedict-files--visiting-buffer path)))
+  (if-let ((buffer (benedict-files--visiting-buffer path)))
+      (let ((disk-id (benedict-files--disk-identity path)))
+        (when (equal disk-id "missing")
+          (signal 'benedict-files-error (list "File does not exist" path)))
         (with-current-buffer buffer
           (when (and (not (buffer-modified-p))
                      (not (verify-visited-file-modtime buffer)))
             (benedict-files--refresh buffer))
           (let ((text (buffer-substring-no-properties (point-min) (point-max))))
             (list text 'buffer (and (buffer-modified-p) t)
-                  (secure-hash 'sha256 text) disk-id (string-bytes text))))
-      (pcase-let ((`(,text ,_coding ,bytes) (benedict-files--disk-text path)))
-        (list text 'disk nil (secure-hash 'sha256 text)
-              (benedict-files--identity bytes) (length bytes))))))
+                  (secure-hash 'sha256 text) disk-id (string-bytes text)))))
+    (pcase-let ((`(,text ,_coding ,bytes)
+                 (or (benedict-files--disk-text path)
+                     (signal 'benedict-files-error
+                             (list "File does not exist" path)))))
+      (list text 'disk nil (secure-hash 'sha256 text)
+            (benedict-files--identity bytes) (length bytes)))))
 
 (cl-defun benedict-files-read (path &key start-line end-line
                                     (max-characters benedict-files-max-read-characters))
@@ -233,11 +259,15 @@ Signal benedict-files-dirty-buffer, benedict-files-stale, or
 benedict-files-error as documented by benedict-files--assert-writable."
   (benedict-files--assert-writable path expected)
   (benedict-files--validate-encoding content coding path)
+  (when benedict-files--before-write-function
+    (funcall benedict-files--before-write-function path))
+  ;; The test seam and all fallible preparation precede these final guards.
+  ;; Nothing that consults disk or visitors may occur between the byte compare
+  ;; and the committing write.
+  (benedict-files--assert-writable path expected)
   (unless (equal old-bytes (benedict-files--disk-bytes path))
     (signal 'benedict-files-stale
             (list "Disk bytes changed immediately before write" path)))
-  (when benedict-files--before-write-function
-    (funcall benedict-files--before-write-function path))
   (condition-case error
       (progn
         (make-directory (file-name-directory path) t)
@@ -251,13 +281,21 @@ benedict-files-error as documented by benedict-files--assert-writable."
      (signal 'benedict-files-error (list (error-message-string error) path)))
     (coding-system-error
      (signal 'benedict-files-error (list (format "%S" error) path))))
-  (dolist (buffer (benedict-files--visiting-buffers path))
-    (benedict-files--refresh buffer))
-  (let* ((new-bytes (benedict-files--disk-bytes path))
+  (when benedict-files--before-refresh-function
+    (funcall benedict-files--before-refresh-function path))
+  (let (dirty-visitors)
+    (dolist (buffer (benedict-files--visiting-buffers path))
+      (if (with-current-buffer buffer (buffer-modified-p))
+          (push (buffer-name buffer) dirty-visitors)
+        (benedict-files--refresh buffer)))
+    (let* ((new-bytes (or (benedict-files--disk-bytes path)
+                          (signal 'benedict-files-error
+                                  (list "File disappeared after write" path))))
          (changed (not (equal old-bytes new-bytes))))
-    (list :path path :changed changed :changed-paths (and changed (list path))
-          :disk-identity (benedict-files--identity new-bytes)
-          :diff (benedict-files--diff old-text content path))))
+      (list :path path :changed changed :changed-paths (and changed (list path))
+            :disk-identity (benedict-files--identity new-bytes)
+            :dirty-visitors (nreverse dirty-visitors)
+            :diff (benedict-files--diff old-text content path)))))
 
 (defun benedict-files-write (path content expected-disk-identity)
   "Write all CONTENT to absolute PATH and return a structured change plist.
@@ -345,6 +383,28 @@ Use a visiting buffer's byte extent when present.  Signal
       (file-error
        (signal 'benedict-files-error (list (error-message-string error) path))))))
 
+(defun benedict-files--search-source (path max-bytes)
+  "Return (TEXT SOURCE MODIFIED SIZE) for PATH within MAX-BYTES, else nil.
+Dirty visiting text is copied only after its byte extent passes the bound.
+Disk input is acquired once with a MAX-BYTES+1 literal read, then decoded from
+that exact bounded snapshot."
+  (if-let ((buffer (seq-find
+                    (lambda (candidate)
+                      (with-current-buffer candidate (buffer-modified-p)))
+                    (benedict-files--visiting-buffers path))))
+      (with-current-buffer buffer
+        (let ((size (if-let ((end (position-bytes (point-max)))
+                             (start (position-bytes (point-min))))
+                        (- end start)
+                      (buffer-size))))
+          (when (<= size max-bytes)
+            (list (buffer-substring-no-properties (point-min) (point-max))
+                  'buffer t size))))
+    (let ((bytes (benedict-files--disk-bytes-bounded path (1+ max-bytes))))
+      (when (<= (length bytes) max-bytes)
+        (pcase-let ((`(,text ,_coding) (benedict-files--decode-bytes bytes path)))
+          (list text 'disk nil (length bytes)))))))
+
 (cl-defun benedict-files-search
     (path pattern &key (max-results benedict-files-max-search-results)
           (max-file-size benedict-files-max-search-file-size)
@@ -384,31 +444,38 @@ line, and total text.  Signal benedict-files-error for invalid input or
               (cl-incf skipped-large)
             (when benedict-files--after-search-preflight-function
               (funcall benedict-files--after-search-preflight-function file))
-            (pcase-let ((`(,text ,source ,modified ,_tid ,_did ,size)
-                         (benedict-files--source file)))
-              (if (> size max-file-size)
-                  (cl-incf skipped-large)
-                (with-temp-buffer
-                  (insert text) (goto-char (point-min))
-                  (while (re-search-forward pattern nil t)
-                    (when (>= (length matches) max-results)
-                      (cl-pushnew 'matches reasons) (throw 'full nil))
-                    (let ((position (match-beginning 0)))
-                      (save-excursion
-                        (goto-char position)
-                        (let* ((line (buffer-substring-no-properties
-                                      (line-beginning-position) (line-end-position)))
-                               (line-cut (> (length line) max-match-characters))
-                               (shown (if line-cut (substring line 0 max-match-characters) line)))
-                          (when line-cut (cl-pushnew 'match-characters reasons))
-                          (when (> (+ output-size (length shown)) max-output-characters)
-                            (cl-pushnew 'output-characters reasons) (throw 'full nil))
-                          (cl-incf output-size (length shown))
-                          (push (list :path file :line (line-number-at-pos position)
-                                      :column (- position (line-beginning-position))
-                                      :text shown :text-truncated line-cut
-                                      :source source :buffer-modified modified)
-                                matches))))))))))))
+            (if-let ((snapshot (benedict-files--search-source file max-file-size)))
+                (pcase-let ((`(,text ,source ,modified ,_size) snapshot))
+                  (with-temp-buffer
+                    (insert text)
+                    (goto-char (point-min))
+                    (while (re-search-forward pattern nil t)
+                      (when (>= (length matches) max-results)
+                        (cl-pushnew 'matches reasons)
+                        (throw 'full nil))
+                      (let ((position (match-beginning 0)))
+                        (save-excursion
+                          (goto-char position)
+                          (let* ((line (buffer-substring-no-properties
+                                        (line-beginning-position) (line-end-position)))
+                                 (line-cut (> (length line) max-match-characters))
+                                 (shown (if line-cut
+                                            (substring line 0 max-match-characters)
+                                          line)))
+                            (when line-cut
+                              (cl-pushnew 'match-characters reasons))
+                            (when (> (+ output-size (length shown))
+                                     max-output-characters)
+                              (cl-pushnew 'output-characters reasons)
+                              (throw 'full nil))
+                            (cl-incf output-size (length shown))
+                            (push (list :path file
+                                        :line (line-number-at-pos position)
+                                        :column (- position (line-beginning-position))
+                                        :text shown :text-truncated line-cut
+                                        :source source :buffer-modified modified)
+                                  matches)))))))
+              (cl-incf skipped-large))))))
     (when (> skipped-large 0) (cl-pushnew 'file-size reasons))
     (setq matches (nreverse matches))
     (list :path path :pattern pattern :matches matches :count (length matches)
