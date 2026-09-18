@@ -148,6 +148,29 @@
                                          (benedict-entry-text entry)))
                        (benedict-session-path session))))))))
 
+(ert-deftest benedict-project-provider-dedupes-canonical-instruction-aliases ()
+  "A root alias to an applicable nested AGENTS.md reaches the provider once."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((nested (expand-file-name "src/AGENTS.md" root))
+             (target (expand-file-name "src/code.el" root))
+             (script (benedict-provider-fake-script '(((:text "done")))))
+             (session (benedict-session-create
+                       :model (benedict-provider-fake-model script))))
+        (benedict-project-context-test--write nested "one canonical rule")
+        (benedict-project-context-test--write target "code")
+        (make-symbolic-link nested (expand-file-name "AGENTS.md" root))
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (benedict-project-refresh-instructions session target)
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "go")
+          (benedict-test-drain))
+        (let ((texts (benedict-project-context-test--instruction-texts
+                      (benedict-provider-fake-last-request script))))
+          (should (= (length texts) 1))
+          (should (string-match-p "one canonical rule" (car texts))))))))
+
 (ert-deftest benedict-project-instructions-are-inert-and-precede-snapshots ()
   "Instruction text is never evaluated and enters context before a snapshot."
   (benedict-project-context-test--with-project root

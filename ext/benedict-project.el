@@ -99,6 +99,7 @@ descendant, so later entries have more specific precedence.  Signal
                     (split-string relative "/" t)))
            (directories (list root))
            (cursor root)
+           seen
            files)
       (dolist (part parts)
         (setq cursor (file-name-as-directory (expand-file-name part cursor)))
@@ -107,7 +108,9 @@ descendant, so later entries have more specific precedence.  Signal
         (let ((candidate (expand-file-name "AGENTS.md" dir)))
           (when (file-regular-p candidate)
             (setq candidate (file-truename candidate))
-            (when (benedict-project--path-in-root-p candidate root)
+            (when (and (benedict-project--path-in-root-p candidate root)
+                       (not (member candidate seen)))
+              (push candidate seen)
               (setq files (append files (list candidate))))))))))
 
 (defun benedict-project--read-instruction (path)
@@ -205,9 +208,15 @@ Active notes are emitted exactly once in root-to-nested record order, ahead of
 ordinary conversation and attachment entries."
   (let* ((active (plist-get (benedict-project--state session) :active))
          (ordinary (seq-remove #'benedict-project--instruction-origin entries))
-         (notes (delq nil (mapcar (lambda (record)
-                                    (benedict-project--matching-note session record))
-                                  active))))
+         (seen nil)
+         notes)
+    (dolist (record active)
+      (let ((key (cons (plist-get record :path)
+                       (plist-get record :identity))))
+        (unless (member key seen)
+          (push key seen)
+          (when-let* ((note (benedict-project--matching-note session record)))
+            (setq notes (append notes (list note)))))))
     (append notes ordinary)))
 
 (defun benedict-project--prepare-instructions (request next _fail)
