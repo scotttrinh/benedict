@@ -4,6 +4,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
 ;; Keywords: tools, files, ai
+;; URL: https://github.com/scotttrinh/benedict
 
 ;;; Commentary:
 ;; Reviewable file operations guarded by identities of exact disk bytes.

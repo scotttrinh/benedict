@@ -4,6 +4,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
 ;; Keywords: tools, help, ai
+;; URL: https://github.com/scotttrinh/benedict
 
 ;;; Commentary:
 ;; Function and variable documentation from the running image, returned as
