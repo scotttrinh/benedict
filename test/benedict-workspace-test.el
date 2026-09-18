@@ -467,6 +467,10 @@
                (lambda (&rest _) (cl-incf cleaned)))
               (benedict-workspace-register-extension
                'second (lambda (&rest _) (error "attach failed")))
+              (let ((issues '((:kind extension :value second :message "repair"
+                               :actions (disable-extension)))))
+                (setf (benedict-workspace-issues workspace) issues)
+                (benedict-session-put session :benedict-recovery-issues issues))
               (should-error
                (benedict-workspace-repair
                 workspace :extensions '((first . nil) (second . nil)))
@@ -500,6 +504,10 @@
                   (lambda (request next _fail)
                     (setq held (lambda () (funcall next request))))
                   most-positive-fixnum)))
+              (let ((issues '((:kind extension :value async :message "repair"
+                               :actions (disable-extension)))))
+                (setf (benedict-workspace-issues workspace) issues)
+                (benedict-session-put session :benedict-recovery-issues issues))
               (benedict-workspace-repair workspace :extensions '((async . nil)))
               (cl-letf (((symbol-function 'benedict-provider-stream)
                          (lambda (used-model request handler)
@@ -514,6 +522,42 @@
               (should (equal provider-cwd (file-name-as-directory root))))
           (delete-directory root t)
           (delete-directory ambient t))))))
+
+(ert-deftest benedict-workspace-ready-workspace-rejects-repair-without-effects ()
+  "Repair cannot duplicate or replace attachments on a ready workspace."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (attached 0) (cleaned 0)
+             (benedict-workspace-extension-assemblers nil))
+        (unwind-protect
+            (progn
+              (benedict-workspace-register-extension
+               'stable (lambda (&rest _) (cl-incf attached))
+               (lambda (&rest _) (cl-incf cleaned)))
+              (let* ((workspace (benedict-workspace-create
+                                 :directory root :model model
+                                 :extensions '((stable . (:mode one)))))
+                     (session (benedict-workspace-session workspace))
+                     (config (copy-tree (benedict-workspace-configuration workspace)))
+                     (hooks (copy-tree (benedict-session-hooks session)))
+                     (properties (copy-tree (benedict-session-properties session))))
+                (should-error (benedict-workspace-repair workspace :extensions nil)
+                              :type 'benedict-workspace-recovery-required)
+                (should-error
+                 (with-current-buffer (benedict-chat-for-session session)
+                   (unwind-protect
+                       (benedict-chat-repair-workspace nil nil nil t)
+                     (benedict-chat-detach session)
+                     (kill-buffer (current-buffer))))
+                 :type 'user-error)
+                (should (= attached 1))
+                (should (zerop cleaned))
+                (should (equal (benedict-workspace-configuration workspace) config))
+                (should (equal (benedict-session-hooks session) hooks))
+                (should (equal (benedict-session-properties session) properties))))
+          (delete-directory root t))))))
 
 (ert-deftest benedict-workspace-rejects-executable-extension-settings ()
   "Malformed durable data is rejected before an assembler can observe it."

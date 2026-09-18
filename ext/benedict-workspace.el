@@ -402,13 +402,17 @@ propagate store conditions for an unreadable log."
 
 REPLACEMENTS is a plist accepting `:root', `:model', `:tool-profile',
 `:system-prompt', and `:extensions'.  Omitted fields keep their recorded
-values; supplying an empty extension list disables every unavailable extension.
+values; supplying an empty extension list removes every configured extension.
 The candidate is fully
 validated and resolved before any assembler runs.  On success, mutate the
 workspace and its session, persist the repaired versioned configuration as a
 new note on the active branch, and lift the submission gate.  Signal
-`benedict-workspace-error' without changing WORKSPACE when reconstruction is
-not successful."
+`benedict-workspace-recovery-required' when WORKSPACE has no active recovery
+issues.  Signal `benedict-workspace-error' without changing WORKSPACE when
+reconstruction is not successful."
+  (unless (benedict-workspace-issues workspace)
+    (signal 'benedict-workspace-recovery-required
+            (list "Workspace has no active recovery issues")))
   (let* ((old (benedict-workspace-configuration workspace))
          (config (copy-tree old)))
     (dolist (key '(:root :model :tool-profile :system-prompt :extensions))

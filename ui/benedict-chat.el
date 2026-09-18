@@ -520,9 +520,9 @@ reconstructed workspace."
 
 ROOT, MODEL, and TOOL-PROFILE replace recorded values when non-nil.
 DISABLE-EXTENSIONS removes only extension names represented by current
-extension recovery issues and preserves other configured extensions.  Interactively,
-prompt only for recovery categories currently present.  Signal `user-error'
-outside a recoverable workspace chat buffer."
+extension recovery issues and preserves other configured extensions.
+Interactively, prompt only for recovery categories currently present.  Signal
+`user-error' outside a recoverable workspace chat buffer."
   (interactive
    (let* ((session (benedict-chat--session-or-error))
           (workspace (benedict-session-get session :benedict-workspace))
@@ -545,6 +545,8 @@ outside a recoverable workspace chat buffer."
          (workspace (benedict-session-get session :benedict-workspace))
          replacements)
     (unless workspace (user-error "This chat has no project workspace"))
+    (unless (benedict-workspace-issues workspace)
+      (user-error "This workspace has no active recovery issues"))
     (when root (setq replacements (append replacements (list :root root))))
     (when model (setq replacements (append replacements (list :model model))))
     (when tool-profile
