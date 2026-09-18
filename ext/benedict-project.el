@@ -41,7 +41,12 @@ Signal `benedict-project-error' when the directory does not exist."
 This is the operation boundary for project work.  Signal
 `benedict-project-error' when ROOT is unavailable."
   (declare (indent 1) (debug (form body)))
-  `(let ((default-directory (benedict-project-root ,root)))
+  `(let* ((captured-root (file-name-as-directory (expand-file-name ,root)))
+          (default-directory
+           (if (file-directory-p captured-root)
+               captured-root
+             (signal 'benedict-project-error
+                     (list "Captured project root does not exist" captured-root)))))
      ,@body))
 
 (provide 'benedict-project)

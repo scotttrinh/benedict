@@ -1857,6 +1857,9 @@ persists a new configuration note on the active branch before lifting the gate.
 Candidate model, tools, prompt, root, hooks, and properties form one
 transaction.  Assembly or persistence failure cleans candidate attachments,
 restores the old runtime and active head, and leaves recovery gating unchanged.
+The previous gate remains installed during candidate assembly and note writing;
+it is cleared only after persistence succeeds.  Root-boundary hooks are then
+reinserted after candidate extension hooks at the final session-local depth.
 The chat recovery command exposes that operation for the current workspace,
 including replacement values and disabling only the extension names reported
 unavailable while retaining valid configured extensions.
@@ -1872,6 +1875,8 @@ place the binding directly around provider and handler entry, so an earlier
 asynchronous filter may resume from any ambient buffer without retargeting the
 operation.  Callbacks that initiate later project operations must
 capture and bind the root again, as with other dynamic execution context.
+Binding validates and uses that exact captured absolute directory; it never
+reruns `project-current` or otherwise rediscovers a different project root.
 
 ### 9.3.2 Visible request retry
 

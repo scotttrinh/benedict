@@ -519,7 +519,8 @@ reconstructed workspace."
   "Repair the current chat workspace and redraw its recovery state.
 
 ROOT, MODEL, and TOOL-PROFILE replace recorded values when non-nil.
-DISABLE-EXTENSIONS replaces the extension list with nil.  Interactively,
+DISABLE-EXTENSIONS removes only extension names represented by current
+extension recovery issues and preserves other configured extensions.  Interactively,
 prompt only for recovery categories currently present.  Signal `user-error'
 outside a recoverable workspace chat buffer."
   (interactive

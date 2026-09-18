@@ -312,9 +312,9 @@ run, and ATTACHED is nil."
   (benedict-session-put session :benedict-unknown-tool-calls unknown)
   (benedict-session-put session :benedict-workspace nil)
   (benedict-session-add-hook session 'benedict-request-prepare-functions
-                             #'benedict-workspace--prepare-request 100)
+                             #'benedict-workspace--prepare-request most-positive-fixnum)
   (benedict-session-add-hook session 'benedict-tool-dispatch-functions
-                             #'benedict-workspace--dispatch-in-root 100)
+                             #'benedict-workspace--dispatch-in-root most-positive-fixnum)
   session)
 
 (cl-defun benedict-workspace-create (&key directory model (tool-profile 'all)
@@ -400,9 +400,10 @@ propagate store conditions for an unreadable log."
 (defun benedict-workspace-repair (workspace &rest replacements)
   "Mutate WORKSPACE using durable REPLACEMENTS and return WORKSPACE.
 
-REPLACEMENTS is a plist accepting `:root', `:model', `:tool-profile', and
-`:extensions'.  Omitted fields keep their recorded values; supplying an empty
-extension list disables every unavailable extension.  The candidate is fully
+REPLACEMENTS is a plist accepting `:root', `:model', `:tool-profile',
+`:system-prompt', and `:extensions'.  Omitted fields keep their recorded
+values; supplying an empty extension list disables every unavailable extension.
+The candidate is fully
 validated and resolved before any assembler runs.  On success, mutate the
 workspace and its session, persist the repaired versioned configuration as a
 new note on the active branch, and lift the submission gate.  Signal
@@ -410,7 +411,7 @@ new note on the active branch, and lift the submission gate.  Signal
 not successful."
   (let* ((old (benedict-workspace-configuration workspace))
          (config (copy-tree old)))
-    (dolist (key '(:root :model :tool-profile :extensions))
+    (dolist (key '(:root :model :tool-profile :system-prompt :extensions))
       (when (plist-member replacements key)
         (setq config (plist-put config key (copy-tree (plist-get replacements key))))))
     (when (plist-member replacements :root)
@@ -445,18 +446,25 @@ not successful."
       (setf (benedict-session-model session) (car resolved)
             (benedict-session-tool-selection session) (cadr resolved)
             (benedict-session-system-prompt session) (plist-get config :system-prompt))
-      (benedict-workspace--attach-runtime
-       session root nil (benedict-workspace-unknown-tool-calls workspace))
+      ;; Assemblers inspect candidate state, but the old recovery issues remain
+      ;; installed until the candidate note is durably written.
+      (benedict-session-put session :benedict-project-root root)
       (condition-case error
           (let ((assembly (benedict-workspace--assemble-extensions session config nil)))
             (setq issues (plist-get assembly :issues)
                   attached (plist-get assembly :attached))
             (when issues (signal 'benedict-workspace-error (nreverse issues)))
+            ;; Reinsert after every candidate hook, at final depth.  Keep the
+            ;; old gate while the note passes through persistence observers.
+            (benedict-workspace--attach-runtime
+             session root old-issues (benedict-workspace-unknown-tool-calls workspace))
             (benedict-session-note session "Repaired project session configuration"
                                    (list :benedict-workspace config))
             (setf (benedict-workspace-root workspace) root
                   (benedict-workspace-configuration workspace) config
                   (benedict-workspace-issues workspace) nil)
+            (benedict-workspace--attach-runtime
+             session root nil (benedict-workspace-unknown-tool-calls workspace))
             (benedict-session-put session :benedict-workspace workspace)
             workspace)
         (error

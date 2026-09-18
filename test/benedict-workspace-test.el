@@ -205,7 +205,9 @@
               (let* ((workspace (benedict-workspace-create :directory root :model model))
                      (session (benedict-workspace-session workspace))
                      (original (symbol-function 'benedict-provider-stream)))
-                (cl-letf (((symbol-function 'benedict-provider-stream)
+                (cl-letf (((symbol-function 'project-current)
+                           (lambda (&rest _) (error "must not rediscover root")))
+                          ((symbol-function 'benedict-provider-stream)
                            (lambda (used-model request handler)
                              (setq provider-cwd default-directory)
                              (funcall original used-model request handler))))
@@ -385,31 +387,66 @@
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-project-" t))
+             (candidate-root (make-temp-file "benedict-project-new-" t))
              (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (candidate-model (benedict-provider-fake-model
+                               (benedict-provider-fake-script nil) :id "candidate"))
              (workspace (benedict-workspace-create :directory root :model model))
              (session (benedict-workspace-session workspace))
              (old-head (benedict-session-head session))
+             (old-tools (benedict-session-tool-selection session))
+             (old-hooks (copy-tree (benedict-session-hooks session)))
+             (old-properties (copy-tree (benedict-session-properties session)))
+             (old-config (copy-tree (benedict-workspace-configuration workspace)))
+             (old-issues (list (list :kind 'extension :value 'candidate
+                                     :message "repair" :actions '(disable-extension))))
              (cleaned 0)
-             (benedict-workspace-extension-assemblers nil))
+             (benedict-workspace-extension-assemblers nil)
+             (benedict-workspace-tool-profiles
+              '((all . benedict-workspace--all-tools)
+                (candidate . benedict-workspace--all-tools))))
         (unwind-protect
             (progn
+              (setf (benedict-workspace-issues workspace) old-issues)
+              (benedict-session-put session :benedict-recovery-issues old-issues)
+              (setq old-properties (copy-tree (benedict-session-properties session)))
               (benedict-workspace-register-extension
                'candidate
                (lambda (target _root _settings)
+                 (should (eq (benedict-session-model target) candidate-model))
+                 (should (equal (benedict-session-system-prompt target) "candidate"))
+                 (should (equal (benedict-session-get target :benedict-project-root)
+                                (file-name-as-directory candidate-root)))
+                 (should (equal (benedict-session-get target :benedict-recovery-issues)
+                                old-issues))
                  (benedict-session-put target :candidate-attached t))
                (lambda (&rest _) (cl-incf cleaned)))
               (cl-letf (((symbol-function 'benedict-store-append)
                          (lambda (&rest _) (error "disk failed"))))
                 (should-error
                  (benedict-workspace-repair
-                  workspace :extensions '((candidate . nil)))))
+                  workspace :root candidate-root :model candidate-model
+                  :tool-profile 'candidate :system-prompt "candidate"
+                  :extensions '((candidate . nil)))))
               (should (= cleaned 1))
               (should-not (benedict-session-get session :candidate-attached))
               (should (equal (benedict-session-head session) old-head))
-              (should-not (plist-get (benedict-workspace-configuration workspace)
-                                     :extensions))
-              (should (benedict-workspace-ready-p workspace)))
-          (delete-directory root t))))))
+              (should (eq (benedict-session-model session) model))
+              (should-not (benedict-session-system-prompt session))
+              (should (equal (benedict-session-tool-selection session) old-tools))
+              (should (equal (benedict-session-hooks session) old-hooks))
+              (should (equal (benedict-session-properties session) old-properties))
+              (should (eq (benedict-session-get session :benedict-workspace) workspace))
+              (should (equal (benedict-workspace-root workspace)
+                             (file-name-as-directory root)))
+              (should (equal (benedict-workspace-configuration workspace) old-config))
+              (should (equal (benedict-workspace-issues workspace) old-issues))
+              (should-not (benedict-workspace-ready-p workspace))
+              (let ((again (benedict-workspace-resume
+                            (benedict-session-id session))))
+                (should (equal (benedict-workspace-configuration again) old-config))))
+          (delete-directory root t)
+          (delete-directory candidate-root t))))))
 
 (ert-deftest benedict-workspace-assembler-failure-rolls-back-earlier-attachment ()
   "A later assembler failure restores session state and calls prior cleanup."
@@ -439,6 +476,44 @@
               (should-not (plist-get (benedict-workspace-configuration workspace)
                                      :extensions)))
           (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-repair-encloses-assembler-added-async-hook ()
+  "Final root hooks added after repair enclose asynchronously resumed hooks."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (ambient (make-temp-file "benedict-ambient-" t))
+             (script (benedict-provider-fake-script '(((:text "ok")))))
+             (model (benedict-provider-fake-model script))
+             (workspace (benedict-workspace-create :directory root :model model))
+             (session (benedict-workspace-session workspace))
+             held provider-cwd
+             (original (symbol-function 'benedict-provider-stream))
+             (benedict-workspace-extension-assemblers nil))
+        (unwind-protect
+            (progn
+              (benedict-workspace-register-extension
+               'async
+               (lambda (target _root _settings)
+                 (benedict-session-add-hook
+                  target 'benedict-request-prepare-functions
+                  (lambda (request next _fail)
+                    (setq held (lambda () (funcall next request))))
+                  most-positive-fixnum)))
+              (benedict-workspace-repair workspace :extensions '((async . nil)))
+              (cl-letf (((symbol-function 'benedict-provider-stream)
+                         (lambda (used-model request handler)
+                           (setq provider-cwd default-directory)
+                           (funcall original used-model request handler))))
+                (let ((default-directory ambient))
+                  (benedict-test-with-manual-defer
+                    (benedict-session-submit session "go")
+                    (benedict-test-run-until (lambda () held))
+                    (funcall held)
+                    (benedict-test-drain))))
+              (should (equal provider-cwd (file-name-as-directory root))))
+          (delete-directory root t)
+          (delete-directory ambient t))))))
 
 (ert-deftest benedict-workspace-rejects-executable-extension-settings ()
   "Malformed durable data is rejected before an assembler can observe it."
