@@ -25,7 +25,49 @@
   (let* ((benedict-introspect-max-documentation 10)
          (result (benedict-introspect-function 'benedict-tool-register)))
     (should (plist-get result :truncated))
+    (should (memq :documentation (plist-get result :truncated-fields)))
     (should (= (length (plist-get result :documentation)) 10))))
+
+(ert-deftest benedict-introspect-bounds-arguments-custom-type-and-total ()
+  (let* ((long (make-string 200 ?x))
+         (argument (intern long))
+         (function 'benedict-introspect-test--long-argument)
+         (variable 'benedict-introspect-test--long-custom)
+         (benedict-introspect-max-field-characters 20)
+         (benedict-introspect-max-result-characters 45))
+    (fset function (list 'lambda (list argument) "A documented function." argument))
+    (set variable nil)
+    (put variable 'variable-documentation "A documented variable.")
+    (put variable 'standard-value '(nil))
+    (put variable 'custom-type (list 'choice (list 'const long)))
+    (unwind-protect
+        (let ((function-result (benedict-introspect-function function))
+              (variable-result (benedict-introspect-variable variable)))
+          (should (<= (length (plist-get function-result :arguments)) 20))
+          (should (memq :arguments (plist-get function-result :truncated-fields)))
+          (should (<= (length (plist-get variable-result :custom-type)) 20))
+          (should (memq :custom-type (plist-get variable-result :truncated-fields))))
+      (fmakunbound function)
+      (makunbound variable)
+      (mapc (lambda (property) (put variable property nil))
+            '(variable-documentation standard-value custom-type)))))
+
+(ert-deftest benedict-introspect-tool-has-structured-meta-and-error ()
+  (let ((tool (benedict-tool-get 'describe)) result)
+    (let ((invocation (benedict-invocation-create
+                       :id "describe" :name 'describe
+                       :arguments '(:kind "function" :name "benedict-tool-register")
+                       :tool tool)))
+      (funcall (benedict-tool-handler tool) invocation (lambda (value) (setq result value)))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :kind) 'function)))
+    (let ((invocation (benedict-invocation-create
+                       :id "bad" :name 'describe
+                       :arguments '(:kind "function" :name "not-a-function")
+                       :tool tool)))
+      (funcall (benedict-tool-handler tool) invocation (lambda (value) (setq result value)))
+      (should (benedict-tool-result-value-error-p result))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
+                  'benedict-introspect-error)))))
 
 (provide 'benedict-introspect-test)
 ;;; benedict-introspect-test.el ends here

@@ -1002,8 +1002,11 @@ any.
 
 File reads prefer an existing visiting buffer and return both its source and
 modified status, so an agent cannot mistake unsaved text for disk content.
-Writes and edits apply only to disk, require the exact SHA-256 identity from a
-prior read (or `missing` for creation), and refuse a modified visiting buffer.
+Writes and edits apply only to disk, require the SHA-256 identity of the exact
+disk bytes from a prior read (or `missing` for creation), preserve the detected
+coding system and EOL convention, and refuse a modified visiting buffer.  A
+buffer-text identity is reported separately and is never accepted as the disk
+guard.
 An anchored edit must match exactly once.  The extension rechecks disk directly
 before mutation, refreshes a clean visiting buffer after success, and returns
 changed paths and a textual diff.  These mutations are outside transcript

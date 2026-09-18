@@ -36,7 +36,7 @@
 
 (ert-deftest benedict-files-write-refuses-dirty-visiting-buffer ()
   (benedict-files-test--with-file "disk"
-    (let* ((identity (plist-get (benedict-files-read path) :identity))
+    (let* ((identity (plist-get (benedict-files-read path) :disk-identity))
            (buffer (find-file-noselect path)))
       (with-current-buffer buffer (goto-char (point-max)) (insert " unsaved"))
       (should-error (benedict-files-write path "replacement" identity)
@@ -46,10 +46,10 @@
 (ert-deftest benedict-files-write-refreshes-clean-buffer-and-preserves-point ()
   (benedict-files-test--with-file "abcdef"
     (let* ((buffer (find-file-noselect path))
-           (identity (plist-get (benedict-files-read path) :identity)))
+           (identity (plist-get (benedict-files-read path) :disk-identity)))
       (with-current-buffer buffer (goto-char 4))
       (let ((result (benedict-files-write path "abcXYZdef" identity)))
-        (should (equal (plist-get result :changed-paths) (list path)))
+        (should (equal (plist-get result :changed-paths) (list (file-truename path))))
         (should (string-match-p "^-abcdef" (plist-get result :diff)))
         (with-current-buffer buffer
           (should (equal (buffer-string) "abcXYZdef"))
@@ -57,7 +57,7 @@
 
 (ert-deftest benedict-files-edit-rejects-stale-and-ambiguous-anchors ()
   (benedict-files-test--with-file "same same"
-    (let ((identity (plist-get (benedict-files-read path) :identity)))
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
       (should-error (benedict-files-edit path "same" "new" identity)
                     :type 'benedict-files-ambiguous)
       (with-temp-file path (insert "other"))
@@ -77,6 +77,150 @@
                                (and (eq (plist-get match :source) 'buffer)
                                     (plist-get match :buffer-modified)))
                              matches))))))
+
+(ert-deftest benedict-files-disk-identity-detects-byte-only-eol-change ()
+  (benedict-files-test--with-file "one\ntwo\n"
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region "one\r\ntwo\r\n" nil path nil 'silent))
+      (should-error (benedict-files-edit path "two" "three" identity)
+                    :type 'benedict-files-stale))))
+
+(ert-deftest benedict-files-edit-preserves-crlf-and-unrelated-bytes ()
+  (benedict-files-test--with-file "placeholder"
+    (let ((coding-system-for-write 'no-conversion))
+      (write-region "alpha\r\nbeta\r\ngamma\r\n" nil path nil 'silent))
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+      (benedict-files-edit path "beta" "BETA" identity)
+      (with-temp-buffer
+        (set-buffer-multibyte nil) (insert-file-contents-literally path)
+        (should (equal (buffer-string) "alpha\r\nBETA\r\ngamma\r\n"))))))
+
+(ert-deftest benedict-files-edit-preserves-non-utf8-coding ()
+  (benedict-files-test--with-file "placeholder"
+    (let ((coding-system-for-write 'iso-latin-1-unix))
+      (write-region "café old" nil path nil 'silent))
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+      (benedict-files-edit path "old" "new" identity)
+      (with-temp-buffer
+        (set-buffer-multibyte nil) (insert-file-contents-literally path)
+        (should (equal (buffer-string) (unibyte-string ?c ?a ?f 233 ?\s ?n ?e ?w)))))))
+
+(ert-deftest benedict-files-edit-rejects-overlapping-anchors ()
+  (benedict-files-test--with-file "aaa"
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+      (should-error (benedict-files-edit path "aa" "x" identity)
+                    :type 'benedict-files-ambiguous)
+      (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "aaa")))))
+
+(ert-deftest benedict-files-canonicalizes-aliases-for-results-and-buffer-safety ()
+  (let* ((directory (make-temp-file "benedict-files-alias-" t))
+         (target (expand-file-name "target" directory))
+         (alias (expand-file-name "alias" directory)))
+    (unwind-protect
+        (progn
+          (with-temp-file target (insert "old"))
+          (make-symbolic-link target alias)
+          (let* ((buffer (find-file-noselect alias))
+                 (read (benedict-files-read alias)))
+            (should (equal (plist-get read :path) (file-truename target)))
+            (with-current-buffer buffer (goto-char (point-max)) (insert "dirty"))
+            (should-error (benedict-files-write alias "new" (plist-get read :disk-identity))
+                          :type 'benedict-files-dirty-buffer)))
+      (dolist (buffer (buffer-list))
+        (when-let ((file (buffer-local-value 'buffer-file-name buffer)))
+          (when (string-prefix-p directory file) (kill-buffer buffer))))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-canonical-target-survives-symlink-retarget ()
+  (let* ((directory (make-temp-file "benedict-files-retarget-" t))
+         (one (expand-file-name "one" directory)) (two (expand-file-name "two" directory))
+         (alias (expand-file-name "alias" directory)))
+    (unwind-protect
+        (progn
+          (with-temp-file one (insert "old")) (with-temp-file two (insert "other"))
+          (make-symbolic-link one alias)
+          (let* ((read (benedict-files-read alias))
+                 (canonical (plist-get read :path)))
+            (delete-file alias) (make-symbolic-link two alias)
+            (benedict-files-edit canonical "old" "new" (plist-get read :disk-identity))
+            (should (equal (with-temp-buffer (insert-file-contents one) (buffer-string)) "new"))
+            (should (equal (with-temp-buffer (insert-file-contents two) (buffer-string)) "other"))))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-read-refreshes-clean-stale-buffer ()
+  (benedict-files-test--with-file "old"
+    (let ((buffer (find-file-noselect path)))
+      (with-current-buffer buffer (goto-char 2))
+      (with-temp-file path (insert "new disk"))
+      (set-file-times path (time-add (current-time) 2))
+      (let ((read (benedict-files-read path)))
+        (should (equal (plist-get read :content) "new disk"))
+        (with-current-buffer buffer (should (= (point) 2)))))))
+
+(ert-deftest benedict-files-search-enforces-every-bound ()
+  (benedict-files-test--with-file "hit-abcdefghij\nhit-two"
+    (let ((match-cut (benedict-files-search path "hit" :max-match-characters 5))
+          (total-cut (benedict-files-search path "hit" :max-output-characters 6))
+          (buffer (find-file-noselect path)))
+      (should (memq 'match-characters (plist-get match-cut :truncation-reasons)))
+      (should (memq 'output-characters (plist-get total-cut :truncation-reasons)))
+      (with-current-buffer buffer (goto-char (point-max)) (insert (make-string 50 ?x)))
+      (let ((size-cut (benedict-files-search path "hit" :max-file-size 10)))
+        (should (= (plist-get size-cut :count) 0))
+        (should (memq 'file-size (plist-get size-cut :truncation-reasons)))))))
+
+(ert-deftest benedict-files-search-refuses-an-explicit-missing-path ()
+  (should-error (benedict-files-search
+                 (expand-file-name "missing" temporary-file-directory) "x")
+                :type 'benedict-files-error))
+
+(ert-deftest benedict-files-search-bounds-visited-files ()
+  (let ((directory (make-temp-file "benedict-search-files-" t)))
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "a" directory) (insert "hit"))
+          (with-temp-file (expand-file-name "b" directory) (insert "hit"))
+          (let ((result (benedict-files-search directory "hit" :max-files 1)))
+            (should (= (plist-get result :files-visited) 1))
+            (should (memq 'files (plist-get result :truncation-reasons)))))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-write-follows-a-dangling-creation-alias-once ()
+  (let* ((directory (make-temp-file "benedict-create-alias-" t))
+         (target (expand-file-name "target" directory))
+         (alias (expand-file-name "alias" directory)))
+    (unwind-protect
+        (progn
+          (make-symbolic-link target alias)
+          (let ((result (benedict-files-write alias "created" "missing")))
+            (should (equal (plist-get result :path) (file-truename target)))
+            (should (file-symlink-p alias))
+            (should (equal (with-temp-buffer
+                             (insert-file-contents target) (buffer-string))
+                           "created"))))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-registered-tools-return-structured-meta-and-errors ()
+  (benedict-files-test--with-file "hello"
+    (let* ((tool (benedict-tool-get 'read-file)) result
+           (invocation (benedict-invocation-create
+                        :id "read" :name 'read-file
+                        :arguments (list :path path) :tool tool)))
+      (funcall (benedict-tool-handler tool) invocation (lambda (value) (setq result value)))
+      (should (equal (plist-get (benedict-tool-result-value-meta result) :path)
+                     (file-truename path)))
+      (should (plist-get (benedict-tool-schema tool) :properties))
+      (should (plist-member
+               (plist-get (benedict-tool-schema (benedict-tool-get 'search)) :properties)
+               :max_files))
+      (let* ((bad (benedict-invocation-create
+                   :id "bad" :name 'read-file
+                   :arguments (list :path "relative") :tool tool)))
+        (funcall (benedict-tool-handler tool) bad (lambda (value) (setq result value)))
+        (should (benedict-tool-result-value-error-p result))
+        (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
+                    'benedict-files-error))))))
 
 (provide 'benedict-files-test)
 ;;; benedict-files-test.el ends here

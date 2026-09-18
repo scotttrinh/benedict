@@ -140,8 +140,10 @@ Make the user's Emacs configuration load the file with =require= or =load=.
 Benedict does not own extension discovery or load order.  The user's Emacs
 configuration is the root of durable loading.
 
-Use =read-file= before =write-file= or =edit-file= and pass its content identity
-back with the mutation.  If the identity is stale, read again and preserve any
+Use =read-file= before =write-file= or =edit-file= and pass its
+=disk-identity= back with the mutation.  The separate =identity= describes the
+text source, which may be an unsaved buffer, and is not a write guard.  If the
+disk identity is stale, read again and preserve any
 unrelated disk changes.  If a visiting buffer is modified, save or revert it
 deliberately before retrying; file tools never overwrite unsaved buffer work.
 After writing an extension, load it with =(load-file "/absolute/path.el")=.
