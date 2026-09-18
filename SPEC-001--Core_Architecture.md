@@ -1963,7 +1963,12 @@ this asynchronous contract while start, inspect, and cancel are immediate tools.
 
 `benedict-artifacts` stores append-only process streams beneath a directory
 named by the owning session id.  Artifact ids and owner ids are validated
-before deriving a path.  Reads always receive the current session implicitly,
+before deriving a path.  Every create, append, read, delete, and metadata lookup
+canonicalizes the configured root and requires the owner directory to resolve
+to exactly that session's child directory.  Symlinked owner directories and
+artifact leaves, including dangling leaves, are rejected; an artifact cannot
+alias another session or escape the canonical owner.  Reads always receive the
+current session implicitly,
 accept a zero-based byte start and optional byte length, and return the exact
 range, total size, and truncation status.  A different owner therefore resolves
 in a different directory.  Missing output signals

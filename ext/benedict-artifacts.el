@@ -51,7 +51,7 @@ When nil, use an \"artifacts\" directory beside the session logs."
     id))
 
 (defun benedict-artifacts--path (session artifact-id)
-  "Return the checked path for SESSION and ARTIFACT-ID."
+  "Return the lexical storage path for SESSION and ARTIFACT-ID."
   (unless (and (stringp artifact-id)
                (string-match-p benedict-artifacts-id-regexp artifact-id))
     (signal 'benedict-artifacts-error (list "Invalid artifact id" artifact-id)))
@@ -59,17 +59,64 @@ When nil, use an \"artifacts\" directory beside the session logs."
                     (expand-file-name (benedict-artifacts--owner session)
                                       (benedict-artifacts--root))))
 
+(defun benedict-artifacts--owner-directory (session &optional create)
+  "Return SESSION's canonical owner directory, creating it when CREATE.
+The configured root is canonicalized, but an owner directory must be a real
+directory at its expected canonical location rather than a symlink.  Signal
+`benedict-artifacts-missing' when it is absent for a read operation and
+`benedict-artifacts-ownership' when its identity is unsafe."
+  (let ((root (benedict-artifacts--root)))
+    (when create (make-directory root t))
+    (unless (file-directory-p root)
+      (signal 'benedict-artifacts-missing (list "Artifact root is missing" root)))
+    (let* ((canonical-root (file-name-as-directory (file-truename root)))
+           (owner-id (benedict-artifacts--owner session))
+           (owner (expand-file-name owner-id root))
+           (expected (file-name-as-directory
+                      (expand-file-name owner-id canonical-root))))
+      (when create (make-directory owner t))
+      (unless (file-directory-p owner)
+        (signal 'benedict-artifacts-missing
+                (list "Artifact owner directory is missing" owner-id)))
+      (when (file-symlink-p owner)
+        (signal 'benedict-artifacts-ownership
+                (list "Artifact owner directory is a symlink" owner-id)))
+      (let ((canonical-owner (file-name-as-directory (file-truename owner))))
+        (unless (equal canonical-owner expected)
+          (signal 'benedict-artifacts-ownership
+                  (list "Artifact owner directory escaped its root" owner-id)))
+        canonical-owner))))
+
+(defun benedict-artifacts--checked-path (session artifact-id &optional create)
+  "Return an ownership-checked path for SESSION's ARTIFACT-ID.
+When CREATE is non-nil, create the owning directories but never follow an
+artifact-leaf symlink.  Existing leaves must canonicalize inside the canonical
+owner directory.  Signal `benedict-artifacts-ownership' for any escape."
+  ;; Validate both ids before creating directories.
+  (benedict-artifacts--path session artifact-id)
+  (let* ((owner (benedict-artifacts--owner-directory session create))
+         (path (expand-file-name artifact-id owner)))
+    ;; `file-symlink-p' detects dangling links for which `file-exists-p' is nil.
+    (when (file-symlink-p path)
+      (signal 'benedict-artifacts-ownership
+              (list "Artifact leaf is a symlink" artifact-id)))
+    (when (file-exists-p path)
+      (let ((canonical (file-truename path)))
+        (unless (equal (file-name-directory canonical) owner)
+          (signal 'benedict-artifacts-ownership
+                  (list "Artifact escaped its owner" artifact-id)))))
+    path))
+
 (defun benedict-artifacts-create (session artifact-id)
   "Create an empty artifact ARTIFACT-ID owned by SESSION and return its id.
 Signal `benedict-artifacts-error' when it already exists or cannot be created."
-  (let ((path (benedict-artifacts--path session artifact-id)))
+  (let ((path (benedict-artifacts--checked-path session artifact-id t)))
     (condition-case error
         (progn
-          (make-directory (file-name-directory path) t)
           (when (file-exists-p path)
             (signal 'benedict-artifacts-error
                     (list "Artifact already exists" artifact-id)))
-          (write-region "" nil path nil 'silent)
+          (write-region "" nil path nil 'silent nil 'excl)
           artifact-id)
       (file-error
        (signal 'benedict-artifacts-error
@@ -78,7 +125,7 @@ Signal `benedict-artifacts-error' when it already exists or cannot be created."
 (defun benedict-artifacts-append (session artifact-id text)
   "Append TEXT to SESSION's ARTIFACT-ID and return its byte size.
 Signal `benedict-artifacts-missing' when the artifact does not exist."
-  (let ((path (benedict-artifacts--path session artifact-id)))
+  (let ((path (benedict-artifacts--checked-path session artifact-id)))
     (unless (file-regular-p path)
       (signal 'benedict-artifacts-missing (list artifact-id)))
     (condition-case error
@@ -92,7 +139,7 @@ Signal `benedict-artifacts-missing' when the artifact does not exist."
 (defun benedict-artifacts-delete (session artifact-id)
   "Delete SESSION's ARTIFACT-ID and return non-nil when it existed.
 Signal `benedict-artifacts-error' when an existing artifact cannot be deleted."
-  (let ((path (benedict-artifacts--path session artifact-id)))
+  (let ((path (benedict-artifacts--checked-path session artifact-id)))
     (when (file-exists-p path)
       (condition-case error
           (progn (delete-file path) t)
@@ -110,7 +157,7 @@ Signal `benedict-artifacts-missing' for an absent artifact,
   (unless (and (integerp start) (>= start 0)
                (or (null length) (and (integerp length) (> length 0))))
     (signal 'benedict-artifacts-error (list "Invalid artifact range" start length)))
-  (let ((path (benedict-artifacts--path session artifact-id)))
+  (let ((path (benedict-artifacts--checked-path session artifact-id)))
     (unless (file-regular-p path)
       (signal 'benedict-artifacts-missing (list artifact-id)))
     (let* ((size (file-attribute-size (file-attributes path)))

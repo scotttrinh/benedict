@@ -114,6 +114,61 @@
       (should-error (benedict-artifacts-read owner "output.log")
                     :type 'benedict-artifacts-missing))))
 
+(ert-deftest benedict-artifacts-reject-cross-owner-symlink-leaves ()
+  "A symlink cannot let one session read, append, or delete another's output."
+  (benedict-process-test-with-storage
+    (let* ((owner (benedict-session-create :id "artifact-owner-a"))
+           (other (benedict-session-create :id "artifact-owner-b"))
+           (artifact "private.log")
+           (owner-path (progn
+                         (benedict-artifacts-create owner artifact)
+                         (benedict-artifacts-append owner artifact "private")
+                         (benedict-artifacts--path owner artifact)))
+           (other-path (benedict-artifacts--path other artifact)))
+      (make-directory (file-name-directory other-path) t)
+      (make-symbolic-link owner-path other-path)
+      (should-error (benedict-artifacts-read other artifact)
+                    :type 'benedict-artifacts-ownership)
+      (should-error (benedict-artifacts-append other artifact "-changed")
+                    :type 'benedict-artifacts-ownership)
+      (should-error (benedict-artifacts-delete other artifact)
+                    :type 'benedict-artifacts-ownership)
+      (should (equal (plist-get (benedict-artifacts-read owner artifact) :content)
+                     "private")))))
+
+(ert-deftest benedict-artifacts-create-rejects-dangling-symlink ()
+  "Creating through a dangling artifact symlink cannot write outside its owner."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create :id "dangling-artifact-owner"))
+           (artifact "output.log")
+           (leaf (benedict-artifacts--path session artifact))
+           (outside (expand-file-name "outside-owner.log"
+                                      benedict-artifacts-directory)))
+      (make-directory (file-name-directory leaf) t)
+      (make-symbolic-link outside leaf)
+      (should-error (benedict-artifacts-create session artifact)
+                    :type 'benedict-artifacts-ownership)
+      (should-not (file-exists-p outside))
+      (should (file-symlink-p leaf)))))
+
+(ert-deftest benedict-artifacts-rejects-symlinked-owner-directory ()
+  "An owner directory cannot alias another session's canonical directory."
+  (benedict-process-test-with-storage
+    (let* ((owner (benedict-session-create :id "real-artifact-owner"))
+           (other (benedict-session-create :id "linked-artifact-owner"))
+           (artifact "output.log")
+           (_ (benedict-artifacts-create owner artifact))
+           (owner-directory (file-name-directory
+                             (benedict-artifacts--path owner artifact)))
+           (other-directory (file-name-directory
+                             (benedict-artifacts--path other artifact))))
+      (make-symbolic-link (directory-file-name owner-directory)
+                          (directory-file-name other-directory))
+      (should-error (benedict-artifacts-read other artifact)
+                    :type 'benedict-artifacts-ownership)
+      (should-error (benedict-artifacts-create other "new.log")
+                    :type 'benedict-artifacts-ownership))))
+
 (ert-deftest benedict-process-cancel-kills-descendant-process-group ()
   "Escalation kills a TERM-resistant descendant or reports unverifiable cleanup."
   (benedict-process-test-with-storage
