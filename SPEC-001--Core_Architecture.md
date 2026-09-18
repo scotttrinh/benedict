@@ -1967,8 +1967,11 @@ before deriving a path.  Every create, append, read, delete, and metadata lookup
 canonicalizes the configured root and requires the owner directory to resolve
 to exactly that session's child directory.  Symlinked owner directories and
 artifact leaves, including dangling leaves, are rejected; an artifact cannot
-alias another session or escape the canonical owner.  Reads always receive the
-current session implicitly,
+alias another session or escape the canonical owner.  Multiply-linked artifact
+leaves are also rejected on every operation, preventing a hard link in another
+owner namespace from reading, changing, or deleting retained output.  A
+dangling owner-directory symlink is an ownership violation rather than a
+missing directory.  Reads always receive the current session implicitly,
 accept a zero-based byte start and optional byte length, and return the exact
 range, total size, and truncation status.  A different owner therefore resolves
 in a different directory.  Missing output signals
@@ -1981,6 +1984,12 @@ close/invalidation operation: it cancels every live job, increments generations,
 drops waiters and handles, and removes both hooks.  Workspace assembly registers
 this pair under the durable extension name `process`; rollback and workspace
 invalidation therefore use the same cleanup path.
+
+Live jobs are indexed first by session object identity and then by stable job-id
+string.  Normal mutation of a session's transcript, hooks, queues, or properties
+therefore cannot change lookup semantics.  A separately reconstructed session
+with the same durable id remains a different owner and sees runtime jobs as
+unknown.
 
 For a local POSIX process, startup reads the actual process group and accepts it
 for tree signaling only when it equals the child pid and differs from Emacs's

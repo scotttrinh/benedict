@@ -96,8 +96,8 @@
     (benedict-distro
      :feature benedict-distro :files ("distro/benedict-distro.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
-                (benedict-eval "0.1.0") (benedict-files "0.1.0")
-                (benedict-artifacts "0.1.0") (benedict-introspect "0.1.0")
+                (benedict-artifacts "0.1.0") (benedict-eval "0.1.0")
+                (benedict-files "0.1.0") (benedict-introspect "0.1.0")
                 (benedict-process "0.1.0") (benedict-recovery "0.1.0")
                 (benedict-retry "0.1.0") (benedict-store "0.1.0")
                 (benedict-workspace "0.1.0")

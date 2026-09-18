@@ -74,13 +74,19 @@ directory at its expected canonical location rather than a symlink.  Signal
            (owner (expand-file-name owner-id root))
            (expected (file-name-as-directory
                       (expand-file-name owner-id canonical-root))))
-      (when create (make-directory owner t))
-      (unless (file-directory-p owner)
-        (signal 'benedict-artifacts-missing
-                (list "Artifact owner directory is missing" owner-id)))
+      ;; Test before `make-directory': a dangling owner link is not a
+      ;; directory, and mkdir would otherwise expose a raw file-already-exists
+      ;; error instead of the ownership violation.
       (when (file-symlink-p owner)
         (signal 'benedict-artifacts-ownership
                 (list "Artifact owner directory is a symlink" owner-id)))
+      (when create (make-directory owner t))
+      (when (file-symlink-p owner)
+        (signal 'benedict-artifacts-ownership
+                (list "Artifact owner directory is a symlink" owner-id)))
+      (unless (file-directory-p owner)
+        (signal 'benedict-artifacts-missing
+                (list "Artifact owner directory is missing" owner-id)))
       (let ((canonical-owner (file-name-as-directory (file-truename owner))))
         (unless (equal canonical-owner expected)
           (signal 'benedict-artifacts-ownership
@@ -101,10 +107,15 @@ owner directory.  Signal `benedict-artifacts-ownership' for any escape."
       (signal 'benedict-artifacts-ownership
               (list "Artifact leaf is a symlink" artifact-id)))
     (when (file-exists-p path)
-      (let ((canonical (file-truename path)))
+      (let ((canonical (file-truename path))
+            (links (file-attribute-link-number
+                    (file-attributes path 'integer))))
         (unless (equal (file-name-directory canonical) owner)
           (signal 'benedict-artifacts-ownership
-                  (list "Artifact escaped its owner" artifact-id)))))
+                  (list "Artifact escaped its owner" artifact-id)))
+        (when (and (integerp links) (> links 1))
+          (signal 'benedict-artifacts-ownership
+                  (list "Artifact leaf has multiple hard links" artifact-id links)))))
     path))
 
 (defun benedict-artifacts-create (session artifact-id)

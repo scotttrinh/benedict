@@ -10,8 +10,8 @@
 ;; Convenience dependency bundle.  Requiring it does not install policies.
 
 ;;; Code:
-(require 'benedict-eval)
 (require 'benedict-artifacts)
+(require 'benedict-eval)
 (require 'benedict-files)
 (require 'benedict-introspect)
 (require 'benedict-process)
@@ -21,5 +21,7 @@
 (require 'benedict-workspace)
 (require 'benedict-ui)
 (require 'benedict-headless)
+(benedict-workspace-register-extension
+ 'process #'benedict-process-attach #'benedict-process-detach)
 (provide 'benedict-distro)
 ;;; benedict-distro.el ends here

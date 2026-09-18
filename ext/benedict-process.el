@@ -54,20 +54,46 @@
   (started-at nil :documentation "Floating-point start time.")
   (ended-at nil :documentation "Floating-point completion time."))
 
-(defvar benedict-process--jobs (make-hash-table :test #'equal)
-  "Map (SESSION . JOB-ID) to live-image job records.")
+(defvar benedict-process--jobs (make-hash-table :test #'eq :weakness 'key)
+  "Map session identity to an equal-tested table of job ids and records.")
 (defvar benedict-process--counters (make-hash-table :test #'eq :weakness 'key)
   "Map session objects to their next job number.")
 (defvar benedict-process--after-spawn-function nil
   "Test seam called with a job after spawning and group validation.")
 
-(defun benedict-process--key (session job-id)
-  "Return the image-local lookup key for SESSION and JOB-ID."
-  (cons session job-id))
+(defun benedict-process--session-jobs (session &optional create)
+  "Return SESSION's identity-owned job table, creating it when CREATE."
+  (or (gethash session benedict-process--jobs)
+      (when create
+        (let ((table (make-hash-table :test #'equal)))
+          (puthash session table benedict-process--jobs)
+          table))))
+
+(defun benedict-process--lookup (session job-id)
+  "Return SESSION's JOB-ID record, or nil."
+  (when-let ((table (benedict-process--session-jobs session)))
+    (gethash job-id table)))
+
+(defun benedict-process--install (session job-id job)
+  "Install JOB under SESSION and JOB-ID and return JOB."
+  (puthash job-id job (benedict-process--session-jobs session t))
+  job)
+
+(defun benedict-process--remove (session job-id)
+  "Remove SESSION's JOB-ID and its empty identity table."
+  (when-let ((table (benedict-process--session-jobs session)))
+    (remhash job-id table)
+    (when (= (hash-table-count table) 0)
+      (remhash session benedict-process--jobs))))
+
+(defun benedict-process--map-session (session function)
+  "Call FUNCTION with each job owned by SESSION."
+  (when-let ((table (benedict-process--session-jobs session)))
+    (maphash (lambda (_id job) (funcall function job)) table)))
 
 (defun benedict-process--get (session job-id)
   "Return SESSION's JOB-ID or signal `benedict-process-unknown'."
-  (or (gethash (benedict-process--key session job-id) benedict-process--jobs)
+  (or (benedict-process--lookup session job-id)
       (signal 'benedict-process-unknown
               (list job-id "No live handle exists; resumed jobs have unknown state"))))
 
@@ -84,19 +110,15 @@
 
 (defun benedict-process--append (job artifact chunk)
   "Append CHUNK to JOB's ARTIFACT, ignoring output after detachment."
-  (when (gethash (benedict-process--key
-                  (benedict-process-job-session job)
-                  (benedict-process-job-id job))
-                 benedict-process--jobs)
+  (when (benedict-process--lookup (benedict-process-job-session job)
+                                  (benedict-process-job-id job))
     (benedict-artifacts-append (benedict-process-job-session job) artifact chunk)))
 
 (defun benedict-process--current-p (job generation)
   "Return non-nil when JOB is still installed at GENERATION."
   (and (= generation (benedict-process-job-generation job))
-       (eq job (gethash (benedict-process--key
-                         (benedict-process-job-session job)
-                         (benedict-process-job-id job))
-                        benedict-process--jobs))))
+       (eq job (benedict-process--lookup (benedict-process-job-session job)
+                                         (benedict-process-job-id job)))))
 
 (defun benedict-process--deliver (job generation callback)
   "Call CALLBACK for JOB only when its identity and GENERATION remain current."
@@ -132,10 +154,9 @@
 
 (defun benedict-process--sentinel (job process _event)
   "Record main PROCESS termination for JOB once."
-  (when (and (eq job (gethash (benedict-process--key
-                               (benedict-process-job-session job)
-                               (benedict-process-job-id job))
-                              benedict-process--jobs))
+  (when (and (eq job (benedict-process--lookup
+                      (benedict-process-job-session job)
+                      (benedict-process-job-id job)))
              (not (benedict-process-job-main-completed job))
              (memq (process-status process) '(exit signal failed)))
     (setf (benedict-process-job-main-completed job) t
@@ -146,10 +167,9 @@
 
 (defun benedict-process--stderr-sentinel (job process _event)
   "Record stderr PROCESS EOF for JOB once and attempt finalization."
-  (when (and (eq job (gethash (benedict-process--key
-                               (benedict-process-job-session job)
-                               (benedict-process-job-id job))
-                              benedict-process--jobs))
+  (when (and (eq job (benedict-process--lookup
+                      (benedict-process-job-session job)
+                      (benedict-process-job-id job)))
              (not (benedict-process-job-stderr-completed job))
              (memq (process-status process) '(closed exit signal failed)))
     (setf (benedict-process-job-stderr-completed job) t)
@@ -226,7 +246,7 @@ Signal `benedict-process-error' for invalid input or start failure."
             (benedict-artifacts-create session stdout)
             (setq stderr-attempted t)
             (benedict-artifacts-create session stderr)
-            (puthash (benedict-process--key session id) job benedict-process--jobs)
+            (benedict-process--install session id job)
             (setq registered t)
             (let ((default-directory cwd))
             (setq stderr-pipe
@@ -264,7 +284,7 @@ Signal `benedict-process-error' for invalid input or start failure."
          (dolist (handle (list process stderr-pipe))
            (when (processp handle) (ignore-errors (delete-process handle))))
          (when registered
-           (remhash (benedict-process--key session id) benedict-process--jobs))
+           (benedict-process--remove session id))
          ;; A start that never returned no useful artifact handles.  Remove
          ;; both empty/partial files rather than leaving unreachable output.
          (when (and stdout-attempted (not stdout-existed)
@@ -340,11 +360,9 @@ Signal `benedict-process-unknown' when no current-image handle exists."
                       (= owned-generation
                          (benedict-process-job-cleanup-generation owned-job))
                       (eq owned-job
-                          (gethash
-                           (benedict-process--key
-                            (benedict-process-job-session owned-job)
-                            (benedict-process-job-id owned-job))
-                           benedict-process--jobs))
+                          (benedict-process--lookup
+                           (benedict-process-job-session owned-job)
+                           (benedict-process-job-id owned-job)))
                       (= owned-group
                          (or (benedict-process-job-process-group owned-job) -1)))
                  (setf (benedict-process-job-kill-timer owned-job) nil)
@@ -400,32 +418,25 @@ the session has no current-image handle."
 (defun benedict-process-cancel-all (session)
   "Cancel every live process owned by SESSION and return the number requested."
   (let ((count 0))
-    (maphash
-     (lambda (key job)
-       (when (and (eq (car key) session)
-                  (not (benedict-process-job-completed job)))
+    (benedict-process--map-session
+     session
+     (lambda (job)
+       (when (not (benedict-process-job-completed job))
          (cl-incf count)
          (ignore-errors (benedict-process-cancel session
-                                                  (benedict-process-job-id job)))))
-     benedict-process--jobs)
+                                                  (benedict-process-job-id job))))))
     count))
 
 (defun benedict-process--on-run-end (session)
   "Cancel SESSION jobs when its run ended by abort."
   (when (eq (benedict-session-stop-reason session) 'aborted)
-    (maphash (lambda (key job)
-               (when (eq (car key) session)
-                 (benedict-process--invalidate-waiters job)))
-             benedict-process--jobs)
+    (benedict-process--map-session session #'benedict-process--invalidate-waiters)
     (benedict-process-cancel-all session)))
 
 (defun benedict-process--on-state-change (session _old new)
   "Cancel SESSION jobs immediately when NEW is `stopping'."
   (when (eq new 'stopping)
-    (maphash (lambda (key job)
-               (when (eq (car key) session)
-                 (benedict-process--invalidate-waiters job)))
-             benedict-process--jobs)
+    (benedict-process--map-session session #'benedict-process--invalidate-waiters)
     (benedict-process-cancel-all session)))
 
 (defun benedict-process-attach (session &optional _root _settings)
@@ -438,17 +449,13 @@ the session has no current-image handle."
 
 (defun benedict-process-detach (session &optional _root _settings)
   "Cancel and invalidate SESSION jobs, remove hooks, and return SESSION."
-  ;; Invalidate first: cancellation can synchronously run sentinels, and a
-  ;; close operation must never deliver a callback retained by the old owner.
-  (maphash
-   (lambda (key job)
-     (when (eq (car key) session)
-       (benedict-process--invalidate-waiters job)))
-   benedict-process--jobs)
-  (benedict-process-cancel-all session)
-  (maphash
-   (lambda (key job)
-     (when (eq (car key) session)
+  (let (jobs)
+    (benedict-process--map-session session (lambda (job) (push job jobs)))
+    ;; Invalidate first: cancellation can synchronously run sentinels, and a
+    ;; close operation must never deliver a callback retained by the old owner.
+    (dolist (job jobs) (benedict-process--invalidate-waiters job))
+    (benedict-process-cancel-all session)
+    (dolist (job jobs)
        ;; Detachment removes the identity needed by an asynchronous escalation,
        ;; so complete it synchronously before dropping the job.
        (benedict-process--force-kill job)
@@ -457,8 +464,7 @@ the session has no current-image handle."
          (when (processp handle) (ignore-errors (delete-process handle))))
        (setf (benedict-process-job-process job) nil
              (benedict-process-job-stderr-process job) nil)
-       (remhash key benedict-process--jobs)))
-   benedict-process--jobs)
+       (benedict-process--remove session (benedict-process-job-id job))))
   (benedict-session-remove-hook session 'benedict-run-end-functions
                                 #'benedict-process--on-run-end)
   (benedict-session-remove-hook session 'benedict-state-change-functions
@@ -518,17 +524,6 @@ the session has no current-image handle."
                   (benedict-process-cancel benedict-current-session
                                            (benedict-tool-arg invocation :job_id)))
                (error (benedict-process--error-result error)))))
-
-(declare-function benedict-workspace-register-extension "benedict-workspace"
-                  (name assembler &optional cleanup))
-(defun benedict-process--register-workspace-extension ()
-  "Register the named process workspace attachment when available."
-  (benedict-workspace-register-extension
-   'process #'benedict-process-attach #'benedict-process-detach))
-(if (featurep 'benedict-workspace)
-    (benedict-process--register-workspace-extension)
-  (with-eval-after-load 'benedict-workspace
-    (benedict-process--register-workspace-extension)))
 
 (provide 'benedict-process)
 ;;; benedict-process.el ends here

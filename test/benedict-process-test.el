@@ -17,14 +17,17 @@
   (declare (indent 0) (debug t))
   `(let* ((root (make-temp-file "benedict-process-test-" t))
           (benedict-artifacts-directory root)
-          (benedict-process--jobs (make-hash-table :test #'equal))
+          (benedict-process--jobs (make-hash-table :test #'eq :weakness 'key))
           (benedict-process--counters (make-hash-table :test #'eq :weakness 'key)))
      (unwind-protect (progn ,@body)
-       (maphash (lambda (_key job)
-                  (ignore-errors
-                    (benedict-process-cancel
-                     (benedict-process-job-session job)
-                     (benedict-process-job-id job))))
+       (maphash (lambda (_session jobs)
+                  (maphash
+                   (lambda (_id job)
+                     (ignore-errors
+                       (benedict-process-cancel
+                        (benedict-process-job-session job)
+                        (benedict-process-job-id job))))
+                   jobs))
                 benedict-process--jobs)
        ;; Allow group cancellation and its bounded escalation to run before
        ;; deleting fixture directories.
@@ -101,6 +104,25 @@
       (should (= calls 1))
       (should (equal (plist-get waited :stdout) "shell-output")))))
 
+(ert-deftest benedict-process-job-lookup-survives-session-mutation ()
+  "Session transcript, hook, and property changes cannot orphan an owned job."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (result (benedict-process-start session :cwd default-directory
+                                           :argv '("sh" "-c" "sleep 30")))
+           (job-id (plist-get result :job-id))
+           waited)
+      (benedict-session-note session "Mutate the transcript")
+      (benedict-session-put session :mutable-property '(changed state))
+      (benedict-session-add-hook session 'benedict-entry-end-functions #'ignore 17)
+      (setf (benedict-session-follow-up-queue session) '("later"))
+      (should (equal (plist-get (benedict-process-inspect session job-id) :job-id)
+                     job-id))
+      (benedict-process-wait session job-id (lambda (value) (setq waited value)))
+      (benedict-process-cancel session job-id)
+      (benedict-process-test-wait-until (lambda () waited))
+      (should (eq (plist-get waited :status) 'cancelled)))))
+
 (ert-deftest benedict-artifacts-enforce-session-ownership-and-missing-errors ()
   "One session cannot read another's artifact, and deletion remains visible."
   (benedict-process-test-with-storage
@@ -168,6 +190,48 @@
                     :type 'benedict-artifacts-ownership)
       (should-error (benedict-artifacts-create other "new.log")
                     :type 'benedict-artifacts-ownership))))
+
+(ert-deftest benedict-artifacts-rejects-cross-owner-hard-links ()
+  "A multiply-linked leaf cannot alias or mutate another owner's artifact."
+  (benedict-process-test-with-storage
+    (let* ((owner (benedict-session-create :id "hardlink-owner-a"))
+           (other (benedict-session-create :id "hardlink-owner-b"))
+           (artifact "private.log")
+           (_ (benedict-artifacts-create owner artifact))
+           (_ (benedict-artifacts-append owner artifact "unchanged"))
+           (owner-path (benedict-artifacts--path owner artifact))
+           (other-path (benedict-artifacts--path other artifact)))
+      (make-directory (file-name-directory other-path) t)
+      (add-name-to-file owner-path other-path)
+      (should-error (benedict-artifacts-read other artifact)
+                    :type 'benedict-artifacts-ownership)
+      (should-error (benedict-artifacts-append other artifact "-changed")
+                    :type 'benedict-artifacts-ownership)
+      (should-error (benedict-artifacts-delete other artifact)
+                    :type 'benedict-artifacts-ownership)
+      (should (equal (with-temp-buffer
+                       (insert-file-contents owner-path)
+                       (buffer-string))
+                     "unchanged"))
+      (delete-file other-path)
+      (should (equal (plist-get (benedict-artifacts-read owner artifact) :content)
+                     "unchanged")))))
+
+(ert-deftest benedict-artifacts-rejects-dangling-owner-symlink ()
+  "A dangling owner link is an ownership error for reads and creates."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create :id "dangling-owner"))
+           (owner-directory (file-name-directory
+                             (benedict-artifacts--path session "output.log")))
+           (outside (expand-file-name "missing-owner-target"
+                                      benedict-artifacts-directory)))
+      (make-directory benedict-artifacts-directory t)
+      (make-symbolic-link outside (directory-file-name owner-directory))
+      (should-error (benedict-artifacts-read session "output.log")
+                    :type 'benedict-artifacts-ownership)
+      (should-error (benedict-artifacts-create session "output.log")
+                    :type 'benedict-artifacts-ownership)
+      (should-not (file-exists-p outside)))))
 
 (ert-deftest benedict-process-cancel-kills-descendant-process-group ()
   "Escalation kills a TERM-resistant descendant or reports unverifiable cleanup."
