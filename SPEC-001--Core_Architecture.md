@@ -142,6 +142,8 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-project.el` | distro | Captured project identity, scoped instructions, editor snapshots |
 | `benedict-workspace.el` | distro | Durable project-session assembly and recovery |
 | `benedict-files.el` | distro | structured `read-file`, `write-file`, `edit-file`, and `search` tools |
+| `benedict-artifacts.el` | distro | session-owned retained output and ranged reads |
+| `benedict-process.el` | distro | asynchronous subprocess jobs and lifecycle cleanup |
 | `benedict-introspect.el` | distro | bounded live function/variable documentation and apropos data |
 | `benedict-approvals.el` *(planned)* | distro | planned permission policy |
 | `benedict-retry.el` | distro | Visible request-attempt retry policy above sessions |
@@ -1934,7 +1936,52 @@ limit is 64 KiB and oversize content signals
 `benedict-project-context-too-large` instead of truncating silently.  Diagnostic
 snapshots contain the current Flymake severity, buffer range, and message.
 
-### 9.3.3 Visible request retry
+### 9.3.3 Asynchronous processes and retained artifacts
+
+`benedict-process-start` creates an extension-owned job and returns promptly.
+Every job has a stable opaque id, a captured absolute working directory, and
+one of two visible execution modes.  `argv` mode passes a nonempty string list
+directly to `make-process`; `shell` mode passes an explicitly labelled command
+to the configured shell.  The process environment is inherited at execution
+time but is never copied into configuration, results, or logs.  Configuration
+records contain neither credentials nor process objects.
+
+`benedict-process-inspect` is nonblocking.  It reports running, exited,
+signaled, or cancelled state, an exit status once known, bounded inline stdout
+and stderr, and the identifiers of their complete retained artifacts.
+`benedict-process-wait` retains a callback and completes it from the sentinel;
+it never polls synchronously or blocks the Emacs event loop.  Completion is
+guarded by both a per-job generation and a consumed terminal flag, so duplicate
+sentinel delivery, repeated cancellation, and callbacks retained by an older
+attachment are inert.  The `process-wait` tool uses this asynchronous contract
+while start, inspect, and cancel are immediate tools.
+
+`benedict-artifacts` stores append-only process streams beneath a directory
+named by the owning session id.  Artifact ids and owner ids are validated
+before deriving a path.  Reads always receive the current session implicitly,
+accept a zero-based byte start and optional byte length, and return the exact
+range, total size, and truncation status.  A different owner therefore resolves
+in a different directory.  Missing output signals
+`benedict-artifacts-missing`; callers never synthesize replacement text.
+
+`benedict-process-attach` installs named session-local state-change and run-end
+hooks.  Entering `stopping` cancels owned jobs immediately, and an aborted
+run-end repeats cancellation harmlessly.  `benedict-process-detach` is the
+close/invalidation operation: it cancels every live job, increments generations,
+drops waiters and handles, and removes both hooks.  Workspace assembly registers
+this pair under the durable extension name `process`; rollback and workspace
+invalidation therefore use the same cleanup path.
+
+On supported local POSIX platforms cancellation sends TERM to the negative
+subprocess pid, targeting the complete process group, and schedules a later
+KILL for the same group.  This includes descendants rather than only the
+immediate shell.  Other platforms cancel the immediate process and report tree
+cleanup as `unverifiable`.  After an Emacs crash or restart no process handle is
+reconstructed: inspection and waiting report an unknown job, no command is
+restarted, and already-written artifacts remain readable by their owning
+session when their ids are known from the transcript.
+
+### 9.3.4 Visible request retry
 
 The shipped `benedict-retry` extension observes terminal assistant entries and
 schedules a new run; it does not extend the session state machine.  Its

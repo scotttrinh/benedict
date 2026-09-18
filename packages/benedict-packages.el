@@ -63,6 +63,14 @@
     (benedict-store
      :feature benedict-store :files ("ext/benedict-store.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-artifacts
+     :feature benedict-artifacts :files ("ext/benedict-artifacts.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")
+                (benedict-store "0.1.0")))
+    (benedict-process
+     :feature benedict-process :files ("ext/benedict-process.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")
+                (benedict-artifacts "0.1.0")))
     (benedict-recovery
      :feature benedict-recovery :files ("ext/benedict-recovery.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
@@ -89,7 +97,8 @@
      :feature benedict-distro :files ("distro/benedict-distro.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
                 (benedict-eval "0.1.0") (benedict-files "0.1.0")
-                (benedict-introspect "0.1.0") (benedict-recovery "0.1.0")
+                (benedict-artifacts "0.1.0") (benedict-introspect "0.1.0")
+                (benedict-process "0.1.0") (benedict-recovery "0.1.0")
                 (benedict-retry "0.1.0") (benedict-store "0.1.0")
                 (benedict-workspace "0.1.0")
                 (benedict-ui "0.1.0") (benedict-headless "0.1.0"))))
