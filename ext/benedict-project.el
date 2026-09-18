@@ -65,13 +65,19 @@ This is the operation boundary for project work.  Signal
      ,@body))
 
 (defun benedict-project--canonical-path (path)
-  "Return PATH expanded without requiring its final component to exist."
-  (let ((expanded (expand-file-name path)))
-    (if (file-exists-p expanded)
-        (file-truename expanded)
-      (let ((parent (file-name-directory (directory-file-name expanded))))
-        (expand-file-name (file-name-nondirectory (directory-file-name expanded))
-                          (file-truename (or parent expanded)))))))
+  "Return canonical PATH, preserving suffixes below its nearest existing node.
+
+Resolve dangling symlinks through their declared targets.  For an ordinary
+missing path, resolve the nearest existing ancestor and append every missing
+component unchanged."
+  (let ((cursor (directory-file-name (expand-file-name path))) suffix)
+    (while (and (not (file-exists-p cursor))
+                (not (file-symlink-p cursor)))
+      (push (file-name-nondirectory cursor) suffix)
+      (setq cursor (directory-file-name (file-name-directory cursor))))
+    (setq cursor (file-truename cursor))
+    (dolist (component suffix cursor)
+      (setq cursor (expand-file-name component cursor)))))
 
 (defun benedict-project--path-in-root-p (path root)
   "Return non-nil when canonical PATH is ROOT or lies below it."

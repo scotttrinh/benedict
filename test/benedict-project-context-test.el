@@ -318,6 +318,18 @@
              (meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
         (should (equal (plist-get meta :path) (file-truename real)))))))
 
+(ert-deftest benedict-project-snapshot-resolves-dangling-future-source-symlink ()
+  "An in-root dangling alias records its canonical in-root future target."
+  (benedict-project-context-test--with-project root
+    (let* ((future (expand-file-name "future/subdir/source.el" root))
+           (alias (expand-file-name "alias.el" root))
+           (session (benedict-project-context-test--session root)))
+      (make-symbolic-link future alias)
+      (let* ((entry (benedict-project-attach-snapshot
+                     session "unsaved" :source alias :kind 'buffer :revision 1))
+             (meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
+        (should (equal (plist-get meta :path) (file-truename future)))))))
+
 (ert-deftest benedict-project-snapshot-enforces-project-and-size-boundaries ()
   "Attachments cannot cross roots or silently exceed the advertised limit."
   (benedict-project-context-test--with-project root
@@ -328,6 +340,13 @@
           session "x" :source (expand-file-name "other" outside)
           :kind 'buffer :revision 1)
          :type 'benedict-project-error)
+        (let ((outside-alias (expand-file-name "outside-alias" root))
+              (outside-future (expand-file-name "future/file" outside)))
+          (make-symbolic-link outside-future outside-alias)
+          (should-error
+           (benedict-project-attach-snapshot
+            session "x" :source outside-alias :kind 'buffer :revision 1)
+           :type 'benedict-project-error))
         (should-error
          (benedict-project-attach-snapshot
           session "long" :source (expand-file-name "inside" root)
