@@ -239,6 +239,7 @@ The result is a plist with `:issues' and successfully `:attached' configuration
 entries.  On failure, cleanup and session hook/property rollback have already
 run, and ATTACHED is nil."
   (let ((saved-hooks (copy-tree (benedict-session-hooks session)))
+        (saved-terminal-hooks (copy-tree (benedict-session-terminal-hooks session)))
         (saved-properties (copy-tree (benedict-session-properties session)))
         attached failure)
     (catch 'failed
@@ -265,6 +266,7 @@ run, and ATTACHED is nil."
             (benedict-project-with-root (plist-get config :root)
               (funcall cleanup session (plist-get config :root) (cdr extension))))))
       (setf (benedict-session-hooks session) saved-hooks
+            (benedict-session-terminal-hooks session) saved-terminal-hooks
             (benedict-session-properties session) saved-properties)
       (push (benedict-workspace--issue
              'extension (car failure)
@@ -439,6 +441,7 @@ reconstruction is not successful."
            (old-tools (benedict-session-tool-selection session))
            (old-prompt (benedict-session-system-prompt session))
            (old-hooks (copy-tree (benedict-session-hooks session)))
+           (old-terminal-hooks (copy-tree (benedict-session-terminal-hooks session)))
            (old-properties (copy-tree (benedict-session-properties session)))
            (old-root (benedict-workspace-root workspace))
            (old-config (benedict-workspace-configuration workspace))
@@ -481,6 +484,7 @@ reconstruction is not successful."
                (benedict-session-tool-selection session) old-tools
                (benedict-session-system-prompt session) old-prompt
                (benedict-session-hooks session) old-hooks
+               (benedict-session-terminal-hooks session) old-terminal-hooks
                (benedict-session-properties session) old-properties
                (benedict-workspace-root workspace) old-root
                (benedict-workspace-configuration workspace) old-config

@@ -634,9 +634,11 @@ displayed."
   (let ((buffer (get-buffer-create (format "*benedict: %s*"
                                            (benedict-session-id session)))))
     (with-current-buffer buffer
-      (benedict-chat-mode)
-      (setq benedict-chat--session session)
-      (setq benedict-chat--nodes (make-hash-table :test 'eq))
+      (unless (and (derived-mode-p 'benedict-chat-mode)
+                   (eq benedict-chat--session session))
+        (benedict-chat-mode)
+        (setq benedict-chat--session session)
+        (setq benedict-chat--nodes (make-hash-table :test 'eq)))
       (benedict-chat-attach session buffer)
       (when (benedict-session-get session :benedict-approvals)
         (benedict-approvals-set-presenter

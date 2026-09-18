@@ -514,6 +514,8 @@ asynchronous dispatch is fragile.
 ```elisp
 (benedict-session-add-hook session 'benedict-tool-dispatch-functions #'fn &optional depth)
 (benedict-session-remove-hook session 'benedict-tool-dispatch-functions #'fn)
+(benedict-session-set-terminal-hook session 'benedict-tool-dispatch-functions #'fn)
+(benedict-session-clear-terminal-hook session 'benedict-tool-dispatch-functions #'fn)
 ```
 
 This is the mechanism for scoped policy. It does not establish an isolation
@@ -546,6 +548,12 @@ depths retain Emacs's existing global tie behavior and session-local insertion
 order; repeated named session-local registration replaces and re-inserts the
 function. Authors whose policy chain depends on order should install those
 functions together in the appropriate scope.
+
+A session may additionally own one terminal function per hook. It always runs
+after global and ordinary session functions, including a greatest-depth function
+registered later. Installing a different terminal owner signals rather than
+silently weakening the existing boundary. Approval uses this position so no
+later router or rewriter can change an invocation after authorization.
 
 ### 4.5 Data model
 
@@ -2097,10 +2105,11 @@ always run before session-local hooks;
 negative depth cannot precede a global hook. Equal-depth global ties retain
 Emacs's existing behavior, while session-local ties retain insertion order.
 Repeated named session-local registration replaces and re-inserts the function.
-The convention is routing filters at depth 90, approval at the final session
-depth, and observation-only wrappers at depth -90. No mutating filter may run
-after approval. Install coupled routing and policy functions in the same scope;
-a global mutating filter cannot satisfy this ordering against a session policy.
+The convention is routing filters at depth 90, approval in the session's sole
+terminal position, and observation-only wrappers at depth -90. No mutating
+filter can run after approval. Install coupled routing and policy functions in
+the same scope; a global mutating filter cannot satisfy this ordering against a
+session policy.
 
 ### 9.6 Scope: how long a change lives
 

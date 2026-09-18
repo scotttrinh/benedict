@@ -340,6 +340,11 @@ Opaque here; `benedict-core' defines its shape and reads it.")
 Manage with `benedict-session-add-hook' and
 `benedict-session-remove-hook'; read with
 `benedict-session-hook-functions'.")
+  (terminal-hooks nil
+                  :documentation "Alist of hook symbol to its sole terminal session function.
+Manage with `benedict-session-set-terminal-hook' and
+`benedict-session-clear-terminal-hook'.  A terminal function always runs after
+global and ordinary session functions, regardless of later registrations.")
   (properties nil
               :documentation "Property list of extension-defined session state.
 Read and write with `benedict-session-get' and `benedict-session-put'.
@@ -596,10 +601,40 @@ Excludes the global list; see `benedict-session-hook-functions' for the
 list that actually runs."
   (mapcar #'car (cdr (assq hook (benedict-session-hooks session)))))
 
+(defun benedict-session-set-terminal-hook (session hook function)
+  "Set FUNCTION as SESSION's sole terminal function for HOOK.
+
+The terminal function always runs after global and ordinary session functions,
+including functions registered later at the greatest depth.  Reinstalling the
+same FUNCTION is idempotent.  Signal `benedict-session-error' when another
+terminal function already owns HOOK or FUNCTION is not callable.  Return
+FUNCTION."
+  (unless (functionp function)
+    (signal 'benedict-session-error (list "Terminal hook is not callable" function)))
+  (let ((existing (assq hook (benedict-session-terminal-hooks session))))
+    (when (and existing (not (equal (cdr existing) function)))
+      (signal 'benedict-session-error
+              (list "Terminal hook is already owned" hook (cdr existing))))
+    (if existing
+        (setcdr existing function)
+      (push (cons hook function) (benedict-session-terminal-hooks session))))
+  function)
+
+(defun benedict-session-clear-terminal-hook (session hook function)
+  "Clear FUNCTION as SESSION's terminal function for HOOK.
+Return non-nil when FUNCTION owned the terminal position."
+  (let* ((entry (assq hook (benedict-session-terminal-hooks session)))
+         (owned (and entry (equal (cdr entry) function))))
+    (when owned
+      (setf (benedict-session-terminal-hooks session)
+            (assq-delete-all hook (benedict-session-terminal-hooks session))))
+    owned))
+
 (defun benedict-session-hook-functions (session hook)
   "Return every function HOOK will call for SESSION, in run order.
 
-The default global value of HOOK comes first, then SESSION's own additions.
+The default global value of HOOK comes first, then SESSION's ordinary additions,
+then its sole terminal function when one is installed.
 SESSION may be nil, which returns the default global list alone.  The
 global value is read with `default-value', never from the active buffer;
 the t marker that `add-hook' uses for a buffer-local list is discarded.
@@ -616,7 +651,10 @@ until removed or until SESSION is discarded."
                        ((eq global t) nil)
                        ((functionp global) (list global))
                        (t global)))
-     (and session (benedict-session-local-hook-functions session hook)))))
+     (and session (benedict-session-local-hook-functions session hook))
+     (when-let ((terminal (and session
+                               (assq hook (benedict-session-terminal-hooks session)))))
+       (list (cdr terminal))))))
 
 ;;;; Hook runners
 

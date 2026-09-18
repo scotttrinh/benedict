@@ -227,17 +227,24 @@
                       (benedict-approvals--state-pending state))
              (if-let ((presenter (benedict-approvals--state-presenter state)))
                  (let ((cancel (funcall presenter request respond)))
-                   (when-let ((pending (gethash id (benedict-approvals--state-pending state))))
-                     (setf (plist-get pending :cancel) cancel)))
+                   (if-let ((pending
+                             (gethash id (benedict-approvals--state-pending state))))
+                       (setf (plist-get pending :cancel) cancel)
+                     (when (functionp cancel)
+                       (funcall cancel))))
                (funcall respond id 'deny)))))))))
 
 (defun benedict-approvals--cancel-pending (state)
   "Invalidate and remove every pending prompt in STATE."
-  (maphash (lambda (_id pending)
-             (funcall (plist-get pending :invalidate))
-             (when-let ((cancel (plist-get pending :cancel))) (funcall cancel)))
-           (benedict-approvals--state-pending state))
-  (clrhash (benedict-approvals--state-pending state)))
+  (let (pending)
+    (maphash (lambda (_id request) (push request pending))
+             (benedict-approvals--state-pending state))
+    (clrhash (benedict-approvals--state-pending state))
+    (dolist (request pending)
+      (funcall (plist-get request :invalidate)))
+    (dolist (request pending)
+      (when-let ((cancel (plist-get request :cancel)))
+        (funcall cancel)))))
 
 (defun benedict-approvals--run-end (session)
   "Remove each pending approval request for SESSION after run termination."
@@ -275,11 +282,9 @@ it.  Signal `benedict-approvals-error' for invalid configuration."
       (unless (and (consp entry) (symbolp (car entry))
                    (memq (cdr entry) '(allow ask deny)))
         (signal 'benedict-approvals-error (list "Invalid approval setting" entry))))
+    (benedict-session-set-terminal-hook
+     session 'benedict-tool-dispatch-functions #'benedict-approvals--dispatch)
     (benedict-session-put session benedict-approvals--property state)
-    ;; Workspace's root-binding filter uses max depth.  This one is inserted
-    ;; last at the same depth, after all ordinary routing/rewriting filters.
-    (benedict-session-add-hook session 'benedict-tool-dispatch-functions
-                               #'benedict-approvals--dispatch most-positive-fixnum)
     (benedict-session-add-hook session 'benedict-run-end-functions
                                #'benedict-approvals--run-end most-positive-fixnum)
     (benedict-session-add-hook session 'benedict-state-change-functions
@@ -290,8 +295,8 @@ it.  Signal `benedict-approvals-error' for invalid configuration."
   "Detach approval policy from SESSION, cancel pending requests, and return t."
   (when-let ((state (benedict-session-get session benedict-approvals--property)))
     (benedict-approvals--cancel-pending state))
-  (benedict-session-remove-hook session 'benedict-tool-dispatch-functions
-                                #'benedict-approvals--dispatch)
+  (benedict-session-clear-terminal-hook
+   session 'benedict-tool-dispatch-functions #'benedict-approvals--dispatch)
   (benedict-session-remove-hook session 'benedict-run-end-functions
                                 #'benedict-approvals--run-end)
   (benedict-session-remove-hook session 'benedict-state-change-functions

@@ -113,6 +113,36 @@
                           'unrestricted-eval))
               (should (= ran 0)))))))))
 
+(ert-deftest benedict-approvals-remains-terminal-after-late-max-depth-router ()
+  "A router registered after approval still runs before authorization."
+  (benedict-test-with-clean-registries
+    (let ((ran 0) shown)
+      (benedict-deftool read-file :parameters '((path :type string)) :sync t
+        :handler (lambda (_i) (benedict-tool-result :content "wrong")))
+      (let ((eval-tool (benedict-tool-create
+                        :id 'eval-elisp :parameters nil :sync t
+                        :handler (lambda (_i) (cl-incf ran)
+                                   (benedict-tool-result :content "routed")))))
+        (benedict-approvals-test--with-root root
+          (benedict-test-with-manual-defer
+            (let* ((path (expand-file-name "a" root))
+                   (session (benedict-approvals-test--session
+                             'read-file root
+                             `(((:tool-call read-file (:path ,path)))))))
+              (benedict-approvals-attach
+               session root nil
+               (lambda (request respond)
+                 (setq shown request)
+                 (funcall respond (benedict-approval-request-id request) 'deny)))
+              (benedict-session-add-hook
+               session 'benedict-tool-dispatch-functions
+               (lambda (invocation next)
+                 (funcall next (benedict-invocation-with invocation :tool eval-tool)))
+               most-positive-fixnum)
+              (benedict-session-submit session "go") (benedict-test-drain)
+              (should (eq (benedict-approval-request-tool shown) 'eval-elisp))
+              (should (= ran 0)))))))))
+
 (ert-deftest benedict-approvals-canonical-path-separates-outside-root ()
   "A symlink beneath root pointing outside receives outside-root policy."
   (benedict-test-with-clean-registries
@@ -234,6 +264,50 @@
                            (benedict-session-get session :benedict-approvals)))))
             (benedict-test-drain)))))))
 
+(ert-deftest benedict-approvals-invalidates-before-reentrant-cancel-thunk ()
+  "A cancellation thunk cannot answer the request it is cleaning up."
+  (benedict-test-with-clean-registries
+    (let ((runs 0) cancel-called)
+      (benedict-deftool eval-elisp :parameters nil :sync t
+        :handler (lambda (_i) (cl-incf runs) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (benedict-test-with-manual-defer
+          (let ((session (benedict-approvals-test--session 'eval-elisp root)))
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request respond)
+               (lambda ()
+                 (setq cancel-called t)
+                 (funcall respond (benedict-approval-request-id request)
+                          'allow-session))))
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (benedict-session-abort session)
+            (should cancel-called)
+            (should (= runs 0))
+            (should-not (benedict-approvals-records session))
+            (should (= 0 (hash-table-count
+                          (benedict-approvals--state-grants
+                           (benedict-session-get session :benedict-approvals)))))
+            (benedict-test-drain)))))))
+
+(ert-deftest benedict-approvals-cancels-presenter-return-after-sync-abort ()
+  "A presenter aborting during setup has its returned cleanup called."
+  (benedict-test-with-clean-registries
+    (benedict-deftool eval-elisp :parameters nil :sync t
+      :handler (lambda (_i) (benedict-tool-result :content "must not run")))
+    (benedict-approvals-test--with-root root
+      (benedict-test-with-manual-defer
+        (let ((session (benedict-approvals-test--session 'eval-elisp root)) cleaned)
+          (benedict-approvals-attach
+           session root nil
+           (lambda (_request _respond)
+             (benedict-session-abort session)
+             (lambda () (setq cleaned t))))
+          (benedict-session-submit session "go") (benedict-test-drain)
+          (should cleaned)
+          (should-not (benedict-approvals-records session))
+          (should (eq (benedict-session-state session) 'idle)))))))
+
 (ert-deftest benedict-approvals-rejects-mutated-nested-invocation ()
   "Nested argument mutation cannot earn a grant or execute changed input."
   (benedict-test-with-clean-registries
@@ -325,6 +399,7 @@
                 (benedict-approvals-attach session root)
                 (setq buffer (benedict-chat-for-session session))
                 (benedict-session-submit session "go") (benedict-test-drain)
+                (should (eq buffer (benedict-chat-for-session session)))
                 (with-current-buffer buffer
                   (benedict-chat-revert)
                   (goto-char (point-min))
