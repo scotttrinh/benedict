@@ -378,6 +378,43 @@
       (should (eq (plist-get waited :status) 'cancelled))
       (should (plist-get waited :handles-closed)))))
 
+(ert-deftest benedict-process-wait-tool-reports-missing-artifact ()
+  "The asynchronous wait tool completes with a structured inspection error."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (started (benedict-process-start session :cwd default-directory
+                                            :argv '("sh" "-c" "sleep 0.05")))
+           (job-id (plist-get started :job-id))
+           (invocation
+            (benedict-invocation-create
+             :id "wait-missing" :name 'process-wait
+             :arguments (list :job_id job-id)))
+           result)
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation (lambda (value) (setq result value))))
+      (benedict-artifacts-delete session (plist-get started :stdout-artifact))
+      (benedict-process-test-wait-until (lambda () result))
+      (should (benedict-tool-result-value-error-p result))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
+                  'benedict-artifacts-missing)))))
+
+(ert-deftest benedict-process-waiters-are-failure-isolated ()
+  "A throwing waiter cannot suppress a later waiter for the same terminal job."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (started (benedict-process-start session :cwd default-directory
+                                            :argv '("sh" "-c" "sleep 0.05")))
+           (job-id (plist-get started :job-id))
+           received
+           (inhibit-message t))
+      ;; Waiters are consumed in list order.  Register the receiver first so
+      ;; the throwing waiter is delivered first and exercises isolation.
+      (benedict-process-wait session job-id (lambda (value) (setq received value)))
+      (benedict-process-wait session job-id
+                             (lambda (_value) (error "Injected waiter failure")))
+      (benedict-process-test-wait-until (lambda () received))
+      (should (eq (plist-get received :status) 'exited)))))
+
 (ert-deftest benedict-process-start-failure-cleans-handles-and-artifacts ()
   "A missing executable leaves neither registered handles nor artifacts."
   (benedict-process-test-with-storage

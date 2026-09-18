@@ -1957,6 +1957,10 @@ Every pending callback and completed-job timer revalidates both the installed
 job object's identity and its generation immediately before delivery.  Abort,
 close, and invalidation increment that generation and cancel deferred timers;
 ordinary explicit cancellation retains its waiter and reports `cancelled`.
+Terminal inspection failures are delivered as condition data rather than
+escaping the sentinel; the `process-wait` tool converts them to a structured
+failed tool result.  Each waiter has its own error boundary, so a callback that
+signals is logged and cannot suppress later waiters.
 Duplicate sentinel delivery, repeated cancellation, and callbacks retained by
 an older run or attachment are therefore inert.  The `process-wait` tool uses
 this asynchronous contract while start, inspect, and cancel are immediate tools.

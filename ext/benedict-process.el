@@ -121,11 +121,21 @@
                                          (benedict-process-job-id job)))))
 
 (defun benedict-process--deliver (job generation callback)
-  "Call CALLBACK for JOB only when its identity and GENERATION remain current."
+  "Safely call CALLBACK for JOB when identity and GENERATION remain current.
+CALLBACK receives either a normal inspection plist or a plist whose `:error'
+value is inspection condition data.  Callback failures are logged and never
+escape into a process sentinel or timer."
   (when (benedict-process--current-p job generation)
-    (funcall callback
-             (benedict-process-inspect (benedict-process-job-session job)
-                                       (benedict-process-job-id job)))))
+    (let ((value
+           (condition-case error
+               (benedict-process-inspect (benedict-process-job-session job)
+                                         (benedict-process-job-id job))
+             (error (list :error error)))))
+      (condition-case error
+          (funcall callback value)
+        (error
+         (message "Benedict process waiter failed: %s"
+                  (error-message-string error)))))))
 
 (defun benedict-process--notify-waiters (job)
   "Consume and safely call JOB's waiters exactly once."
@@ -373,8 +383,10 @@ Signal `benedict-process-unknown' when no current-image handle exists."
 (defun benedict-process-wait (session job-id callback)
   "Arrange to call CALLBACK with JOB-ID's inspection without blocking Emacs.
 The callback is called once, immediately when the job is terminal or later from
-the process sentinel.  Return JOB-ID.  Signal `benedict-process-unknown' when
-SESSION does not own a current-image handle."
+the process sentinel.  When terminal inspection fails, CALLBACK instead receives
+`(:error CONDITION-DATA)'.  One callback's signal is logged and cannot prevent
+other waiters from running.  Return JOB-ID.  Signal `benedict-process-unknown'
+when SESSION does not own a current-image handle."
   (let ((job (benedict-process--get session job-id)))
     (if (benedict-process-job-completed job)
         (benedict-process--schedule-delivery job callback)
@@ -512,7 +524,10 @@ the session has no current-image handle."
              (condition-case error
                  (benedict-process-wait
                   benedict-current-session (benedict-tool-arg invocation :job_id)
-                  (lambda (value) (funcall done (benedict-process--result value))))
+                  (lambda (value)
+                    (if-let ((error (plist-get value :error)))
+                        (funcall done (benedict-process--error-result error))
+                      (funcall done (benedict-process--result value)))))
                (error (funcall done (benedict-process--error-result error))))))
 
 (benedict-deftool process-cancel :label "Cancel process"
