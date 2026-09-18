@@ -141,8 +141,8 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-eval.el` | distro | `eval-elisp` tool |
 | `benedict-project.el` | distro | Captured project identity, scoped instructions, editor snapshots |
 | `benedict-workspace.el` | distro | Durable project-session assembly and recovery |
-| `benedict-files.el` *(planned)* | distro | planned `read-file`, `write-file`, `edit-file`, `search` |
-| `benedict-introspect.el` *(planned)* | distro | planned `describe`, `apropos` tools |
+| `benedict-files.el` | distro | structured `read-file`, `write-file`, `edit-file`, and `search` tools |
+| `benedict-introspect.el` | distro | bounded live function/variable documentation and apropos data |
 | `benedict-approvals.el` *(planned)* | distro | planned permission policy |
 | `benedict-retry.el` | distro | Visible request-attempt retry policy above sessions |
 | `benedict-retry-http.el` | distro | Safe HTTP failure classification for request retry |
@@ -955,7 +955,7 @@ reconcile the outside world before choosing whether to resubmit.
 
 ### 6.5 Built-in tool set
 
-The distro ships five tools. Deliberately small.
+The distro ships six tools. Deliberately small.
 
 | Tool | Purpose |
 |---|---|
@@ -963,6 +963,7 @@ The distro ships five tools. Deliberately small.
 | `read-file` | Token-efficient file read with line ranges and truncation. |
 | `write-file` | Whole-file write. |
 | `edit-file` | Anchored string replacement, returns a structured diff. |
+| `search` | Bounded regexp search over an explicit file or directory. |
 | `describe` | `describe-function` / `describe-variable` / `apropos` as data. |
 
 `eval-elisp` is extension-owned and requires an explicit execution context for
@@ -998,6 +999,15 @@ there: a printed value really has lost its structure, whereas a form never lacke
 any.
 
 `describe` is the replacement for shipping a documentation directory. See §10.
+
+File reads prefer an existing visiting buffer and return both its source and
+modified status, so an agent cannot mistake unsaved text for disk content.
+Writes and edits apply only to disk, require the exact SHA-256 identity from a
+prior read (or `missing` for creation), and refuse a modified visiting buffer.
+An anchored edit must match exactly once.  The extension rechecks disk directly
+before mutation, refreshes a clean visiting buffer after success, and returns
+changed paths and a textual diff.  These mutations are outside transcript
+branching: switching or forking the transcript never claims to undo a file.
 
 ### 6.6 Session tool availability
 

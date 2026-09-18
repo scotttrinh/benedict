@@ -49,6 +49,12 @@
     (benedict-eval
      :feature benedict-eval :files ("ext/benedict-eval.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-files
+     :feature benedict-files :files ("ext/benedict-files.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-introspect
+     :feature benedict-introspect :files ("ext/benedict-introspect.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")))
     (benedict-retry
      :feature benedict-retry
      :files ("ext/benedict-retry.el" "ext/benedict-retry-http.el")
@@ -82,7 +88,8 @@
     (benedict-distro
      :feature benedict-distro :files ("distro/benedict-distro.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
-                (benedict-eval "0.1.0") (benedict-recovery "0.1.0")
+                (benedict-eval "0.1.0") (benedict-files "0.1.0")
+                (benedict-introspect "0.1.0") (benedict-recovery "0.1.0")
                 (benedict-retry "0.1.0") (benedict-store "0.1.0")
                 (benedict-workspace "0.1.0")
                 (benedict-ui "0.1.0") (benedict-headless "0.1.0"))))
