@@ -66,10 +66,12 @@ This is the operation boundary for project work.  Signal
 
 (defun benedict-project--canonical-path (path)
   "Return PATH expanded without requiring its final component to exist."
-  (let* ((expanded (expand-file-name path))
-         (parent (file-name-directory (directory-file-name expanded))))
-    (expand-file-name (file-name-nondirectory (directory-file-name expanded))
-                      (file-truename (or parent expanded)))))
+  (let ((expanded (expand-file-name path)))
+    (if (file-exists-p expanded)
+        (file-truename expanded)
+      (let ((parent (file-name-directory (directory-file-name expanded))))
+        (expand-file-name (file-name-nondirectory (directory-file-name expanded))
+                          (file-truename (or parent expanded)))))))
 
 (defun benedict-project--path-in-root-p (path root)
   "Return non-nil when canonical PATH is ROOT or lies below it."
@@ -104,7 +106,9 @@ descendant, so later entries have more specific precedence.  Signal
       (dolist (dir directories files)
         (let ((candidate (expand-file-name "AGENTS.md" dir)))
           (when (file-regular-p candidate)
-            (setq files (append files (list candidate)))))))))
+            (setq candidate (file-truename candidate))
+            (when (benedict-project--path-in-root-p candidate root)
+              (setq files (append files (list candidate))))))))))
 
 (defun benedict-project--read-instruction (path)
   "Return a persistence-safe instruction record for PATH."
@@ -134,6 +138,20 @@ descendant, so later entries have more specific precedence.  Signal
          (list :path (plist-get record :path)
                :identity (plist-get record :identity)))))
 
+(defun benedict-project--instruction-origin (entry)
+  "Return ENTRY's project instruction origin metadata, or nil."
+  (benedict-entry-meta-get entry :benedict-project-instruction))
+
+(defun benedict-project--matching-note (session record)
+  "Return SESSION's newest durable note matching instruction RECORD."
+  (seq-find
+   (lambda (entry)
+     (let ((origin (benedict-project--instruction-origin entry)))
+       (and origin
+            (equal (plist-get origin :path) (plist-get record :path))
+            (equal (plist-get origin :identity) (plist-get record :identity)))))
+   (reverse (benedict-session-path session))))
+
 (defun benedict-project-refresh-instructions (session &optional path)
   "Refresh SESSION's instructions for PATH and return applicable records.
 
@@ -161,38 +179,36 @@ Signal `benedict-project-error' for a missing session root or out-of-root PATH."
                     (lambda (item)
                       (equal (plist-get item :path) (plist-get record :path)))
                     active)))
-          (unless (and old (equal (plist-get old :identity)
-                                  (plist-get record :identity)))
+          (unless (or (and old (equal (plist-get old :identity)
+                                      (plist-get record :identity)))
+                      (benedict-project--matching-note session record))
             (benedict-project--instruction-note session record))))
       (setf (plist-get state :active) all))
     (benedict-session-put session benedict-project--instructions-key state)
     records))
 
 (defun benedict-project-active-instructions (session &optional path)
-  "Return inspectable active instruction records for SESSION.
+  "Return active instruction records for SESSION, refreshing when PATH is given.
 
 When PATH is non-nil, refresh and return only records applicable to that path.
-Each returned plist contains `:path', `:identity', and the inert `:text'."
+Each returned plist contains `:path', `:identity', and the inert `:text'.
+Signal `benedict-project-error' when PATH is outside the captured root."
   (copy-tree
    (if path
        (benedict-project-refresh-instructions session path)
      (plist-get (benedict-project--state session) :active))))
 
 (defun benedict-project--filter-instructions (entries session)
-  "Remove superseded project instruction notes from ENTRIES for SESSION."
-  (let ((active (plist-get (benedict-project--state session) :active)))
-    (seq-filter
-     (lambda (entry)
-       (if-let* ((origin (benedict-entry-meta-get
-                          entry :benedict-project-instruction)))
-           (seq-some
-            (lambda (record)
-              (and (equal (plist-get record :path) (plist-get origin :path))
-                   (equal (plist-get record :identity)
-                          (plist-get origin :identity))))
-            active)
-         t))
-     entries)))
+  "Replace project instruction notes in ENTRIES with SESSION's active set.
+
+Active notes are emitted exactly once in root-to-nested record order, ahead of
+ordinary conversation and attachment entries."
+  (let* ((active (plist-get (benedict-project--state session) :active))
+         (ordinary (seq-remove #'benedict-project--instruction-origin entries))
+         (notes (delq nil (mapcar (lambda (record)
+                                    (benedict-project--matching-note session record))
+                                  active))))
+    (append notes ordinary)))
 
 (defun benedict-project--prepare-instructions (request next _fail)
   "Refresh known instruction scopes before continuing REQUEST through NEXT."
@@ -201,6 +217,12 @@ Each returned plist contains `:path', `:identity', and the inert `:text'."
     (if (plist-get state :scope)
         (benedict-project-refresh-instructions session (plist-get state :scope))
       (benedict-project-refresh-instructions session))
+    ;; The kernel built REQUEST before asynchronous preparation began.  Replace
+    ;; that snapshot so this very request sees an edit or removal just read.
+    (setq request (copy-sequence request))
+    (plist-put request :entries
+               (benedict-project--filter-instructions
+                (plist-get request :entries) session))
     (funcall next request))
   nil)
 

@@ -1896,10 +1896,19 @@ and SHA-256 content identity.  `benedict-project-refresh-instructions` rereads
 the active scope deterministically before every provider request and before a
 new scoped editor snapshot.  Changed text is appended as a new durable context
 note.  Removed and superseded notes remain in append-only history but the
-session-local context filter excludes them from provider requests.  The active
-records, including their origin, identity, and text, are inspectable through
+session-local preparer replaces them in the already-built request context, so
+the request which observed a change cannot dispatch its earlier snapshot.
+Resume reuses a durable note with the same origin and identity.  Provider
+context contains each active note once in root-to-nested precedence order,
+independent of transcript chronology.  The active records, including their
+origin, identity, and text, are inspectable through
 `benedict-project-active-instructions`.  Their `:context` metadata is the seam
 that requires compaction to re-emit them under §5.6.
+
+Every instruction candidate and editor source resolves existing symlinks before
+containment is checked.  A missing future source resolves its existing parent.
+An `AGENTS.md` whose resolved target lies outside the captured root is ignored;
+its contents never enter transcript or provider context.
 
 Editor context is always an explicit immutable snapshot.
 `benedict-chat-attach-region`, `benedict-chat-attach-buffer`, and

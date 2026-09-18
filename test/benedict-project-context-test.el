@@ -29,6 +29,24 @@
     (benedict-project-attach-instructions session root)
     session))
 
+(defun benedict-project-context-test--instruction-texts (request)
+  "Return project instruction texts from fake provider REQUEST."
+  (mapcar #'benedict-entry-text
+          (seq-filter (lambda (entry)
+                        (benedict-entry-meta-get
+                         entry :benedict-project-instruction))
+                      (plist-get request :entries))))
+
+(defun benedict-project-context-test--assert-snapshot-meta (entry kind path text)
+  "Assert ENTRY metadata describes KIND, PATH, and TEXT completely."
+  (let ((meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
+    (should (benedict-entry-meta-get entry :context))
+    (should (eq (plist-get meta :kind) kind))
+    (should (equal (plist-get meta :path) (file-truename path)))
+    (should (integerp (plist-get meta :revision)))
+    (should (= (plist-get meta :bytes) (string-bytes text)))
+    (should (equal (plist-get meta :identity) (secure-hash 'sha256 text)))))
+
 (ert-deftest benedict-project-instructions-follow-path-precedence ()
   "Only root and ancestor instructions apply, ordered least to most specific."
   (benedict-project-context-test--with-project root
@@ -68,6 +86,33 @@
           (should (= (length context) 1))
           (should (string-match-p "second" (benedict-entry-text (car context)))))))))
 
+(ert-deftest benedict-project-current-request-sees-edits-and-removals ()
+  "Preparation refreshes instructions in the request already being dispatched."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((path (expand-file-name "AGENTS.md" root))
+             (script (benedict-provider-fake-script
+                      '(((:text "one")) ((:text "two")))))
+             (model (benedict-provider-fake-model script))
+             (session (benedict-session-create :model model)))
+        (benedict-project-context-test--write path "old rule")
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (benedict-project-context-test--write path "fresh rule")
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "first")
+          (benedict-test-drain)
+          (let ((texts (benedict-project-context-test--instruction-texts
+                        (car (benedict-provider-fake-requests script)))))
+            (should (= (length texts) 1))
+            (should (string-match-p "fresh rule" (car texts)))
+            (should-not (string-match-p "old rule" (car texts))))
+          (delete-file path)
+          (benedict-session-submit session "second")
+          (benedict-test-drain)
+          (should-not (benedict-project-context-test--instruction-texts
+                       (cadr (benedict-provider-fake-requests script)))))))))
+
 (ert-deftest benedict-project-instructions-are-session-scoped ()
   "Two project sessions cannot see one another's roots or instructions."
   (benedict-project-context-test--with-project first-root
@@ -87,6 +132,101 @@
         (should-error
          (benedict-project-refresh-instructions first second-root)
          :type 'benedict-project-error)))))
+
+(ert-deftest benedict-project-instruction-symlink-cannot-escape-root ()
+  "An AGENTS.md symlink outside the captured root contributes no text."
+  (benedict-project-context-test--with-project root
+    (benedict-project-context-test--with-project outside
+      (let ((secret (expand-file-name "outside-agents" outside)))
+        (benedict-project-context-test--write secret "outside secret")
+        (make-symbolic-link secret (expand-file-name "AGENTS.md" root))
+        (let ((session (benedict-project-context-test--session root)))
+          (should-not (benedict-project-active-instructions session))
+          (should-not (seq-some
+                       (lambda (entry)
+                         (string-match-p "outside secret"
+                                         (benedict-entry-text entry)))
+                       (benedict-session-path session))))))))
+
+(ert-deftest benedict-project-instructions-are-inert-and-precede-snapshots ()
+  "Instruction text is never evaluated and enters context before a snapshot."
+  (benedict-project-context-test--with-project root
+    (let* ((sentinel (expand-file-name "must-not-exist" root))
+           (source (expand-file-name "src/code.el" root))
+           (instructions (expand-file-name "src/AGENTS.md" root))
+           (text (format "(write-region \"bad\" nil %S)" sentinel))
+           (session nil))
+      (benedict-project-context-test--write instructions text)
+      (benedict-project-context-test--write source "code")
+      (setq session (benedict-project-context-test--session root))
+      (let ((snapshot (benedict-project-attach-snapshot
+                       session "code" :source source :kind 'buffer :revision 1)))
+        (should-not (file-exists-p sentinel))
+        (should (benedict-entry-meta-get snapshot :context))
+        (let* ((path (benedict-session-path session))
+               (instruction
+                (seq-find (lambda (entry)
+                            (benedict-entry-meta-get
+                             entry :benedict-project-instruction))
+                          path))
+               (instruction-position
+                (seq-position path instruction #'eq))
+               (snapshot-position (seq-position path snapshot #'eq)))
+          ;; Both are durable context notes, which is the compaction seam.
+          (should (benedict-entry-meta-get instruction :context))
+          (should instruction-position)
+          (should (< instruction-position snapshot-position)))))))
+
+(ert-deftest benedict-project-provider-order-is-root-to-nested-after-edits ()
+  "Independent instruction edits preserve deterministic specificity order."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((root-agents (expand-file-name "AGENTS.md" root))
+             (nested-agents (expand-file-name "src/AGENTS.md" root))
+             (target (expand-file-name "src/code.el" root))
+             (script (benedict-provider-fake-script '(((:text "done")))))
+             (session (benedict-session-create
+                       :model (benedict-provider-fake-model script))))
+        (benedict-project-context-test--write root-agents "root old")
+        (benedict-project-context-test--write nested-agents "nested old")
+        (benedict-project-context-test--write target "code")
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (benedict-project-refresh-instructions session target)
+        (benedict-project-context-test--write nested-agents "nested new")
+        (benedict-project-context-test--write root-agents "root new")
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "go")
+          (benedict-test-drain))
+        (let ((texts (benedict-project-context-test--instruction-texts
+                      (benedict-provider-fake-last-request script))))
+          (should (= (length texts) 2))
+          (should (string-match-p "root new" (car texts)))
+          (should (string-match-p "nested new" (cadr texts))))))))
+
+(ert-deftest benedict-project-resume-reuses-active-durable-note-once ()
+  "Workspace resume rehydrates current instructions without duplicating context."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-project-context-test--with-project root
+        (benedict-project-context-test--write
+         (expand-file-name "AGENTS.md" root) "durable rule")
+        (let* ((script (benedict-provider-fake-script
+                        '(((:text "first")) ((:text "resumed")))))
+               (model (benedict-provider-fake-model script)))
+          (benedict-test-with-manual-defer
+            (let* ((created (benedict-workspace-create :directory root :model model))
+                   (session (benedict-workspace-session created))
+                   (id (benedict-session-id session)))
+              (benedict-session-submit session "one")
+              (benedict-test-drain)
+              (let ((resumed (benedict-workspace-resume id)))
+                (benedict-session-submit (benedict-workspace-session resumed) "two")
+                (benedict-test-drain)
+                (let ((texts (benedict-project-context-test--instruction-texts
+                              (benedict-provider-fake-last-request script))))
+                  (should (= (length texts) 1))
+                  (should (string-match-p "durable rule" (car texts))))))))))))
 
 (ert-deftest benedict-chat-region-attachment-captures-unsaved-selection ()
   "A region snapshot contains selected buffer text before it reaches disk."
@@ -109,7 +249,9 @@
                                       (benedict-entry-text entry)))
               (should (eq (plist-get meta :kind) 'region))
               (should (equal (plist-get meta :path) (file-truename path)))
-              (should (= (length (plist-get meta :identity)) 64))))
+              (should (= (length (plist-get meta :identity)) 64))
+              (benedict-project-context-test--assert-snapshot-meta
+               entry 'region path "UNSAVED selection")))
         (set-buffer-modified-p nil)
         (kill-buffer buffer)))))
 
@@ -126,11 +268,8 @@
             (let ((entry (benedict-chat-attach-buffer session buffer)))
               (should (string-match-p "unsaved buffer"
                                       (benedict-entry-text entry)))
-              (should (eq (plist-get
-                           (benedict-entry-meta-get
-                            entry :benedict-editor-attachment)
-                           :kind)
-                          'buffer)))
+              (benedict-project-context-test--assert-snapshot-meta
+               entry 'buffer path "unsaved buffer"))
             (let ((diagnostic (flymake-make-diagnostic
                                buffer 1 8 :error "broken form")))
               (cl-letf (((symbol-function 'flymake-diagnostics)
@@ -138,13 +277,23 @@
                 (let ((entry (benedict-chat-attach-diagnostics session buffer)))
                   (should (string-match-p ":error 1-8: broken form"
                                           (benedict-entry-text entry)))
-                  (should (eq (plist-get
-                               (benedict-entry-meta-get
-                                entry :benedict-editor-attachment)
-                               :kind)
-                              'diagnostics))))))
+                  (benedict-project-context-test--assert-snapshot-meta
+                   entry 'diagnostics path ":error 1-8: broken form")))))
         (set-buffer-modified-p nil)
         (kill-buffer buffer)))))
+
+(ert-deftest benedict-project-snapshot-resolves-existing-source-symlink ()
+  "An in-root alias records the canonical in-root source path."
+  (benedict-project-context-test--with-project root
+    (let* ((real (expand-file-name "real.el" root))
+           (alias (expand-file-name "alias.el" root))
+           (session (benedict-project-context-test--session root)))
+      (benedict-project-context-test--write real "real")
+      (make-symbolic-link real alias)
+      (let* ((entry (benedict-project-attach-snapshot
+                     session "real" :source alias :kind 'buffer :revision 1))
+             (meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
+        (should (equal (plist-get meta :path) (file-truename real)))))))
 
 (ert-deftest benedict-project-snapshot-enforces-project-and-size-boundaries ()
   "Attachments cannot cross roots or silently exceed the advertised limit."

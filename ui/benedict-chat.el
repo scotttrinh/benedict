@@ -465,7 +465,9 @@ kernel queues it as steering -- so one binding covers both cases."
 
 The selected text is copied immediately, including unsaved edits.
 Interactively, use the active region in the current file buffer and select a
-live project chat."
+live project chat.  Signal `user-error' without a region, visited file, or live
+project chat; propagate `benedict-project-error' and
+`benedict-project-context-too-large' from snapshot attachment."
   (interactive
    (let ((buffer (current-buffer)))
      (unless (use-region-p) (user-error "No active region"))
@@ -483,7 +485,9 @@ live project chat."
   "Attach all visible text in BUFFER to SESSION as a snapshot.
 
 Unsaved edits are included.  Interactively, attach the current file buffer to
-a selected live project chat."
+a selected live project chat.  Signal `user-error' without a visited file or
+live project chat; propagate `benedict-project-error' and
+`benedict-project-context-too-large' from snapshot attachment."
   (interactive (list (benedict-chat--attachment-session) (current-buffer)))
   (let ((text (with-current-buffer buffer
                 (buffer-substring-no-properties (point-min) (point-max))))
@@ -497,7 +501,9 @@ a selected live project chat."
   "Attach current Flymake diagnostics in BUFFER to SESSION as a snapshot.
 
 Each line records severity, source range, and diagnostic text.  Interactively,
-use the current file buffer and select a live project chat."
+use the current file buffer and select a live project chat.  Signal `user-error'
+without a visited file or live project chat; propagate `benedict-project-error'
+and `benedict-project-context-too-large' from snapshot attachment."
   (interactive (list (benedict-chat--attachment-session) (current-buffer)))
   (let* ((diagnostics (with-current-buffer buffer
                         (flymake-diagnostics (point-min) (point-max))))
