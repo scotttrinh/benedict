@@ -58,6 +58,8 @@
   "Map (SESSION . JOB-ID) to live-image job records.")
 (defvar benedict-process--counters (make-hash-table :test #'eq :weakness 'key)
   "Map session objects to their next job number.")
+(defvar benedict-process--after-spawn-function nil
+  "Test seam called with a job after spawning and group validation.")
 
 (defun benedict-process--key (session job-id)
   "Return the image-local lookup key for SESSION and JOB-ID."
@@ -209,17 +211,21 @@ Signal `benedict-process-error' for invalid input or start failure."
          (had-state-hook (memq #'benedict-process--on-state-change
                                (benedict-session-local-hook-functions
                                 session 'benedict-state-change-functions)))
-         stdout-created stderr-created registered stderr-pipe process)
+         (stdout-path (benedict-artifacts--path session stdout))
+         (stderr-path (benedict-artifacts--path session stderr))
+         (stdout-existed (file-exists-p stdout-path))
+         (stderr-existed (file-exists-p stderr-path))
+         stdout-attempted stderr-attempted registered stderr-pipe process)
       (condition-case error
           (progn
             ;; Public starts are safe even when a caller did not use workspace
             ;; assembly.  The entire attachment and artifact setup is rolled
             ;; back when no job can be returned.
             (benedict-process-attach session)
+            (setq stdout-attempted t)
             (benedict-artifacts-create session stdout)
-            (setq stdout-created t)
+            (setq stderr-attempted t)
             (benedict-artifacts-create session stderr)
-            (setq stderr-created t)
             (puthash (benedict-process--key session id) job benedict-process--jobs)
             (setq registered t)
             (let ((default-directory cwd))
@@ -242,6 +248,8 @@ Signal `benedict-process-error' for invalid input or start failure."
                   (benedict-process-job-stderr-process job) stderr-pipe
                   (benedict-process-job-process-group job)
                   (benedict-process--group process))
+            (when benedict-process--after-spawn-function
+              (funcall benedict-process--after-spawn-function job))
             ;; Very short-lived processes can terminate during construction.
             (when (memq (process-status process) '(exit signal failed))
               (benedict-process--sentinel job process "already finished"))
@@ -249,15 +257,21 @@ Signal `benedict-process-error' for invalid input or start failure."
               (benedict-process--stderr-sentinel job stderr-pipe "already closed"))
             (benedict-process-inspect session id))
         (error
+         ;; Once a child exists, remove its validated tree before discarding
+         ;; the identity which guards asynchronous cleanup.
+         (when (and registered (processp process))
+           (benedict-process--force-kill job))
          (dolist (handle (list process stderr-pipe))
            (when (processp handle) (ignore-errors (delete-process handle))))
          (when registered
            (remhash (benedict-process--key session id) benedict-process--jobs))
          ;; A start that never returned no useful artifact handles.  Remove
          ;; both empty/partial files rather than leaving unreachable output.
-         (when stdout-created
+         (when (and stdout-attempted (not stdout-existed)
+                    (file-exists-p stdout-path))
            (ignore-errors (benedict-artifacts-delete session stdout)))
-         (when stderr-created
+         (when (and stderr-attempted (not stderr-existed)
+                    (file-exists-p stderr-path))
            (ignore-errors (benedict-artifacts-delete session stderr)))
          (unless had-run-hook
            (benedict-session-remove-hook session 'benedict-run-end-functions
@@ -314,6 +328,30 @@ Signal `benedict-process-unknown' when no current-image handle exists."
              (benedict-process--deliver job generation callback))))
     (push timer (benedict-process-job-wait-timers job))))
 
+(defun benedict-process--schedule-kill (job group)
+  "Schedule one guarded KILL fallback for JOB's validated GROUP."
+  (unless (benedict-process-job-kill-timer job)
+    (let ((generation (benedict-process-job-cleanup-generation job)))
+      (setf (benedict-process-job-kill-timer job)
+            (run-at-time
+             0.2 nil
+             (lambda (owned-job owned-group owned-generation)
+               (when (and
+                      (= owned-generation
+                         (benedict-process-job-cleanup-generation owned-job))
+                      (eq owned-job
+                          (gethash
+                           (benedict-process--key
+                            (benedict-process-job-session owned-job)
+                            (benedict-process-job-id owned-job))
+                           benedict-process--jobs))
+                      (= owned-group
+                         (or (benedict-process-job-process-group owned-job) -1)))
+                 (setf (benedict-process-job-kill-timer owned-job) nil)
+                 (cl-incf (benedict-process-job-cleanup-generation owned-job))
+                 (ignore-errors (signal-process (- owned-group) 'SIGKILL))))
+             job group generation)))))
+
 (defun benedict-process-wait (session job-id callback)
   "Arrange to call CALLBACK with JOB-ID's inspection without blocking Emacs.
 The callback is called once, immediately when the job is terminal or later from
@@ -340,37 +378,12 @@ the session has no current-image handle."
       (condition-case nil
           (if group
               (progn
-                (signal-process (- group) 'SIGTERM)
-                ;; Escalate from a later event-loop turn.  Retaining the
-                ;; validated group id still reaches descendants when the
-                ;; immediate command exits first.
-                (unless (benedict-process-job-kill-timer job)
-                  (let ((generation
-                         (benedict-process-job-cleanup-generation job)))
-                    (setf (benedict-process-job-kill-timer job)
-                          (run-at-time
-                           0.2 nil
-                           (lambda (owned-job owned-group owned-generation)
-                             (when (and
-                                    (= owned-generation
-                                       (benedict-process-job-cleanup-generation
-                                        owned-job))
-                                    (eq owned-job
-                                        (gethash
-                                         (benedict-process--key
-                                          (benedict-process-job-session owned-job)
-                                          (benedict-process-job-id owned-job))
-                                         benedict-process--jobs))
-                                    (= owned-group
-                                       (or (benedict-process-job-process-group
-                                            owned-job)
-                                           -1)))
-                               (setf (benedict-process-job-kill-timer owned-job) nil)
-                               (cl-incf
-                                (benedict-process-job-cleanup-generation owned-job))
-                               (ignore-errors
-                                 (signal-process (- owned-group) 'SIGKILL))))
-                           job group generation)))))
+                ;; Arm fallback first.  TERM itself can fail even though the
+                ;; validated group remains alive and still requires cleanup.
+                (benedict-process--schedule-kill job group)
+                ;; The guarded timer still reaches descendants if the
+                ;; immediate command exits before escalation.
+                (signal-process (- group) 'SIGTERM))
             (delete-process process))
         (error (when (process-live-p process) (delete-process process)))))
     (append (benedict-process-inspect session job-id)

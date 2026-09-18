@@ -1980,7 +1980,8 @@ invalidation therefore use the same cleanup path.
 For a local POSIX process, startup reads the actual process group and accepts it
 for tree signaling only when it equals the child pid and differs from Emacs's
 group.  Cancellation then sends TERM to that validated negative group id and
-schedules a separately guarded later KILL for the same group.  Main-process
+first schedules a separately guarded later KILL for the same group.  A TERM
+delivery error therefore cannot prevent escalation.  Main-process
 termination and stderr EOF do not cancel that escalation: a descendant may
 close inherited streams and resist TERM after job output is complete.  Abort
 preserves escalation, while detach synchronously sends the final KILL before it
@@ -1991,8 +1992,12 @@ targets the immediate process and reports tree cleanup as `unverifiable`.
 Start is one cleanup transaction covering lifecycle-hook attachment, both
 artifact creations, the stderr endpoint, the main process, and job registration.
 Failure closes every created process endpoint, removes every unreturned
-artifact, unregisters the job, and removes only hooks introduced by that start
-before signaling `benedict-process-error`.  After an Emacs crash or restart no
+artifact whose path was absent before this attempt, unregisters the job, and
+removes only hooks introduced by that start before signaling
+`benedict-process-error`.  An artifact creator that creates its path and then
+signals is covered, while a pre-existing collision is preserved.  Failure
+after spawning synchronously KILLs a validated group before its identity or
+endpoints are discarded.  After an Emacs crash or restart no
 process handle is reconstructed: inspection and waiting report an unknown job,
 no command is restarted, and already-written artifacts remain readable by their
 owning session when their ids are known from the transcript.

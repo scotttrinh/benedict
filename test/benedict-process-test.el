@@ -309,6 +309,122 @@
                     (null (directory-files owner-directory nil
                                            directory-files-no-dot-files-regexp))))))))
 
+(ert-deftest benedict-process-post-create-artifact-signals-roll-back-files ()
+  "An artifact creator that writes then signals leaves no staged setup behind."
+  (benedict-process-test-with-storage
+    (dolist (fail-at '(1 2))
+      (let* ((session (benedict-session-create
+                       :id (format "post-create-failure-%d" fail-at)))
+             (original (symbol-function 'benedict-artifacts-create))
+             (calls 0))
+        (cl-letf (((symbol-function 'benedict-artifacts-create)
+                   (lambda (owner artifact-id)
+                     (cl-incf calls)
+                     (prog1 (funcall original owner artifact-id)
+                       (when (= calls fail-at)
+                         (signal 'benedict-artifacts-error
+                                 '("injected post-create failure")))))))
+          (should-error
+           (benedict-process-start session :cwd default-directory
+                                   :argv '("sh" "-c" "exit 0"))
+           :type 'benedict-process-error))
+        (should (= calls fail-at))
+        (should (= (hash-table-count benedict-process--jobs) 0))
+        (should-not (benedict-session-local-hook-functions
+                     session 'benedict-run-end-functions))
+        (should-not (benedict-session-local-hook-functions
+                     session 'benedict-state-change-functions))
+        (let ((owner-directory
+               (expand-file-name (benedict-session-id session)
+                                 (benedict-artifacts--root))))
+          (should (or (not (file-directory-p owner-directory))
+                      (null (directory-files owner-directory nil
+                                             directory-files-no-dot-files-regexp)))))))))
+
+(ert-deftest benedict-process-start-collision-preserves-existing-artifact ()
+  "Rollback never removes an artifact that existed before the start attempt."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create :id "artifact-collision"))
+           (artifact "job-fixed-stdout.log"))
+      (benedict-artifacts-create session artifact)
+      (benedict-artifacts-append session artifact "owned-before-start")
+      (cl-letf (((symbol-function 'benedict-process--next-id)
+                 (lambda (_session) "job-fixed")))
+        (should-error
+         (benedict-process-start session :cwd default-directory
+                                 :argv '("sh" "-c" "exit 0"))
+         :type 'benedict-process-error))
+      (should (equal (plist-get (benedict-artifacts-read session artifact) :content)
+                     "owned-before-start"))
+      (should (= (hash-table-count benedict-process--jobs) 0))
+      (should-not (benedict-session-local-hook-functions
+                   session 'benedict-run-end-functions)))))
+
+(ert-deftest benedict-process-post-spawn-failure-kills-validated-tree ()
+  "Rollback kills a resistant spawned tree before dropping handles and state."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create :id "post-spawn-failure"))
+           (cwd (make-temp-file "benedict-process-post-spawn-" t))
+           (pid-file (expand-file-name "child.pid" cwd))
+           (before (process-list))
+           descendant verified)
+      (unwind-protect
+          (let ((benedict-process--after-spawn-function
+                 (lambda (job)
+                   (setq verified (and (benedict-process-job-process-group job) t))
+                   (benedict-process-test-wait-until
+                    (lambda () (file-exists-p pid-file)))
+                   (setq descendant
+                         (string-to-number
+                          (string-trim
+                           (with-temp-buffer
+                             (insert-file-contents pid-file) (buffer-string)))))
+                   (signal 'error '("injected post-spawn failure")))))
+            (should-error
+             (benedict-process-start
+              session :cwd cwd
+              :shell "sh -c 'trap \"\" TERM HUP; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait")
+             :type 'benedict-process-error)
+            (when verified
+              (benedict-process-test-wait-until
+               (lambda () (benedict-process-test-dead-p descendant))))
+            (should (= (hash-table-count benedict-process--jobs) 0))
+            (should (equal (process-list) before))
+            (should-not (benedict-session-local-hook-functions
+                         session 'benedict-run-end-functions))
+            (let ((owner-directory
+                   (expand-file-name (benedict-session-id session)
+                                     (benedict-artifacts--root))))
+              (should (or (not (file-directory-p owner-directory))
+                          (null (directory-files
+                                 owner-directory nil
+                                 directory-files-no-dot-files-regexp))))))
+        (when descendant (ignore-errors (signal-process descendant 'SIGKILL)))
+        (delete-directory cwd t)))))
+
+(ert-deftest benedict-process-term-failure-still-runs-kill-fallback ()
+  "A TERM delivery error cannot prevent the guarded KILL escalation attempt."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (result (benedict-process-start session :cwd default-directory
+                                           :argv '("sh" "-c" "sleep 30")))
+           (job-id (plist-get result :job-id))
+           (original (symbol-function 'signal-process))
+           kill-attempted)
+      (if (eq (plist-get result :tree-cleanup-capability) 'process-group)
+          (cl-letf (((symbol-function 'signal-process)
+                     (lambda (target signal &optional remote)
+                       (cond
+                        ((eq signal 'SIGTERM)
+                         (signal 'error '("injected TERM failure")))
+                        ((eq signal 'SIGKILL)
+                         (setq kill-attempted t)
+                         (funcall original target signal remote))
+                        (t (funcall original target signal remote))))))
+            (benedict-process-cancel session job-id)
+            (benedict-process-test-wait-until (lambda () kill-attempted)))
+        (should (eq (plist-get result :tree-cleanup-capability) 'unverifiable))))))
+
 (ert-deftest benedict-process-detach-invalidates-handles-and-waiters ()
   "Extension detachment cancels jobs and makes late callbacks inert."
   (benedict-process-test-with-storage
