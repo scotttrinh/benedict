@@ -27,6 +27,9 @@
 (defcustom benedict-files-max-search-output-characters 20000 "Maximum total matching-line characters returned." :type 'integer :group 'benedict)
 (defcustom benedict-files-max-diff-characters 20000 "Maximum characters returned in a localized diff." :type 'integer :group 'benedict)
 
+(defvar benedict-files--before-write-function nil
+  "Internal test seam called after the final check and before a disk write.")
+
 (defun benedict-files--path (path)
   "Canonicalize absolute PATH once, or signal benedict-files-error.
 Existing aliases and missing targets through their nearest existing ancestor,
@@ -42,13 +45,16 @@ including dangling final symlinks, are resolved by `file-truename'."
 
 (defun benedict-files--disk-bytes (path)
   "Return PATH exact bytes, nil if missing, or signal benedict-files-error."
-  (when (file-exists-p path)
-    (unless (file-regular-p path)
-      (signal 'benedict-files-error (list "Path is not a regular file" path)))
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (insert-file-contents-literally path)
-      (buffer-string))))
+  (condition-case error
+      (when (file-exists-p path)
+        (unless (file-regular-p path)
+          (signal 'benedict-files-error (list "Path is not a regular file" path)))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (insert-file-contents-literally path)
+          (buffer-string)))
+    (file-error (signal 'benedict-files-error
+                        (list (error-message-string error) path)))))
 
 (defun benedict-files--disk-identity (path)
   "Return PATH exact byte identity or missing.
@@ -75,10 +81,13 @@ Signal benedict-files-error for an existing non-regular PATH."
 
 (defun benedict-files--refresh (buffer)
   "Refresh clean visiting BUFFER from disk while preserving point reasonably."
-  (with-current-buffer buffer
-    (let ((position (point)))
-      (revert-buffer :ignore-auto :noconfirm :preserve-modes)
-      (goto-char (min position (point-max))))))
+  (condition-case error
+      (with-current-buffer buffer
+        (let ((position (point)))
+          (revert-buffer :ignore-auto :noconfirm :preserve-modes)
+          (goto-char (min position (point-max)))))
+    (file-error (signal 'benedict-files-error
+                        (list (error-message-string error))))))
 
 (defun benedict-files--source (path)
   "Return (TEXT SOURCE MODIFIED TEXT-ID DISK-ID SIZE) for canonical PATH.
@@ -130,7 +139,7 @@ benedict-files-stale for disagreement, or benedict-files-error for a bad target.
   (when-let ((buffer (benedict-files--visiting-buffer path)))
     (when (buffer-modified-p buffer)
       (signal 'benedict-files-dirty-buffer
-              (list (format "Save or revert the visiting buffer for %s, then retry" path)))))
+              (list (format "Save or revert the visiting buffer for %s, read again, then retry" path)))))
   (unless (and (stringp expected) (equal expected (benedict-files--disk-identity path)))
     (signal 'benedict-files-stale (list "Disk bytes changed; read again and retry" path))))
 
@@ -144,27 +153,47 @@ benedict-files-stale for disagreement, or benedict-files-error for a bad target.
         (while (and (< suffix (- ol prefix)) (< suffix (- nl prefix))
                     (eq (aref old (- ol suffix 1)) (aref new (- nl suffix 1))))
           (cl-incf suffix))
-        (let* ((context 80) (start (max 0 (- prefix context)))
-               (oe (min ol (+ (- ol suffix) context)))
-               (ne (min nl (+ (- nl suffix) context)))
-               (hunk (concat "--- " path "\n+++ " path "\n@@ character "
-                             (number-to-string prefix) " @@\n-"
-                             (substring old start oe) "\n+" (substring new start ne))))
-          (if (> (length hunk) benedict-files-max-diff-characters)
-              (concat (substring hunk 0 benedict-files-max-diff-characters)
-                      "\n[diff truncated]")
-            hunk))))))
+        (let* ((old-change (substring old prefix (- ol suffix)))
+               (new-change (substring new prefix (- nl suffix)))
+               (core (concat "-" old-change "\n+" new-change))
+               (header (format "--- %s\n+++ %s\n@@ character %d @@\n"
+                               path path prefix))
+               (limit benedict-files-max-diff-characters)
+               (marker "[truncated]")
+               (full (concat header core)))
+          (cond
+           ((<= (length full) limit) full)
+           ((<= (length core) limit) core)
+           (t
+            (let* ((available (max 0 (- limit (length marker) 3)))
+                   (old-budget (/ available 2))
+                   (new-budget (- available old-budget))
+                   (bounded (concat "-" (substring old-change 0 (min old-budget (length old-change)))
+                                    "\n+" (substring new-change 0 (min new-budget (length new-change)))
+                                    marker)))
+              (substring bounded 0 (min limit (length bounded)))))))))))
 
 (defun benedict-files--write (path content old-text old-bytes coding expected)
   "Write CONTENT to canonical PATH preserving CODING and guarding OLD-BYTES.
 Signal benedict-files-dirty-buffer, benedict-files-stale, or
 benedict-files-error as documented by benedict-files--assert-writable."
   (benedict-files--assert-writable path expected)
-  (unless (equal old-bytes (or (benedict-files--disk-bytes path) ""))
+  (unless (equal old-bytes (benedict-files--disk-bytes path))
     (signal 'benedict-files-stale
             (list "Disk bytes changed immediately before write" path)))
-  (make-directory (file-name-directory path) t)
-  (let ((coding-system-for-write coding)) (write-region content nil path nil 'silent))
+  (when benedict-files--before-write-function
+    (funcall benedict-files--before-write-function path))
+  (condition-case error
+      (progn
+        (make-directory (file-name-directory path) t)
+        (let ((coding-system-for-write coding))
+          (write-region content nil path nil 'silent nil
+                        (and (equal expected "missing") 'excl))))
+    (file-already-exists
+     (signal 'benedict-files-stale
+             (list "A file appeared during exclusive creation; read again" path)))
+    (file-error
+     (signal 'benedict-files-error (list (error-message-string error) path))))
   (when-let ((buffer (benedict-files--visiting-buffer path)))
     (benedict-files--refresh buffer))
   (let* ((new-bytes (benedict-files--disk-bytes path))
@@ -181,7 +210,7 @@ benedict-files-stale for byte disagreement, or benedict-files-dirty-buffer."
   (setq path (benedict-files--path path))
   (unless (stringp content) (signal 'benedict-files-error (list "Content must be a string")))
   (pcase-let ((`(,old ,coding ,bytes)
-               (or (benedict-files--disk-text path) (list "" 'utf-8-unix ""))))
+               (or (benedict-files--disk-text path) (list "" 'utf-8-unix nil))))
     (benedict-files--write path content old bytes coding expected-disk-identity)))
 
 (defun benedict-files-edit (path old-text new-text expected-disk-identity)
@@ -208,6 +237,49 @@ benedict-files-dirty-buffer for unsaved text."
                     (substring text (+ first (length old-text))))
        text bytes coding expected-disk-identity))))
 
+(defun benedict-files--search-files (path limit)
+  "Return (FILES TRUNCATED) beneath PATH, stopping actual traversal at LIMIT.
+Signal `benedict-files-error' when directory enumeration fails."
+  (if (file-regular-p path)
+      (list (list path) nil)
+    (let ((stack (list path))
+          (seen (make-hash-table :test #'equal))
+          files truncated)
+      (condition-case error
+          (catch 'done
+            (while stack
+              (let* ((directory (pop stack))
+                     (canonical (file-truename directory)))
+                (unless (gethash canonical seen)
+                  (puthash canonical t seen)
+                  (dolist (entry (directory-files
+                                  directory t directory-files-no-dot-files-regexp))
+                    (cond
+                     ((file-directory-p entry) (push entry stack))
+                     ((file-regular-p entry)
+                      (if (>= (length files) limit)
+                          (progn (setq truncated t) (throw 'done nil))
+                        (push entry files)))))))))
+        (file-error
+         (signal 'benedict-files-error
+                 (list (error-message-string error) path))))
+      (list (nreverse files) truncated))))
+
+(defun benedict-files--search-source-size (path)
+  "Return PATH source byte extent without copying its contents.
+Use a visiting buffer's byte extent when present.  Signal
+`benedict-files-error' when file metadata cannot be read."
+  (if-let ((buffer (benedict-files--visiting-buffer path)))
+      (with-current-buffer buffer
+        (if-let ((end (position-bytes (point-max)))
+                 (start (position-bytes (point-min))))
+            (- end start)
+          (buffer-size)))
+    (condition-case error
+        (file-attribute-size (file-attributes path))
+      (file-error
+       (signal 'benedict-files-error (list (error-message-string error) path))))))
+
 (cl-defun benedict-files-search
     (path pattern &key (max-results benedict-files-max-search-results)
           (max-file-size benedict-files-max-search-file-size)
@@ -231,19 +303,17 @@ missing PATH."
     (signal 'benedict-files-error (list "Invalid search arguments")))
   (condition-case error (string-match-p pattern "")
     (invalid-regexp (signal 'benedict-files-error (list (error-message-string error)))))
-  (let* ((all (if (file-directory-p path)
-                  (directory-files-recursively path "." nil nil t) (list path)))
-         (regular (seq-filter #'file-regular-p all))
-         (files (seq-take regular max-files))
-         (reasons (and (> (length regular) max-files) '(files)))
-         matches (output-size 0) (visited 0) (skipped-large 0))
+  (pcase-let* ((`(,files ,files-cut) (benedict-files--search-files path max-files))
+               (reasons (and files-cut '(files)))
+               (matches nil) (output-size 0) (visited 0) (skipped-large 0))
     (catch 'full
       (dolist (file files)
         (cl-incf visited)
         (let ((file (benedict-files--path file)))
-          (pcase-let ((`(,text ,source ,modified ,_tid ,_did ,size)
-                       (benedict-files--source file)))
-          (if (> size max-file-size) (cl-incf skipped-large)
+          (if (> (benedict-files--search-source-size file) max-file-size)
+              (cl-incf skipped-large)
+            (pcase-let ((`(,text ,source ,modified ,_tid ,_did ,_size)
+                         (benedict-files--source file)))
             (with-temp-buffer
               (insert text) (goto-char (point-min))
               (while (re-search-forward pattern nil t)
