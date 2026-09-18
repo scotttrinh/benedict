@@ -50,6 +50,7 @@
   (waiters nil :documentation "Pending guarded completion callbacks.")
   (wait-timers nil :documentation "Deferred terminal callback timers.")
   (kill-timer nil :documentation "Pending process-group escalation timer.")
+  (cleanup-generation 0 :documentation "Token guarding process-group escalation.")
   (started-at nil :documentation "Floating-point start time.")
   (ended-at nil :documentation "Floating-point completion time."))
 
@@ -120,9 +121,6 @@
           (cond ((benedict-process-job-cancel-requested job) 'cancelled)
                 ((eq (benedict-process-job-status job) 'exited) 'exited)
                 (t 'signaled)))
-    (when-let ((timer (benedict-process-job-kill-timer job)))
-      (cancel-timer timer)
-      (setf (benedict-process-job-kill-timer job) nil))
     (dolist (process (list (benedict-process-job-process job)
                            (benedict-process-job-stderr-process job)))
       (when (processp process) (delete-process process)))
@@ -166,6 +164,15 @@
                  (or (not (integerp emacs-group)) (/= group emacs-group)))
         group))))
 
+(defun benedict-process--force-kill (job)
+  "Synchronously kill JOB's validated process group and retire escalation."
+  (when-let ((timer (benedict-process-job-kill-timer job)))
+    (cancel-timer timer))
+  (setf (benedict-process-job-kill-timer job) nil)
+  (cl-incf (benedict-process-job-cleanup-generation job))
+  (when-let ((group (benedict-process-job-process-group job)))
+    (ignore-errors (signal-process (- group) 'SIGKILL))))
+
 (defun benedict-process--validate-cwd (cwd)
   "Return CWD as an absolute directory or signal `benedict-process-error'."
   (let ((path (file-name-as-directory (expand-file-name cwd))))
@@ -195,16 +202,27 @@ Signal `benedict-process-error' for invalid input or start failure."
                :id id :session session :cwd cwd :mode mode
                :command (or (and argv (copy-sequence argv)) shell)
                :stdout-artifact stdout :stderr-artifact stderr
-               :started-at (float-time))))
-    ;; Public starts are safe even when a caller did not use workspace
-    ;; assembly.  Registration is idempotent and keeps abort cleanup scoped.
-    (benedict-process-attach session)
-    (benedict-artifacts-create session stdout)
-    (benedict-artifacts-create session stderr)
-    (puthash (benedict-process--key session id) job benedict-process--jobs)
-    (let (stderr-pipe process)
+               :started-at (float-time)))
+         (had-run-hook (memq #'benedict-process--on-run-end
+                             (benedict-session-local-hook-functions
+                              session 'benedict-run-end-functions)))
+         (had-state-hook (memq #'benedict-process--on-state-change
+                               (benedict-session-local-hook-functions
+                                session 'benedict-state-change-functions)))
+         stdout-created stderr-created registered stderr-pipe process)
       (condition-case error
-          (let ((default-directory cwd))
+          (progn
+            ;; Public starts are safe even when a caller did not use workspace
+            ;; assembly.  The entire attachment and artifact setup is rolled
+            ;; back when no job can be returned.
+            (benedict-process-attach session)
+            (benedict-artifacts-create session stdout)
+            (setq stdout-created t)
+            (benedict-artifacts-create session stderr)
+            (setq stderr-created t)
+            (puthash (benedict-process--key session id) job benedict-process--jobs)
+            (setq registered t)
+            (let ((default-directory cwd))
             (setq stderr-pipe
                   (make-pipe-process
                  :name (format "benedict-%s-stderr" id) :noquery t
@@ -219,7 +237,7 @@ Signal `benedict-process-error' for invalid input or start failure."
                  :filter (lambda (_process chunk)
                            (benedict-process--append job stdout chunk))
                  :sentinel (lambda (process event)
-                             (benedict-process--sentinel job process event))))
+                             (benedict-process--sentinel job process event)))))
             (setf (benedict-process-job-process job) process
                   (benedict-process-job-stderr-process job) stderr-pipe
                   (benedict-process-job-process-group job)
@@ -233,13 +251,22 @@ Signal `benedict-process-error' for invalid input or start failure."
         (error
          (dolist (handle (list process stderr-pipe))
            (when (processp handle) (ignore-errors (delete-process handle))))
-         (remhash (benedict-process--key session id) benedict-process--jobs)
+         (when registered
+           (remhash (benedict-process--key session id) benedict-process--jobs))
          ;; A start that never returned no useful artifact handles.  Remove
          ;; both empty/partial files rather than leaving unreachable output.
-         (ignore-errors (benedict-artifacts-delete session stdout))
-         (ignore-errors (benedict-artifacts-delete session stderr))
+         (when stdout-created
+           (ignore-errors (benedict-artifacts-delete session stdout)))
+         (when stderr-created
+           (ignore-errors (benedict-artifacts-delete session stderr)))
+         (unless had-run-hook
+           (benedict-session-remove-hook session 'benedict-run-end-functions
+                                         #'benedict-process--on-run-end))
+         (unless had-state-hook
+           (benedict-session-remove-hook session 'benedict-state-change-functions
+                                         #'benedict-process--on-state-change))
          (signal 'benedict-process-error
-                 (list (error-message-string error) mode)))))))
+                 (list (error-message-string error) mode))))))
 
 (defun benedict-process--inline (session artifact)
   "Return bounded inline data from SESSION's ARTIFACT."
@@ -317,15 +344,33 @@ the session has no current-image handle."
                 ;; Escalate from a later event-loop turn.  Retaining the
                 ;; validated group id still reaches descendants when the
                 ;; immediate command exits first.
-                (setf (benedict-process-job-kill-timer job)
-                      (run-at-time
-                       0.2 nil
-                       (lambda (owned-job owned-group)
-                         (setf (benedict-process-job-kill-timer owned-job) nil)
-                         (unless (benedict-process-job-completed owned-job)
-                           (ignore-errors
-                             (signal-process (- owned-group) 'SIGKILL))))
-                       job group)))
+                (unless (benedict-process-job-kill-timer job)
+                  (let ((generation
+                         (benedict-process-job-cleanup-generation job)))
+                    (setf (benedict-process-job-kill-timer job)
+                          (run-at-time
+                           0.2 nil
+                           (lambda (owned-job owned-group owned-generation)
+                             (when (and
+                                    (= owned-generation
+                                       (benedict-process-job-cleanup-generation
+                                        owned-job))
+                                    (eq owned-job
+                                        (gethash
+                                         (benedict-process--key
+                                          (benedict-process-job-session owned-job)
+                                          (benedict-process-job-id owned-job))
+                                         benedict-process--jobs))
+                                    (= owned-group
+                                       (or (benedict-process-job-process-group
+                                            owned-job)
+                                           -1)))
+                               (setf (benedict-process-job-kill-timer owned-job) nil)
+                               (cl-incf
+                                (benedict-process-job-cleanup-generation owned-job))
+                               (ignore-errors
+                                 (signal-process (- owned-group) 'SIGKILL))))
+                           job group generation)))))
             (delete-process process))
         (error (when (process-live-p process) (delete-process process)))))
     (append (benedict-process-inspect session job-id)
@@ -391,6 +436,9 @@ the session has no current-image handle."
   (maphash
    (lambda (key job)
      (when (eq (car key) session)
+       ;; Detachment removes the identity needed by an asynchronous escalation,
+       ;; so complete it synchronously before dropping the job.
+       (benedict-process--force-kill job)
        (dolist (handle (list (benedict-process-job-process job)
                              (benedict-process-job-stderr-process job)))
          (when (processp handle) (ignore-errors (delete-process handle))))

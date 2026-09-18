@@ -39,6 +39,11 @@
       (accept-process-output nil 0.02))
     (should (funcall predicate))))
 
+(defun benedict-process-test-dead-p (pid)
+  "Report whether PID is no longer running, counting a zombie as dead."
+  (let ((attributes (process-attributes pid)))
+    (or (null attributes) (equal (alist-get 'state attributes) "Z"))))
+
 (ert-deftest benedict-process-runs-argv-and-retains-bounded-streams ()
   "Direct argv execution returns bounded output and complete ranged artifacts."
   (benedict-process-test-with-storage
@@ -110,55 +115,48 @@
                     :type 'benedict-artifacts-missing))))
 
 (ert-deftest benedict-process-cancel-kills-descendant-process-group ()
-  "Cancellation kills descendants when safe, or reports unverifiable cleanup."
+  "Escalation kills a TERM-resistant descendant or reports unverifiable cleanup."
   (benedict-process-test-with-storage
-    (let* ((session (benedict-session-create))
-           (cwd (make-temp-file "benedict-process-tree-" t))
-           (pid-file (expand-file-name "child.pid" cwd))
-           (stopped-file (expand-file-name "child.stopped" cwd))
-           (result (benedict-process-start
-                    session :cwd cwd
-                    :shell "sh -c 'trap \"printf stopped > child.stopped; exit\" TERM; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait"))
-           (job-id (plist-get result :job-id)))
-      (unwind-protect
-          (progn
-            (benedict-process-test-wait-until (lambda () (file-exists-p pid-file)))
-            (let ((pid (string-to-number
-                        (string-trim
-                         (with-temp-buffer
-                           (insert-file-contents pid-file)
-                           (buffer-string))))))
-              (should (> pid 0))
-              (let ((cancelled (benedict-process-cancel session job-id)))
-                (pcase (plist-get cancelled :tree-cleanup)
-                  ('process-group
-                   (benedict-process-test-wait-until
-                    (lambda () (and (file-exists-p stopped-file)
-                                    (> (file-attribute-size
-                                        (file-attributes stopped-file))
-                                       0))))
-                   (should (equal (string-trim
-                                   (with-temp-buffer
-                                     (insert-file-contents stopped-file)
-                                     (buffer-string)))
-                                  "stopped")))
-                  ('unverifiable
-                   (should (eq (plist-get result :tree-cleanup-capability)
-                               'unverifiable)))))
-              (benedict-process-test-wait-until
-               (lambda () (plist-get (benedict-process-inspect session job-id)
-                                     :handles-closed)))
-              (ignore-errors (signal-process pid 'SIGKILL))))
-        (ignore-errors (benedict-process-cancel session job-id))
-        (when (file-exists-p pid-file)
-          (ignore-errors
-            (signal-process
-             (string-to-number
-              (string-trim
-               (with-temp-buffer
-                 (insert-file-contents pid-file) (buffer-string))))
-             'SIGKILL)))
-        (delete-directory cwd t)))))
+    (let ((session (benedict-session-create)))
+      ;; Repetition catches the completion-before-escalation race without
+      ;; relying on a timing-sensitive trap marker.
+      (dotimes (_ 3)
+        (let* ((cwd (make-temp-file "benedict-process-tree-" t))
+               (pid-file (expand-file-name "child.pid" cwd))
+               (result (benedict-process-start
+                        session :cwd cwd
+                        :shell "sh -c 'trap \"\" TERM; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait"))
+               (job-id (plist-get result :job-id))
+               pid)
+          (unwind-protect
+              (progn
+                (benedict-process-test-wait-until
+                 (lambda () (file-exists-p pid-file)))
+                (setq pid
+                      (string-to-number
+                       (string-trim
+                        (with-temp-buffer
+                          (insert-file-contents pid-file)
+                          (buffer-string)))))
+                (should (> pid 0))
+                (let ((cancelled (benedict-process-cancel session job-id)))
+                  (pcase (plist-get cancelled :tree-cleanup)
+                    ('process-group
+                     ;; Main termination and stderr EOF happen before this
+                     ;; TERM-resistant descendant receives escalated KILL.
+                     (benedict-process-test-wait-until
+                      (lambda ()
+                        (plist-get (benedict-process-inspect session job-id)
+                                   :handles-closed)))
+                     (benedict-process-test-wait-until
+                      (lambda () (benedict-process-test-dead-p pid))))
+                    ('unverifiable
+                     (should (eq (plist-get result :tree-cleanup-capability)
+                                 'unverifiable)))))
+                (ignore-errors (signal-process pid 'SIGKILL)))
+            (ignore-errors (benedict-process-cancel session job-id))
+            (when pid (ignore-errors (signal-process pid 'SIGKILL)))
+            (delete-directory cwd t)))))))
 
 (ert-deftest benedict-process-terminal-waits-for-complete-stderr ()
   "Terminal publication includes all high-volume stderr and remains stable."
@@ -182,6 +180,33 @@
         (accept-process-output nil 0.1)
         (should (equal (plist-get (benedict-artifacts-read session artifact) :content)
                        full))))))
+
+(ert-deftest benedict-process-detach-forces-validated-group-cleanup ()
+  "Detach synchronously escalates a verified group before forgetting its job."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (cwd (make-temp-file "benedict-process-detach-tree-" t))
+           (pid-file (expand-file-name "child.pid" cwd))
+           (result (benedict-process-start
+                    session :cwd cwd
+                    :shell "sh -c 'trap \"\" TERM; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait"))
+           (job-id (plist-get result :job-id))
+           pid)
+      (unwind-protect
+          (progn
+            (benedict-process-test-wait-until (lambda () (file-exists-p pid-file)))
+            (setq pid (string-to-number
+                       (string-trim
+                        (with-temp-buffer
+                          (insert-file-contents pid-file) (buffer-string)))))
+            (benedict-process-detach session)
+            (should-error (benedict-process-inspect session job-id)
+                          :type 'benedict-process-unknown)
+            (when (eq (plist-get result :tree-cleanup-capability) 'process-group)
+              (benedict-process-test-wait-until
+               (lambda () (benedict-process-test-dead-p pid)))))
+        (when pid (ignore-errors (signal-process pid 'SIGKILL)))
+        (delete-directory cwd t)))))
 
 (ert-deftest benedict-process-deferred-completed-wait-is-invalidated ()
   "Detach between completed wait registration and timer delivery suppresses it."
@@ -246,6 +271,37 @@
       (accept-process-output nil 0.05)
       (should (= (hash-table-count benedict-process--jobs) 0))
       (should (equal (process-list) before))
+      (let ((owner-directory
+             (expand-file-name (benedict-session-id session)
+                               (benedict-artifacts--root))))
+        (should (or (not (file-directory-p owner-directory))
+                    (null (directory-files owner-directory nil
+                                           directory-files-no-dot-files-regexp))))))))
+
+(ert-deftest benedict-process-second-artifact-failure-rolls-back-setup ()
+  "Failure creating stderr removes stdout and first-start lifecycle hooks."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create :id "failed-second-artifact"))
+           (original (symbol-function 'benedict-artifacts-create))
+           (calls 0))
+      (cl-letf (((symbol-function 'benedict-artifacts-create)
+                 (lambda (owner artifact-id)
+                   (cl-incf calls)
+                   (if (= calls 2)
+                       (signal 'benedict-artifacts-error '("injected stderr failure"))
+                     (funcall original owner artifact-id)))))
+        (should-error
+         (benedict-process-start session :cwd default-directory
+                                 :argv '("sh" "-c" "exit 0"))
+         :type 'benedict-process-error))
+      (should (= calls 2))
+      (should (= (hash-table-count benedict-process--jobs) 0))
+      (should-not (memq #'benedict-process--on-run-end
+                        (benedict-session-local-hook-functions
+                         session 'benedict-run-end-functions)))
+      (should-not (memq #'benedict-process--on-state-change
+                        (benedict-session-local-hook-functions
+                         session 'benedict-state-change-functions)))
       (let ((owner-directory
              (expand-file-name (benedict-session-id session)
                                (benedict-artifacts--root))))
