@@ -95,6 +95,9 @@ explicitly.  Each value is itself a hash of block index to the
 (defvar-local benedict-chat--active-tool nil
   "Name of the tool currently executing, for the header line.")
 
+(defvar-local benedict-chat--approval-prompts nil
+  "Hash table of active approval prompt descriptors by request id.")
+
 (defvar benedict-chat--buffers
   (make-hash-table :test 'eq :weakness 'key)
   "Weak map from session to the buffer rendering it.
@@ -117,49 +120,91 @@ without their renderers interfering.")
   buffer)
 
 (defun benedict-chat-detach (session)
-  "Stop rendering SESSION.  Return t when it had a buffer."
+  "Stop rendering SESSION and deny its visible approvals.
+Return t when SESSION had a buffer."
+  (when-let ((buffer (benedict-chat-buffer-for-session session)))
+    (with-current-buffer buffer
+      (when benedict-chat--approval-prompts
+        (let (prompts)
+          (maphash (lambda (_id prompt) (push prompt prompts))
+                   benedict-chat--approval-prompts)
+          (clrhash benedict-chat--approval-prompts)
+          (dolist (prompt prompts)
+            (when (plist-get prompt :active)
+              (setf (plist-get prompt :active) nil)
+              (funcall (plist-get prompt :respond)
+                       (benedict-approval-request-id (plist-get prompt :request))
+                       'deny)))))))
   (remhash session benedict-chat--buffers))
+
+(defun benedict-chat--remove-approval-prompt (prompt)
+  "Remove PROMPT's rendered region if it is live."
+  (let ((start (plist-get prompt :start)) (end (plist-get prompt :end)))
+    (when (and (marker-buffer start) (marker-buffer end))
+      (with-current-buffer (marker-buffer start)
+        (let ((inhibit-read-only t))
+          (delete-region start end))))))
+
+(defun benedict-chat--render-approval-prompt (prompt)
+  "Render active approval PROMPT at the end of the current chat buffer."
+  (benedict-chat--remove-approval-prompt prompt)
+  (let ((request (plist-get prompt :request))
+        (respond (plist-get prompt :respond))
+        (start (make-marker)) (end (make-marker)))
+    (setf (plist-get prompt :start) start (plist-get prompt :end) end)
+    (goto-char (point-max))
+    (set-marker start (point) (current-buffer))
+    (insert (format "\nApproval [%s%s]: %s\n"
+                    (benedict-approval-request-session-id request)
+                    (if-let ((child (benedict-approval-request-child-id request)))
+                        (format "/child %s" child) "")
+                    (benedict-approval-request-summary request)))
+    (dolist (choice '(("Approve once" . allow-once)
+                      ("Grant for session" . allow-session)
+                      ("Deny" . deny)))
+      (let ((decision (cdr choice)))
+        (insert-text-button
+         (car choice) 'follow-link t
+         'action (lambda (_button)
+                   (when (plist-get prompt :active)
+                     (setf (plist-get prompt :active) nil)
+                     (remhash (benedict-approval-request-id request)
+                              benedict-chat--approval-prompts)
+                     (benedict-chat--remove-approval-prompt prompt)
+                     (funcall respond (benedict-approval-request-id request) decision))))
+        (insert "  ")))
+    (insert "\n")
+    (set-marker end (point) (current-buffer))))
+
+(defun benedict-chat--render-approval-prompts ()
+  "Re-render every active approval prompt in the current chat buffer."
+  (when benedict-chat--approval-prompts
+    (maphash (lambda (_id prompt)
+               (when (plist-get prompt :active)
+                 (benedict-chat--render-approval-prompt prompt)))
+             benedict-chat--approval-prompts)))
 
 (defun benedict-chat--approval-presenter (session)
   "Return an asynchronous inline approval presenter for SESSION."
   (lambda (request respond)
-    (let ((start (make-marker)) (end (make-marker)) active)
-      (when-let* ((buffer (benedict-chat-buffer-for-session session)))
-        (with-current-buffer buffer
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (set-marker start (point) (current-buffer))
-            (insert (format "\nApproval [%s%s]: %s\n"
-                            (benedict-approval-request-session-id request)
-                            (if-let ((child (benedict-approval-request-child-id request)))
-                                (format "/child %s" child) "")
-                            (benedict-approval-request-summary request)))
-            (dolist (choice '(("Approve once" . allow-once)
-                              ("Grant for session" . allow-session)
-                              ("Deny" . deny)))
-              (let ((decision (cdr choice)))
-                (insert-text-button
-                 (car choice) 'follow-link t
-                 'action (lambda (_button)
-                           (when active
-                             (setq active nil)
-                             (when (and (marker-buffer start) (marker-buffer end))
-                               (with-current-buffer (marker-buffer start)
-                                 (let ((inhibit-read-only t))
-                                   (delete-region start end))))
-                             (funcall respond (benedict-approval-request-id request)
-                                      decision))))
-                (insert "  ")))
-            (insert "\n")
-            (set-marker end (point) (current-buffer))
-            (setq active t))))
-      (lambda ()
-        (when active
-          (setq active nil)
-          (when (and (marker-buffer start) (marker-buffer end))
-            (with-current-buffer (marker-buffer start)
-              (let ((inhibit-read-only t))
-                (delete-region start end)))))))))
+    (if-let ((buffer (benedict-chat-buffer-for-session session)))
+        (let ((prompt (list :request request :respond respond :active t
+                            :start (make-marker) :end (make-marker))))
+          (with-current-buffer buffer
+            (puthash (benedict-approval-request-id request) prompt
+                     benedict-chat--approval-prompts)
+            (let ((inhibit-read-only t))
+              (benedict-chat--render-approval-prompt prompt)))
+          (lambda ()
+            (when (plist-get prompt :active)
+              (setf (plist-get prompt :active) nil)
+              (when-let ((live-buffer (benedict-chat-buffer-for-session session)))
+                (with-current-buffer live-buffer
+                  (remhash (benedict-approval-request-id request)
+                           benedict-chat--approval-prompts)))
+              (benedict-chat--remove-approval-prompt prompt))))
+      (funcall respond (benedict-approval-request-id request) 'deny)
+      nil)))
 
 (defmacro benedict-chat--in-buffer (session &rest body)
   "Evaluate BODY in SESSION's chat buffer, or do nothing when it has none."
@@ -230,6 +275,11 @@ opened, so nothing needs finalizing."
 MUTATES the buffer, the stream handle, and the node table.  Used when the
 path changes wholesale -- a fork -- where there is no incremental answer
 and a full rebuild is both correct and, being user-initiated, rare."
+  (when benedict-chat--approval-prompts
+    (maphash (lambda (_id prompt)
+               (set-marker (plist-get prompt :start) nil)
+               (set-marker (plist-get prompt :end) nil))
+             benedict-chat--approval-prompts))
   (setq benedict-chat--handle (vui-make-stream "\n"))
   (clrhash benedict-chat--nodes)
   (vui-mount (vui-component 'benedict-chat-root :handle benedict-chat--handle)
@@ -259,7 +309,8 @@ and a full rebuild is both correct and, being user-initiated, rare."
                          (plist-get call :name) (plist-get call :id)
                          (plist-get call :reason)))
                calls "\n") "\n")
-      :face 'warning))))
+      :face 'warning)))
+  (benedict-chat--render-approval-prompts))
 
 ;;;; Hook handlers
 
@@ -468,7 +519,14 @@ reads in the minibuffer.  Sending during a run is not an error -- the
 kernel queues it as steering -- so one binding covers both cases."
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
+  (setq-local benedict-chat--approval-prompts (make-hash-table :test #'equal))
+  (add-hook 'kill-buffer-hook #'benedict-chat--on-kill nil t)
   (benedict-chat-setup-markdown-fontification))
+
+(defun benedict-chat--on-kill ()
+  "Detach this chat's session before its buffer becomes invisible."
+  (when benedict-chat--session
+    (benedict-chat-detach benedict-chat--session)))
 
 (defun benedict-chat--session-or-error ()
   "Return this buffer's session, or signal `benedict-session-error'."

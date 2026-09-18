@@ -34,6 +34,7 @@
   (tool nil :documentation "Final routed tool id.")
   (category nil :documentation "Policy category being requested.")
   (target nil :documentation "Canonical target path or a non-secret summary.")
+  (fingerprint nil :documentation "SHA-256 identity of the exact private invocation snapshot.")
   (summary nil :documentation "Short presentation text without file contents or commands."))
 
 (cl-defstruct (benedict-approvals--state
@@ -54,14 +55,34 @@
   (or (equal path (directory-file-name root))
       (file-in-directory-p path root)))
 
+(defun benedict-approvals--effective-name (invocation)
+  "Return the final routed tool name for INVOCATION."
+  (or (and (benedict-invocation-tool invocation)
+           (benedict-tool-id (benedict-invocation-tool invocation)))
+      (benedict-invocation-name invocation)))
+
+(defun benedict-approvals--path-key (invocation)
+  "Return the path argument key for final INVOCATION, or nil."
+  (let ((name (benedict-approvals--effective-name invocation)))
+    (and (memq name '(read-file search write-file edit-file process-start))
+         (if (eq name 'process-start) :cwd :path))))
+
+(defun benedict-approvals--canonical-invocation (invocation)
+  "Return (INVOCATION RAW-PATH PATH-KEY) with its target canonicalized."
+  (if-let ((key (benedict-approvals--path-key invocation)))
+      (let* ((raw (benedict-tool-arg invocation key))
+             (canonical (benedict-approvals--canonical raw))
+             (arguments (copy-sequence (benedict-invocation-arguments invocation))))
+        (list (benedict-invocation-with invocation
+                                        :arguments (plist-put arguments key canonical))
+              raw key))
+    (list invocation nil nil)))
+
 (defun benedict-approvals--classification (invocation state)
   "Return (CATEGORY TARGET BASE-CATEGORY) for final INVOCATION under STATE."
-  (let* ((name (or (and (benedict-invocation-tool invocation)
-                        (benedict-tool-id (benedict-invocation-tool invocation)))
-                   (benedict-invocation-name invocation)))
+  (let* ((name (benedict-approvals--effective-name invocation))
          (root (benedict-approvals--state-root state))
-         (path-key (and (memq name '(read-file search write-file edit-file process-start))
-                        (if (eq name 'process-start) :cwd :path)))
+         (path-key (benedict-approvals--path-key invocation))
          (path (and path-key
                     (benedict-approvals--canonical
                      (benedict-tool-arg invocation path-key))))
@@ -110,9 +131,11 @@
          (state (benedict-session-get session benedict-approvals--property)))
     (if (or (null state) (benedict-invocation-blocked-p invocation))
         (funcall next invocation)
-      (pcase-let* ((`(,category ,target ,base-category)
-                    (benedict-approvals--classification invocation state))
-                   (fingerprint (benedict-approvals--fingerprint invocation category target))
+      (pcase-let* ((`(,reviewed ,raw-path ,path-key)
+                    (benedict-approvals--canonical-invocation invocation))
+                   (`(,category ,target ,base-category)
+                    (benedict-approvals--classification reviewed state))
+                   (fingerprint (benedict-approvals--fingerprint reviewed category target))
                    (grant-key (list category base-category target))
                    (action (if (gethash grant-key
                                         (benedict-approvals--state-grants state))
@@ -126,18 +149,19 @@
                                      ((memq 'ask (list base-action outside-action)) 'ask)
                                      (t 'allow))))))
         (pcase action
-          ('allow (funcall next invocation))
+          ('allow (funcall next reviewed))
           ('deny (funcall next (benedict-tool-blocked
-                                invocation (format "Approval policy denied %s" category))))
+                                reviewed (format "Approval policy denied %s" category))))
           (_
-           (let* ((id (format "approval-%d"
+           (let* ((run (benedict-session-run session))
+                  (id (format "approval-%d"
                               (cl-incf (benedict-approvals--state-next-id state))))
                   (request (benedict-approval-request--create
                             :id id :session-id (benedict-session-id session)
                             :child-id (benedict-session-get session :benedict-child-id)
                             :tool (and (benedict-invocation-tool invocation)
                                        (benedict-tool-id (benedict-invocation-tool invocation)))
-                            :category category :target target
+                            :category category :target target :fingerprint fingerprint
                             :summary (format "%s requests %s on %s"
                                              (or (and (benedict-invocation-tool invocation)
                                                       (benedict-tool-id
@@ -148,22 +172,34 @@
                   (respond
                    (lambda (response-id decision)
                      (when (and active (equal response-id id)
-                                (gethash id (benedict-approvals--state-pending state)))
+                                (gethash id (benedict-approvals--state-pending state))
+                                (eq run (benedict-session-run session))
+                                (eq (benedict-session-state session) 'tool-wait))
                        (setq active nil)
                        (remhash id (benedict-approvals--state-pending state))
-                       (when (eq decision 'allow-session)
-                         (puthash grant-key t
-                                  (benedict-approvals--state-grants state)))
-                       (benedict-approvals--record state request decision)
-                       ;; The held immutable value is the value whose fingerprint
-                       ;; was shown.  Recheck defensively before releasing it.
-                       (if (and (memq decision '(allow-once allow-session))
-                                (equal fingerprint
-                                       (benedict-approvals--fingerprint
-                                        invocation category target)))
-                           (funcall next invocation)
-                         (funcall next (benedict-tool-blocked
-                                        invocation "Approval denied")))))))
+                       (let ((target-still-matches
+                              (or (null path-key)
+                                  (condition-case nil
+                                      (equal target (benedict-approvals--canonical raw-path))
+                                    (error nil)))))
+                         (when (and target-still-matches
+                                    (eq decision 'allow-session))
+                           (puthash grant-key t
+                                    (benedict-approvals--state-grants state)))
+                         (benedict-approvals--record
+                          state request
+                          (if target-still-matches decision 'deny-target-changed))
+                         (if (and target-still-matches
+                                  (memq decision '(allow-once allow-session))
+                                  (equal fingerprint
+                                         (benedict-approvals--fingerprint
+                                          reviewed category target)))
+                             (funcall next reviewed)
+                           (funcall next (benedict-tool-blocked
+                                          reviewed
+                                          (if target-still-matches
+                                              "Approval denied"
+                                            "Approved target changed before execution")))))))))
              (puthash id (list :request request :cancel nil :invalidate
                                (lambda () (setq active nil)))
                       (benedict-approvals--state-pending state))
@@ -185,6 +221,11 @@
   "Remove each pending approval request for SESSION after run termination."
   (when-let ((state (benedict-session-get session benedict-approvals--property)))
     (benedict-approvals--cancel-pending state)))
+
+(defun benedict-approvals--state-change (session _old new)
+  "Cancel SESSION's pending requests synchronously when NEW is `stopping'."
+  (when (eq new 'stopping)
+    (benedict-approvals--run-end session)))
 
 (cl-defun benedict-approvals-attach
     (session root &optional settings presenter)
@@ -219,6 +260,8 @@ it.  Signal `benedict-approvals-error' for invalid configuration."
                                #'benedict-approvals--dispatch most-positive-fixnum)
     (benedict-session-add-hook session 'benedict-run-end-functions
                                #'benedict-approvals--run-end most-positive-fixnum)
+    (benedict-session-add-hook session 'benedict-state-change-functions
+                               #'benedict-approvals--state-change most-positive-fixnum)
     session))
 
 (defun benedict-approvals-detach (session &optional _root _settings)
@@ -229,6 +272,8 @@ it.  Signal `benedict-approvals-error' for invalid configuration."
                                 #'benedict-approvals--dispatch)
   (benedict-session-remove-hook session 'benedict-run-end-functions
                                 #'benedict-approvals--run-end)
+  (benedict-session-remove-hook session 'benedict-state-change-functions
+                                #'benedict-approvals--state-change)
   (benedict-session-put session benedict-approvals--property nil)
   t)
 

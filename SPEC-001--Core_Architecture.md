@@ -2348,8 +2348,10 @@ The approval extension owns the *decision*; the frontend owns the *presentation*
 `benedict-approvals-set-presenter` attaches an asynchronous function of
 `(REQUEST RESPOND)` to one session.  REQUEST carries an opaque request id, the
 session and optional child identity, the final routed tool, policy category,
-canonical target, and a sanitized summary.  RESPOND accepts that id and one of
-`allow-once`, `allow-session`, or `deny`.  The chat frontend presents inline
+canonical target, a SHA-256 fingerprint of the private exact invocation, and a
+sanitized summary. It does not expose arguments, file contents, forms, or
+commands. RESPOND accepts that id and one of `allow-once`, `allow-session`, or
+`deny`.  The chat frontend presents inline
 buttons.  Headless callers queue explicit decisions; an absent or exhausted
 queue denies immediately and never leaves an invisible prompt waiting.
 
@@ -2362,11 +2364,16 @@ string-prefix path checks are insufficient. A session grant is visibly scoped
 to its category and canonical target. There are no persistent grants and no
 model-generated approval decisions.
 
-Routing and rewriting precede the gate. The request holds the exact invocation
-snapshot shown to the user and verifies its fingerprint before releasing that
-same value. Abort or detach cancels presentation, removes pending requests, and
-makes stale responses inert. Records include identity, category, target,
-decision, and time, but never arguments, file contents, forms, or commands.
+Routing and rewriting precede the gate. The extension privately holds the exact
+invocation snapshot identified by the request fingerprint. Path and cwd targets
+are canonicalized in that snapshot, canonical resolution is checked again when
+approval arrives, and the same canonicalized invocation is released. A symlink
+retarget while the prompt is pending therefore denies the call. Abort cancels
+requests synchronously on the transition to `stopping`, before deferred drain;
+run identity and state are checked before recording a decision or installing a
+grant. Detach and chat-buffer death deny visible prompts, while chat rebuilds
+re-render them. Stale responses are inert. Records include identity, category,
+target, decision, and time, but never arguments, file contents, forms, or commands.
 Project instructions, skills, and child output are text and cannot mutate this
 state or grant authority.
 

@@ -51,6 +51,7 @@
               (benedict-session-submit session "go")
               (benedict-test-drain)
               (should (eq (benedict-session-state session) 'idle))
+              (should-not (benedict-session-last-error session))
               (should (equal (benedict-approvals-test--result session)
                              (pcase decision ('deny "Approval denied")
                                (_ (if (eq tool 'read-file) "read" "write"))))))))
@@ -153,11 +154,80 @@
                                      'allow-once)))
                (lambda () (setq cancelled t))))
             (benedict-session-submit session "go") (benedict-test-drain)
-            (benedict-session-abort session) (benedict-test-drain)
+            (benedict-session-abort session)
             (should cancelled)
-            (funcall held) (benedict-test-drain)
+            ;; Respond in the abort/deferred-drain race window.
+            (funcall held)
             (should (= ran 0))
-            (should-not (benedict-approvals-records session))))))))
+            (should-not (benedict-approvals-records session))
+            (should (= 0 (hash-table-count
+                          (benedict-approvals--state-grants
+                           (benedict-session-get session :benedict-approvals)))))
+            (benedict-test-drain)))))))
+
+(ert-deftest benedict-approvals-rejects-retargeted-paths-and-cwds ()
+  "A symlink retarget while approval waits cannot redirect execution."
+  (benedict-test-with-clean-registries
+    (let ((runs 0) held)
+      (dolist (tool '(write-file process-start))
+        (benedict-tool-register
+         (benedict-tool-create
+          :id tool :parameters nil :sync t
+          :handler (lambda (_i) (cl-incf runs) (benedict-tool-result :content "ran")))))
+      (benedict-approvals-test--with-root root
+        (benedict-approvals-test--with-root first
+          (benedict-approvals-test--with-root second
+            (dolist (tool '(write-file process-start))
+              (let* ((link (expand-file-name (format "%s-target" tool) root))
+                     (key (if (eq tool 'process-start) :cwd :path))
+                     (arguments (list key link))
+                     (session (benedict-approvals-test--session
+                               tool root `(((:tool-call ,tool ,arguments))))))
+                (make-symbolic-link first link)
+                (benedict-approvals-attach
+                 session root nil
+                 (lambda (request respond)
+                   (setq held (lambda ()
+                                (funcall respond (benedict-approval-request-id request)
+                                         'allow-once)))))
+                (benedict-test-with-manual-defer
+                  (benedict-session-submit session "go") (benedict-test-drain)
+                  (delete-file link)
+                  (make-symbolic-link second link)
+                  (funcall held) (benedict-test-drain)
+                  (should (equal (benedict-approvals-test--result session)
+                                 "Approved target changed before execution"))
+                  (should (eq (plist-get (car (benedict-approvals-records session))
+                                         :decision)
+                              'deny-target-changed))))))))
+      (should (= runs 0)))))
+
+(ert-deftest benedict-approvals-executes-canonical-reviewed-path ()
+  "The handler receives the canonical target shown for approval."
+  (benedict-test-with-clean-registries
+    (let (received held)
+      (benedict-deftool write-file :parameters '((path :type string)) :sync t
+        :handler (lambda (invocation)
+                   (setq received (benedict-tool-arg invocation :path))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (benedict-approvals-test--with-root target
+          (let* ((link (expand-file-name "target" root))
+                 (session (benedict-approvals-test--session
+                           'write-file root
+                           `(((:tool-call write-file (:path ,link)))))))
+            (make-symbolic-link target link)
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request respond)
+               (setq held (lambda ()
+                            (funcall respond (benedict-approval-request-id request)
+                                     'allow-once)))))
+            (benedict-test-with-manual-defer
+              (benedict-session-submit session "go") (benedict-test-drain)
+              (funcall held) (benedict-test-drain)
+              (should (equal received (file-name-as-directory
+                                       (file-truename target)))))))))))
 
 (ert-deftest benedict-approvals-headless-missing-decision-denies ()
   "A headless caller with no explicit decision gets a denial, never a wait."
@@ -188,6 +258,7 @@
                 (setq buffer (benedict-chat-for-session session))
                 (benedict-session-submit session "go") (benedict-test-drain)
                 (with-current-buffer buffer
+                  (benedict-chat-revert)
                   (goto-char (point-min))
                   (should (search-forward (benedict-session-id session) nil t))
                   (should (search-forward "Approve once" nil t))
@@ -196,6 +267,30 @@
                 (should (eq (benedict-session-state session) 'idle))
                 (should (equal (benedict-approvals-test--result session) "ran")))
             (when (buffer-live-p buffer) (kill-buffer buffer))))))))
+
+(ert-deftest benedict-approvals-chat-loss-denies-visible-request ()
+  "Detach or buffer death cannot leave an invisible pending approval."
+  (benedict-test-with-clean-registries
+    (benedict-deftool eval-elisp :parameters nil :sync t
+      :handler (lambda (_i) (benedict-tool-result :content "must not run")))
+    (benedict-approvals-test--with-root root
+      (dolist (loss '(detach kill))
+        (benedict-test-with-manual-defer
+          (let* ((session (benedict-approvals-test--session 'eval-elisp root))
+                 (buffer nil))
+            (unwind-protect
+                (progn
+                  (benedict-approvals-attach session root)
+                  (setq buffer (benedict-chat-for-session session))
+                  (benedict-session-submit session "go") (benedict-test-drain)
+                  (if (eq loss 'detach)
+                      (benedict-chat-detach session)
+                    (kill-buffer buffer))
+                  (benedict-test-drain)
+                  (should (eq (benedict-session-state session) 'idle))
+                  (should (equal (benedict-approvals-test--result session)
+                                 "Approval denied")))
+              (when (buffer-live-p buffer) (kill-buffer buffer)))))))))
 
 (provide 'benedict-approvals-test)
 ;;; benedict-approvals-test.el ends here
