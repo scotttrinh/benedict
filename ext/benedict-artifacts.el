@@ -89,6 +89,17 @@ Signal `benedict-artifacts-missing' when the artifact does not exist."
        (signal 'benedict-artifacts-error
                (list (error-message-string error) artifact-id))))))
 
+(defun benedict-artifacts-delete (session artifact-id)
+  "Delete SESSION's ARTIFACT-ID and return non-nil when it existed.
+Signal `benedict-artifacts-error' when an existing artifact cannot be deleted."
+  (let ((path (benedict-artifacts--path session artifact-id)))
+    (when (file-exists-p path)
+      (condition-case error
+          (progn (delete-file path) t)
+        (file-error
+         (signal 'benedict-artifacts-error
+                 (list (error-message-string error) artifact-id)))))))
+
 (cl-defun benedict-artifacts-read (session artifact-id &key (start 0) length)
   "Read a byte range of SESSION's ARTIFACT-ID and return a plist.
 START is a zero-based byte offset.  LENGTH, when non-nil, is a positive byte

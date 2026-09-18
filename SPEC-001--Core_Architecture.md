@@ -1951,10 +1951,15 @@ signaled, or cancelled state, an exit status once known, bounded inline stdout
 and stderr, and the identifiers of their complete retained artifacts.
 `benedict-process-wait` retains a callback and completes it from the sentinel;
 it never polls synchronously or blocks the Emacs event loop.  Completion is
-guarded by both a per-job generation and a consumed terminal flag, so duplicate
-sentinel delivery, repeated cancellation, and callbacks retained by an older
-attachment are inert.  The `process-wait` tool uses this asynchronous contract
-while start, inspect, and cancel are immediate tools.
+published only after the main process terminates and the separate stderr pipe
+reaches EOF, so a terminal inspection is a stable complete-output boundary.
+Every pending callback and completed-job timer revalidates both the installed
+job object's identity and its generation immediately before delivery.  Abort,
+close, and invalidation increment that generation and cancel deferred timers;
+ordinary explicit cancellation retains its waiter and reports `cancelled`.
+Duplicate sentinel delivery, repeated cancellation, and callbacks retained by
+an older run or attachment are therefore inert.  The `process-wait` tool uses
+this asynchronous contract while start, inspect, and cancel are immediate tools.
 
 `benedict-artifacts` stores append-only process streams beneath a directory
 named by the owning session id.  Artifact ids and owner ids are validated
@@ -1972,14 +1977,17 @@ drops waiters and handles, and removes both hooks.  Workspace assembly registers
 this pair under the durable extension name `process`; rollback and workspace
 invalidation therefore use the same cleanup path.
 
-On supported local POSIX platforms cancellation sends TERM to the negative
-subprocess pid, targeting the complete process group, and schedules a later
-KILL for the same group.  This includes descendants rather than only the
-immediate shell.  Other platforms cancel the immediate process and report tree
-cleanup as `unverifiable`.  After an Emacs crash or restart no process handle is
-reconstructed: inspection and waiting report an unknown job, no command is
-restarted, and already-written artifacts remain readable by their owning
-session when their ids are known from the transcript.
+For a local POSIX process, startup reads the actual process group and accepts it
+for tree signaling only when it equals the child pid and differs from Emacs's
+group.  Cancellation then sends TERM to that validated negative group id and
+schedules a later KILL for the same group.  This includes descendants rather
+than only the immediate shell.  When a dedicated group cannot be verified,
+cancellation targets the immediate process and reports tree cleanup as
+`unverifiable`.  Start failure closes every created process endpoint, removes
+the unreturned artifacts, and unregisters the job.  After an Emacs crash or
+restart no process handle is reconstructed: inspection and waiting report an
+unknown job, no command is restarted, and already-written artifacts remain
+readable by their owning session when their ids are known from the transcript.
 
 ### 9.3.4 Visible request retry
 

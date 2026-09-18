@@ -34,6 +34,7 @@
   (session nil :documentation "Owning `benedict-session'.")
   (process nil :documentation "Immediate subprocess handle, never persisted.")
   (stderr-process nil :documentation "Pipe receiving standard error.")
+  (process-group nil :documentation "Validated dedicated POSIX process group id.")
   (cwd nil :documentation "Absolute working directory captured at start.")
   (mode nil :documentation "Execution mode, either `argv' or `shell'.")
   (command nil :documentation "Argv list or explicitly labelled shell string.")
@@ -41,10 +42,14 @@
   (stderr-artifact nil :documentation "Owner-checked stderr artifact id.")
   (status 'running :documentation "One of `running', `exited', `signaled', or `cancelled'.")
   (exit-status nil :documentation "Integer exit status after completion.")
-  (completed nil :documentation "Non-nil once the sentinel consumed completion.")
+  (main-completed nil :documentation "Non-nil after the main process terminated.")
+  (stderr-completed nil :documentation "Non-nil after the stderr pipe reached EOF.")
+  (completed nil :documentation "Non-nil after main termination and stderr EOF.")
   (cancel-requested nil :documentation "Non-nil after cancellation was requested.")
   (generation 0 :documentation "Token invalidating old sentinels and waiters.")
   (waiters nil :documentation "Pending guarded completion callbacks.")
+  (wait-timers nil :documentation "Deferred terminal callback timers.")
+  (kill-timer nil :documentation "Pending process-group escalation timer.")
   (started-at nil :documentation "Floating-point start time.")
   (ended-at nil :documentation "Floating-point completion time."))
 
@@ -82,29 +87,84 @@
                  benedict-process--jobs)
     (benedict-artifacts-append (benedict-process-job-session job) artifact chunk)))
 
+(defun benedict-process--current-p (job generation)
+  "Return non-nil when JOB is still installed at GENERATION."
+  (and (= generation (benedict-process-job-generation job))
+       (eq job (gethash (benedict-process--key
+                         (benedict-process-job-session job)
+                         (benedict-process-job-id job))
+                        benedict-process--jobs))))
+
+(defun benedict-process--deliver (job generation callback)
+  "Call CALLBACK for JOB only when its identity and GENERATION remain current."
+  (when (benedict-process--current-p job generation)
+    (funcall callback
+             (benedict-process-inspect (benedict-process-job-session job)
+                                       (benedict-process-job-id job)))))
+
 (defun benedict-process--notify-waiters (job)
-  "Consume and call JOB's waiters exactly once."
+  "Consume and safely call JOB's waiters exactly once."
   (let ((waiters (prog1 (benedict-process-job-waiters job)
                    (setf (benedict-process-job-waiters job) nil))))
     (dolist (waiter waiters)
-      (when (= (car waiter) (benedict-process-job-generation job))
-        (funcall (cdr waiter) (benedict-process-inspect
-                               (benedict-process-job-session job)
-                               (benedict-process-job-id job)))))))
+      (benedict-process--deliver job (car waiter) (cdr waiter)))))
 
-(defun benedict-process--sentinel (job generation process _event)
-  "Record PROCESS completion for JOB when GENERATION is current."
-  (when (and (= generation (benedict-process-job-generation job))
-             (not (benedict-process-job-completed job))
-             (memq (process-status process) '(exit signal failed)))
+(defun benedict-process--finalize (job)
+  "Publish JOB's terminal state after the main process and stderr both close."
+  (when (and (benedict-process-job-main-completed job)
+             (benedict-process-job-stderr-completed job)
+             (not (benedict-process-job-completed job)))
     (setf (benedict-process-job-completed job) t
           (benedict-process-job-ended-at job) (float-time)
-          (benedict-process-job-exit-status job) (process-exit-status process)
           (benedict-process-job-status job)
           (cond ((benedict-process-job-cancel-requested job) 'cancelled)
-                ((eq (process-status process) 'exit) 'exited)
+                ((eq (benedict-process-job-status job) 'exited) 'exited)
                 (t 'signaled)))
+    (when-let ((timer (benedict-process-job-kill-timer job)))
+      (cancel-timer timer)
+      (setf (benedict-process-job-kill-timer job) nil))
+    (dolist (process (list (benedict-process-job-process job)
+                           (benedict-process-job-stderr-process job)))
+      (when (processp process) (delete-process process)))
+    (setf (benedict-process-job-process job) nil
+          (benedict-process-job-stderr-process job) nil)
     (benedict-process--notify-waiters job)))
+
+(defun benedict-process--sentinel (job process _event)
+  "Record main PROCESS termination for JOB once."
+  (when (and (eq job (gethash (benedict-process--key
+                               (benedict-process-job-session job)
+                               (benedict-process-job-id job))
+                              benedict-process--jobs))
+             (not (benedict-process-job-main-completed job))
+             (memq (process-status process) '(exit signal failed)))
+    (setf (benedict-process-job-main-completed job) t
+          (benedict-process-job-exit-status job) (process-exit-status process)
+          (benedict-process-job-status job)
+          (if (eq (process-status process) 'exit) 'exited 'signaled))
+    (benedict-process--finalize job)))
+
+(defun benedict-process--stderr-sentinel (job process _event)
+  "Record stderr PROCESS EOF for JOB once and attempt finalization."
+  (when (and (eq job (gethash (benedict-process--key
+                               (benedict-process-job-session job)
+                               (benedict-process-job-id job))
+                              benedict-process--jobs))
+             (not (benedict-process-job-stderr-completed job))
+             (memq (process-status process) '(closed exit signal failed)))
+    (setf (benedict-process-job-stderr-completed job) t)
+    (benedict-process--finalize job)))
+
+(defun benedict-process--group (process)
+  "Return PROCESS's validated dedicated POSIX process group, or nil."
+  (when (memq system-type '(gnu gnu/linux gnu/kfreebsd darwin berkeley-unix))
+    (let* ((pid (process-id process))
+           (attributes (and (integerp pid) (process-attributes pid)))
+           (group (alist-get 'pgrp attributes))
+           (emacs-group (alist-get 'pgrp (process-attributes (emacs-pid)))))
+      (when (and (integerp group) (= group pid)
+                 (or (not (integerp emacs-group)) (/= group emacs-group)))
+        group))))
 
 (defun benedict-process--validate-cwd (cwd)
   "Return CWD as an absolute directory or signal `benedict-process-error'."
@@ -142,31 +202,44 @@ Signal `benedict-process-error' for invalid input or start failure."
     (benedict-artifacts-create session stdout)
     (benedict-artifacts-create session stderr)
     (puthash (benedict-process--key session id) job benedict-process--jobs)
-    (condition-case error
-        (let* ((default-directory cwd)
-               (stderr-pipe
-                (make-pipe-process
+    (let (stderr-pipe process)
+      (condition-case error
+          (let ((default-directory cwd))
+            (setq stderr-pipe
+                  (make-pipe-process
                  :name (format "benedict-%s-stderr" id) :noquery t
                  :filter (lambda (_process chunk)
-                           (benedict-process--append job stderr chunk))))
-               (process
-                (make-process
+                           (benedict-process--append job stderr chunk))
+                 :sentinel (lambda (pipe event)
+                             (benedict-process--stderr-sentinel job pipe event))))
+            (setq process
+                  (make-process
                  :name (format "benedict-%s" id) :command command
                  :connection-type 'pipe :noquery t :stderr stderr-pipe
                  :filter (lambda (_process chunk)
                            (benedict-process--append job stdout chunk))
                  :sentinel (lambda (process event)
-                             (benedict-process--sentinel job 0 process event)))))
-          (setf (benedict-process-job-process job) process
-                (benedict-process-job-stderr-process job) stderr-pipe)
-          ;; A very short-lived process may finish before registration.
-          (when (memq (process-status process) '(exit signal failed))
-            (benedict-process--sentinel job 0 process "already finished"))
-          (benedict-process-inspect session id))
-      (error
-       (remhash (benedict-process--key session id) benedict-process--jobs)
-       (signal 'benedict-process-error
-               (list (error-message-string error) mode))))))
+                             (benedict-process--sentinel job process event))))
+            (setf (benedict-process-job-process job) process
+                  (benedict-process-job-stderr-process job) stderr-pipe
+                  (benedict-process-job-process-group job)
+                  (benedict-process--group process))
+            ;; Very short-lived processes can terminate during construction.
+            (when (memq (process-status process) '(exit signal failed))
+              (benedict-process--sentinel job process "already finished"))
+            (when (memq (process-status stderr-pipe) '(closed exit signal failed))
+              (benedict-process--stderr-sentinel job stderr-pipe "already closed"))
+            (benedict-process-inspect session id))
+        (error
+         (dolist (handle (list process stderr-pipe))
+           (when (processp handle) (ignore-errors (delete-process handle))))
+         (remhash (benedict-process--key session id) benedict-process--jobs)
+         ;; A start that never returned no useful artifact handles.  Remove
+         ;; both empty/partial files rather than leaving unreachable output.
+         (ignore-errors (benedict-artifacts-delete session stdout))
+         (ignore-errors (benedict-artifacts-delete session stderr))
+         (signal 'benedict-process-error
+                 (list (error-message-string error) mode)))))))
 
 (defun benedict-process--inline (session artifact)
   "Return bounded inline data from SESSION's ARTIFACT."
@@ -175,6 +248,9 @@ Signal `benedict-process-error' for invalid input or start failure."
 
 (defun benedict-process-inspect (session job-id)
   "Return structured current state and bounded output for SESSION's JOB-ID.
+The result includes status, exit status, execution metadata, stdout/stderr
+artifact ids and bounded text, truncation flags, tree-cleanup capability, and
+whether terminal process endpoints have closed.
 Signal `benedict-process-unknown' when no current-image handle exists."
   (let* ((job (benedict-process--get session job-id))
          (stdout (benedict-process--inline session
@@ -187,11 +263,29 @@ Signal `benedict-process-unknown' when no current-image handle exists."
           :command (copy-tree (benedict-process-job-command job))
           :started-at (benedict-process-job-started-at job)
           :ended-at (benedict-process-job-ended-at job)
+          :tree-cleanup-capability
+          (if (benedict-process-job-process-group job) 'process-group 'unverifiable)
+          :handles-closed (and (benedict-process-job-completed job)
+                               (null (benedict-process-job-process job))
+                               (null (benedict-process-job-stderr-process job)))
           :stdout-artifact (benedict-process-job-stdout-artifact job)
           :stderr-artifact (benedict-process-job-stderr-artifact job)
           :stdout (plist-get stdout :content) :stderr (plist-get stderr :content)
           :stdout-truncated (plist-get stdout :truncated)
           :stderr-truncated (plist-get stderr :truncated))))
+
+(defun benedict-process--schedule-delivery (job callback)
+  "Schedule guarded CALLBACK delivery for terminal JOB."
+  (let* ((generation (benedict-process-job-generation job))
+         timer)
+    (setq timer
+          (run-at-time
+           0 nil
+           (lambda ()
+             (setf (benedict-process-job-wait-timers job)
+                   (delq timer (benedict-process-job-wait-timers job)))
+             (benedict-process--deliver job generation callback))))
+    (push timer (benedict-process-job-wait-timers job))))
 
 (defun benedict-process-wait (session job-id callback)
   "Arrange to call CALLBACK with JOB-ID's inspection without blocking Emacs.
@@ -200,42 +294,50 @@ the process sentinel.  Return JOB-ID.  Signal `benedict-process-unknown' when
 SESSION does not own a current-image handle."
   (let ((job (benedict-process--get session job-id)))
     (if (benedict-process-job-completed job)
-        (run-at-time 0 nil callback (benedict-process-inspect session job-id))
+        (benedict-process--schedule-delivery job callback)
       (push (cons (benedict-process-job-generation job) callback)
             (benedict-process-job-waiters job)))
     job-id))
 
 (defun benedict-process-cancel (session job-id)
   "Cancel SESSION's JOB-ID and its subprocess group, returning inspection.
-On POSIX systems the group signal includes descendants.  Platforms without
-POSIX process groups report cleanup as unverifiable in the returned plist.
+When startup verified a dedicated POSIX group, the signal includes descendants.
+Other jobs report cleanup as unverifiable in the returned plist.
 Repeated cancellation is harmless.  Signal `benedict-process-unknown' when
 the session has no current-image handle."
   (let* ((job (benedict-process--get session job-id))
          (process (benedict-process-job-process job))
-         (supported (memq system-type '(gnu gnu/linux gnu/kfreebsd darwin berkeley-unix))))
+         (group (benedict-process-job-process-group job)))
     (unless (benedict-process-job-completed job)
       (setf (benedict-process-job-cancel-requested job) t)
       (condition-case nil
-          (if supported
-              (let ((group (- (process-id process))))
-                ;; `make-process' gives a local subprocess its own process
-                ;; group on supported POSIX builds.  A negative pid targets
-                ;; that complete group through kill(2).
-                (signal-process group 'SIGTERM)
+          (if group
+              (progn
+                (signal-process (- group) 'SIGTERM)
                 ;; Escalate from a later event-loop turn.  Retaining the
-                ;; numeric group id still reaches descendants when the
+                ;; validated group id still reaches descendants when the
                 ;; immediate command exits first.
-                (run-at-time
-                 0.2 nil
-                 (lambda (owned-group)
-                   (ignore-errors
-                     (signal-process owned-group 'SIGKILL)))
-                 group))
+                (setf (benedict-process-job-kill-timer job)
+                      (run-at-time
+                       0.2 nil
+                       (lambda (owned-job owned-group)
+                         (setf (benedict-process-job-kill-timer owned-job) nil)
+                         (unless (benedict-process-job-completed owned-job)
+                           (ignore-errors
+                             (signal-process (- owned-group) 'SIGKILL))))
+                       job group)))
             (delete-process process))
         (error (when (process-live-p process) (delete-process process)))))
     (append (benedict-process-inspect session job-id)
-            (list :tree-cleanup (if supported 'process-group 'unverifiable)))))
+            (list :tree-cleanup (if group 'process-group 'unverifiable)))))
+
+(defun benedict-process--invalidate-waiters (job)
+  "Invalidate JOB's deferred wait callbacks and cancel their timers."
+  (cl-incf (benedict-process-job-generation job))
+  (setf (benedict-process-job-waiters job) nil)
+  (dolist (timer (benedict-process-job-wait-timers job))
+    (cancel-timer timer))
+  (setf (benedict-process-job-wait-timers job) nil))
 
 (defun benedict-process-cancel-all (session)
   "Cancel every live process owned by SESSION and return the number requested."
@@ -253,11 +355,19 @@ the session has no current-image handle."
 (defun benedict-process--on-run-end (session)
   "Cancel SESSION jobs when its run ended by abort."
   (when (eq (benedict-session-stop-reason session) 'aborted)
+    (maphash (lambda (key job)
+               (when (eq (car key) session)
+                 (benedict-process--invalidate-waiters job)))
+             benedict-process--jobs)
     (benedict-process-cancel-all session)))
 
 (defun benedict-process--on-state-change (session _old new)
   "Cancel SESSION jobs immediately when NEW is `stopping'."
   (when (eq new 'stopping)
+    (maphash (lambda (key job)
+               (when (eq (car key) session)
+                 (benedict-process--invalidate-waiters job)))
+             benedict-process--jobs)
     (benedict-process-cancel-all session)))
 
 (defun benedict-process-attach (session &optional _root _settings)
@@ -270,12 +380,22 @@ the session has no current-image handle."
 
 (defun benedict-process-detach (session &optional _root _settings)
   "Cancel and invalidate SESSION jobs, remove hooks, and return SESSION."
+  ;; Invalidate first: cancellation can synchronously run sentinels, and a
+  ;; close operation must never deliver a callback retained by the old owner.
+  (maphash
+   (lambda (key job)
+     (when (eq (car key) session)
+       (benedict-process--invalidate-waiters job)))
+   benedict-process--jobs)
   (benedict-process-cancel-all session)
   (maphash
    (lambda (key job)
      (when (eq (car key) session)
-       (cl-incf (benedict-process-job-generation job))
-       (setf (benedict-process-job-waiters job) nil)
+       (dolist (handle (list (benedict-process-job-process job)
+                             (benedict-process-job-stderr-process job)))
+         (when (processp handle) (ignore-errors (delete-process handle))))
+       (setf (benedict-process-job-process job) nil
+             (benedict-process-job-stderr-process job) nil)
        (remhash key benedict-process--jobs)))
    benedict-process--jobs)
   (benedict-session-remove-hook session 'benedict-run-end-functions

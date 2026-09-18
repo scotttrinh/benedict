@@ -21,9 +21,15 @@
           (benedict-process--counters (make-hash-table :test #'eq :weakness 'key)))
      (unwind-protect (progn ,@body)
        (maphash (lambda (_key job)
-                  (when-let ((process (benedict-process-job-process job)))
-                    (when (process-live-p process) (delete-process process))))
+                  (ignore-errors
+                    (benedict-process-cancel
+                     (benedict-process-job-session job)
+                     (benedict-process-job-id job))))
                 benedict-process--jobs)
+       ;; Allow group cancellation and its bounded escalation to run before
+       ;; deleting fixture directories.
+       (let ((limit (+ (float-time) 0.35)))
+         (while (< (float-time) limit) (accept-process-output nil 0.02)))
        (delete-directory root t))))
 
 (defun benedict-process-test-wait-until (predicate)
@@ -104,8 +110,7 @@
                     :type 'benedict-artifacts-missing))))
 
 (ert-deftest benedict-process-cancel-kills-descendant-process-group ()
-  "Cancellation kills the command and its background descendant on POSIX."
-  (skip-unless (memq system-type '(gnu gnu/linux gnu/kfreebsd darwin berkeley-unix)))
+  "Cancellation kills descendants when safe, or reports unverifiable cleanup."
   (benedict-process-test-with-storage
     (let* ((session (benedict-session-create))
            (cwd (make-temp-file "benedict-process-tree-" t))
@@ -125,22 +130,128 @@
                            (buffer-string))))))
               (should (> pid 0))
               (let ((cancelled (benedict-process-cancel session job-id)))
-                (should (eq (plist-get cancelled :tree-cleanup) 'process-group)))
+                (pcase (plist-get cancelled :tree-cleanup)
+                  ('process-group
+                   (benedict-process-test-wait-until
+                    (lambda () (and (file-exists-p stopped-file)
+                                    (> (file-attribute-size
+                                        (file-attributes stopped-file))
+                                       0))))
+                   (should (equal (string-trim
+                                   (with-temp-buffer
+                                     (insert-file-contents stopped-file)
+                                     (buffer-string)))
+                                  "stopped")))
+                  ('unverifiable
+                   (should (eq (plist-get result :tree-cleanup-capability)
+                               'unverifiable)))))
               (benedict-process-test-wait-until
-               (lambda () (and (file-exists-p stopped-file)
-                               (> (file-attribute-size
-                                   (file-attributes stopped-file))
-                                  0))))
-              ;; The descendant observed the group signal rather than merely
-              ;; disappearing because its immediate parent was killed.
-              (should (equal (string-trim
-                              (with-temp-buffer
-                                (insert-file-contents stopped-file)
-                                (buffer-string)))
-                             "stopped"))
-              (ignore pid)))
+               (lambda () (plist-get (benedict-process-inspect session job-id)
+                                     :handles-closed)))
+              (ignore-errors (signal-process pid 'SIGKILL))))
         (ignore-errors (benedict-process-cancel session job-id))
+        (when (file-exists-p pid-file)
+          (ignore-errors
+            (signal-process
+             (string-to-number
+              (string-trim
+               (with-temp-buffer
+                 (insert-file-contents pid-file) (buffer-string))))
+             'SIGKILL)))
         (delete-directory cwd t)))))
+
+(ert-deftest benedict-process-terminal-waits-for-complete-stderr ()
+  "Terminal publication includes all high-volume stderr and remains stable."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (expected (make-string 20000 ?x))
+           (result (benedict-process-start
+                    session :cwd default-directory
+                    :shell "i=0; while [ $i -lt 20000 ]; do printf x >&2; i=$((i+1)); done"))
+           (job-id (plist-get result :job-id)))
+      (benedict-process-test-wait-until
+       (lambda () (not (eq (plist-get (benedict-process-inspect session job-id)
+                                      :status)
+                           'running))))
+      (let* ((terminal (benedict-process-inspect session job-id))
+             (artifact (plist-get terminal :stderr-artifact))
+             (full (plist-get (benedict-artifacts-read session artifact) :content)))
+        (should (plist-get terminal :handles-closed))
+        (should (plist-get terminal :stderr-truncated))
+        (should (equal full expected))
+        (accept-process-output nil 0.1)
+        (should (equal (plist-get (benedict-artifacts-read session artifact) :content)
+                       full))))))
+
+(ert-deftest benedict-process-deferred-completed-wait-is-invalidated ()
+  "Detach between completed wait registration and timer delivery suppresses it."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (result (benedict-process-start session :cwd default-directory
+                                           :argv '("sh" "-c" "exit 0")))
+           (job-id (plist-get result :job-id))
+           called)
+      (benedict-process-test-wait-until
+       (lambda () (eq (plist-get (benedict-process-inspect session job-id) :status)
+                      'exited)))
+      (benedict-process-wait session job-id (lambda (_value) (setq called t)))
+      (benedict-process-detach session)
+      (accept-process-output nil 0.05)
+      (should-not called))))
+
+(ert-deftest benedict-process-abort-invalidates-pending-and-old-run-waits ()
+  "Abort suppresses pending and deferred old callbacks while cancellation finishes."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (result (benedict-process-start session :cwd default-directory
+                                           :argv '("sh" "-c" "sleep 0.2")))
+           (job-id (plist-get result :job-id))
+           calls)
+      (benedict-process-wait session job-id (lambda (_value) (push 'pending calls)))
+      (benedict-hook-run session 'benedict-state-change-functions
+                         'tool-wait 'stopping)
+      ;; A later run changes state again; no callback captured by the aborted
+      ;; run may become relevant to it.
+      (benedict-hook-run session 'benedict-state-change-functions
+                         'idle 'provider-wait)
+      (benedict-process-test-wait-until
+       (lambda () (eq (plist-get (benedict-process-inspect session job-id) :status)
+                      'cancelled)))
+      (accept-process-output nil 0.1)
+      (should-not calls))))
+
+(ert-deftest benedict-process-explicit-cancel-delivers-waiter ()
+  "An ordinary explicit cancellation still completes its registered waiter."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (result (benedict-process-start session :cwd default-directory
+                                           :argv '("sh" "-c" "sleep 30")))
+           (job-id (plist-get result :job-id))
+           waited)
+      (benedict-process-wait session job-id (lambda (value) (setq waited value)))
+      (benedict-process-cancel session job-id)
+      (benedict-process-test-wait-until (lambda () waited))
+      (should (eq (plist-get waited :status) 'cancelled))
+      (should (plist-get waited :handles-closed)))))
+
+(ert-deftest benedict-process-start-failure-cleans-handles-and-artifacts ()
+  "A missing executable leaves neither registered handles nor artifacts."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create :id "failed-process-start"))
+           (before (process-list)))
+      (should-error
+       (benedict-process-start session :cwd default-directory
+                               :argv '("benedict-command-that-does-not-exist"))
+       :type 'benedict-process-error)
+      (accept-process-output nil 0.05)
+      (should (= (hash-table-count benedict-process--jobs) 0))
+      (should (equal (process-list) before))
+      (let ((owner-directory
+             (expand-file-name (benedict-session-id session)
+                               (benedict-artifacts--root))))
+        (should (or (not (file-directory-p owner-directory))
+                    (null (directory-files owner-directory nil
+                                           directory-files-no-dot-files-regexp))))))))
 
 (ert-deftest benedict-process-detach-invalidates-handles-and-waiters ()
   "Extension detachment cancels jobs and makes late callbacks inert."
