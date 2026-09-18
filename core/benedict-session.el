@@ -244,12 +244,14 @@ Return values are ignored -- the chain advances through NEXT.  The
 chain step and handler entry.  It does not follow arbitrary timers created by
 extension code, so those callbacks must capture SESSION lexically.
 
-Scope order is global functions first, then session-local functions.  DEPTH
-orders functions within each scope; it does not sort across scopes.  Thus a
-local negative depth cannot precede a global hook.  Install order-dependent
-policy functions together in the appropriate scope.  Within a scope, use the
-convention approval filters at depth 0, routing filters at depth 90, and
-observation-only wrappers at depth -90.")
+The exact order is global functions first, ordinary session functions ordered
+by DEPTH, then the session's sole terminal function.  DEPTH does not sort
+across global and session scopes, so a local negative depth cannot precede a
+global hook.  Routers and rewriters belong in the ordinary chain.  An approval
+owner that must authorize the final invocation uses
+`benedict-session-set-terminal-hook'; ordinary depth, including depth 0 or
+`most-positive-fixnum', cannot make approval terminal.  Observation-only
+wrappers conventionally use depth -90 and routers depth 90.")
 
 ;;;; The session
 

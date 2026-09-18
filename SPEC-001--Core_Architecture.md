@@ -952,8 +952,13 @@ Example — an approval policy as an extension:
        (funcall next (if ok invocation
                        (benedict-tool-blocked invocation "Denied by user")))))))
 
-(add-hook 'benedict-tool-dispatch-functions #'my-approvals--dispatch)
+(benedict-session-set-terminal-hook
+ session 'benedict-tool-dispatch-functions #'my-approvals--dispatch)
 ```
+
+The terminal registration is load-bearing: an ordinary global or session hook
+can be followed by a router registered later, so it cannot safely authorize the
+final invocation. A session has one terminal owner for this reason.
 
 **Durability caveat.** A continuation is in-memory. If Emacs exits while a run is
 suspended on an approval, the continuation is lost. The transcript is intact

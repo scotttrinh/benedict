@@ -543,23 +543,27 @@ tool that must reach one session only stays out of it."
 ;;;; Properties
 
 (ert-deftest benedict-session-terminal-hook-remains-last ()
-  "A later greatest-depth registration still precedes the terminal hook."
-  (let ((session (benedict-session-create)) calls)
-    (benedict-session-set-terminal-hook
-     session 'benedict-test-terminal-functions
-     (lambda (_invocation _next) (push 'terminal calls)))
-    (benedict-session-add-hook
-     session 'benedict-test-terminal-functions
-     (lambda (_invocation _next) (push 'ordinary calls)) most-positive-fixnum)
-    (dolist (function
-             (benedict-session-hook-functions
-              session 'benedict-test-terminal-functions))
-      (funcall function nil nil))
-    (should (equal calls '(terminal ordinary)))
-    (should-error
-     (benedict-session-set-terminal-hook
-      session 'benedict-test-terminal-functions #'ignore)
-     :type 'benedict-session-error)))
+  "Global and greatest-depth session hooks both precede the terminal hook."
+  (let ((session (benedict-session-create)) calls
+        (hook 'benedict-session-test--terminal-order-functions))
+    (unwind-protect
+        (progn
+          (set-default hook
+                       (list (lambda (_invocation _next) (push 'global calls))))
+          (benedict-session-set-terminal-hook
+           session hook
+           (lambda (_invocation _next) (push 'terminal calls)))
+          (benedict-session-add-hook
+           session hook
+           (lambda (_invocation _next) (push 'ordinary calls))
+           most-positive-fixnum)
+          (dolist (function (benedict-session-hook-functions session hook))
+            (funcall function nil nil))
+          (should (equal calls '(terminal ordinary global)))
+          (should-error
+           (benedict-session-set-terminal-hook session hook #'ignore)
+           :type 'benedict-session-error))
+      (makunbound hook))))
 
 (ert-deftest benedict-session-properties-round-trip ()
   (benedict-test-with-clean-registries
