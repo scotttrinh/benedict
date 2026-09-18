@@ -139,6 +139,8 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-auth.el` | provider | Credential store, OAuth refresh serialization |
 | `benedict-store.el` | distro | Append-only transcript log |
 | `benedict-eval.el` | distro | `eval-elisp` tool |
+| `benedict-project.el` | distro | Captured project identity, scoped instructions, editor snapshots |
+| `benedict-workspace.el` | distro | Durable project-session assembly and recovery |
 | `benedict-files.el` *(planned)* | distro | planned `read-file`, `write-file`, `edit-file`, `search` |
 | `benedict-introspect.el` *(planned)* | distro | planned `describe`, `apropos` tools |
 | `benedict-approvals.el` *(planned)* | distro | planned permission policy |
@@ -1878,7 +1880,39 @@ capture and bind the root again, as with other dynamic execution context.
 Binding validates and uses that exact captured absolute directory; it never
 reruns `project-current` or otherwise rediscovers a different project root.
 
-### 9.3.2 Visible request retry
+### 9.3.2 Project instructions and editor context
+
+`benedict-project-attach-instructions` gives each project session an independent
+instruction scope.  The root `AGENTS.md` applies throughout the project.  For a
+specific accessed path, an `AGENTS.md` in each ancestor directory applies from
+the root outward; the nearest file is last and therefore has the most specific
+precedence.  Files in sibling directories are not loaded.  Canonical path
+containment rejects paths outside the captured root, so sessions in the same
+Emacs image cannot exchange roots or instruction state accidentally.
+
+Instruction files are inert text.  They do not grant permissions, select tools,
+evaluate forms, or load project Lisp.  Discovery records the canonical origin
+and SHA-256 content identity.  `benedict-project-refresh-instructions` rereads
+the active scope deterministically before every provider request and before a
+new scoped editor snapshot.  Changed text is appended as a new durable context
+note.  Removed and superseded notes remain in append-only history but the
+session-local context filter excludes them from provider requests.  The active
+records, including their origin, identity, and text, are inspectable through
+`benedict-project-active-instructions`.  Their `:context` metadata is the seam
+that requires compaction to re-emit them under §5.6.
+
+Editor context is always an explicit immutable snapshot.
+`benedict-chat-attach-region`, `benedict-chat-attach-buffer`, and
+`benedict-chat-attach-diagnostics` copy the selected buffer state at command
+time; a region therefore includes unsaved text rather than rereading its file.
+Each durable context note records its snapshot kind, canonical source path,
+buffer modification tick, SHA-256 content identity, and encoded byte count.
+Sources must lie inside the receiving session's captured root.  The default
+limit is 64 KiB and oversize content signals
+`benedict-project-context-too-large` instead of truncating silently.  Diagnostic
+snapshots contain the current Flymake severity, buffer range, and message.
+
+### 9.3.3 Visible request retry
 
 The shipped `benedict-retry` extension observes terminal assistant entries and
 schedules a new run; it does not extend the session state machine.  Its

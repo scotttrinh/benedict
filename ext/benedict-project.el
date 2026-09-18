@@ -13,10 +13,25 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'project)
+(require 'seq)
 (require 'benedict)
+(require 'benedict-message)
+(require 'benedict-session)
+(require 'benedict-core)
 
 (define-error 'benedict-project-error "Benedict project error" 'benedict-error)
+(define-error 'benedict-project-context-too-large
+  "Benedict project context exceeds its size limit" 'benedict-project-error)
+
+(defcustom benedict-project-attachment-byte-limit (* 64 1024)
+  "Largest editor snapshot Benedict will attach, measured in encoded bytes."
+  :type 'integer
+  :group 'benedict)
+
+(defconst benedict-project--instructions-key :benedict-project-instructions
+  "Session property holding project instruction runtime state.")
 
 (defun benedict-project-root (&optional directory)
   "Return an absolute project root for DIRECTORY.
@@ -48,6 +63,199 @@ This is the operation boundary for project work.  Signal
              (signal 'benedict-project-error
                      (list "Captured project root does not exist" captured-root)))))
      ,@body))
+
+(defun benedict-project--canonical-path (path)
+  "Return PATH expanded without requiring its final component to exist."
+  (let* ((expanded (expand-file-name path))
+         (parent (file-name-directory (directory-file-name expanded))))
+    (expand-file-name (file-name-nondirectory (directory-file-name expanded))
+                      (file-truename (or parent expanded)))))
+
+(defun benedict-project--path-in-root-p (path root)
+  "Return non-nil when canonical PATH is ROOT or lies below it."
+  (let ((path (benedict-project--canonical-path path))
+        (root (file-name-as-directory (file-truename root))))
+    (or (equal (file-name-as-directory path) root)
+        (file-in-directory-p path root))))
+
+(defun benedict-project--instruction-files (root path)
+  "Return applicable AGENTS.md files from ROOT outward to PATH.
+
+The root file comes first.  A nested file applies to its directory and every
+descendant, so later entries have more specific precedence.  Signal
+`benedict-project-error' when PATH is outside ROOT."
+  (let* ((root (file-name-as-directory (file-truename root)))
+         (path (benedict-project--canonical-path path))
+         (directory (if (file-directory-p path)
+                        (file-name-as-directory path)
+                      (file-name-directory path))))
+    (unless (benedict-project--path-in-root-p path root)
+      (signal 'benedict-project-error
+              (list "Path is outside the captured project root" path root)))
+    (let* ((relative (directory-file-name (file-relative-name directory root)))
+           (parts (unless (member relative '("" "."))
+                    (split-string relative "/" t)))
+           (directories (list root))
+           (cursor root)
+           files)
+      (dolist (part parts)
+        (setq cursor (file-name-as-directory (expand-file-name part cursor)))
+        (setq directories (append directories (list cursor))))
+      (dolist (dir directories files)
+        (let ((candidate (expand-file-name "AGENTS.md" dir)))
+          (when (file-regular-p candidate)
+            (setq files (append files (list candidate)))))))))
+
+(defun benedict-project--read-instruction (path)
+  "Return a persistence-safe instruction record for PATH."
+  (let ((text (with-temp-buffer
+                (insert-file-contents path)
+                (buffer-substring-no-properties (point-min) (point-max)))))
+    (list :path (file-truename path)
+          :identity (secure-hash 'sha256 text)
+          :text text)))
+
+(defun benedict-project--state (session)
+  "Return SESSION's instruction state, creating it when necessary."
+  (or (benedict-session-get session benedict-project--instructions-key)
+      (benedict-session-put
+       session benedict-project--instructions-key
+       (list :scope nil :active nil))))
+
+(defun benedict-project--instruction-note (session record)
+  "Append RECORD as an active instruction note to SESSION."
+  (benedict-session-note
+   session
+   (format "Project instructions from %s:\n\n%s"
+           (plist-get record :path) (plist-get record :text))
+   (list :context t
+         :source 'benedict-project
+         :benedict-project-instruction
+         (list :path (plist-get record :path)
+               :identity (plist-get record :identity)))))
+
+(defun benedict-project-refresh-instructions (session &optional path)
+  "Refresh SESSION's instructions for PATH and return applicable records.
+
+PATH defaults to the captured project root.  The root AGENTS.md and only the
+nested AGENTS.md files on PATH's ancestor chain are read.  Changed files are
+appended as new durable context notes; superseded and removed notes remain in
+history but are excluded from later provider context.  Instruction contents
+are inert text: this function neither evaluates them nor changes permissions.
+Signal `benedict-project-error' for a missing session root or out-of-root PATH."
+  (let* ((root (or (benedict-session-get session :benedict-project-root)
+                   (signal 'benedict-project-error
+                           (list "Session has no captured project root"))))
+         (target (or path root))
+         (state (benedict-project--state session))
+         (scope (benedict-project--canonical-path target))
+         (records (mapcar #'benedict-project--read-instruction
+                          (benedict-project--instruction-files root target)))
+         (active (plist-get state :active)))
+    ;; One active scope prevents instructions from a previously accessed
+    ;; sibling from leaking into work on the current path.
+    (setf (plist-get state :scope) scope)
+    (let ((all records))
+      (dolist (record records)
+        (let ((old (seq-find
+                    (lambda (item)
+                      (equal (plist-get item :path) (plist-get record :path)))
+                    active)))
+          (unless (and old (equal (plist-get old :identity)
+                                  (plist-get record :identity)))
+            (benedict-project--instruction-note session record))))
+      (setf (plist-get state :active) all))
+    (benedict-session-put session benedict-project--instructions-key state)
+    records))
+
+(defun benedict-project-active-instructions (session &optional path)
+  "Return inspectable active instruction records for SESSION.
+
+When PATH is non-nil, refresh and return only records applicable to that path.
+Each returned plist contains `:path', `:identity', and the inert `:text'."
+  (copy-tree
+   (if path
+       (benedict-project-refresh-instructions session path)
+     (plist-get (benedict-project--state session) :active))))
+
+(defun benedict-project--filter-instructions (entries session)
+  "Remove superseded project instruction notes from ENTRIES for SESSION."
+  (let ((active (plist-get (benedict-project--state session) :active)))
+    (seq-filter
+     (lambda (entry)
+       (if-let* ((origin (benedict-entry-meta-get
+                          entry :benedict-project-instruction)))
+           (seq-some
+            (lambda (record)
+              (and (equal (plist-get record :path) (plist-get origin :path))
+                   (equal (plist-get record :identity)
+                          (plist-get origin :identity))))
+            active)
+         t))
+     entries)))
+
+(defun benedict-project--prepare-instructions (request next _fail)
+  "Refresh known instruction scopes before continuing REQUEST through NEXT."
+  (let* ((session benedict-current-session)
+         (state (benedict-project--state session)))
+    (if (plist-get state :scope)
+        (benedict-project-refresh-instructions session (plist-get state :scope))
+      (benedict-project-refresh-instructions session))
+    (funcall next request))
+  nil)
+
+(defun benedict-project-attach-instructions (session root)
+  "Attach project instruction discovery for absolute ROOT to SESSION.
+
+This initializes root instructions and installs session-local refresh and
+context-filter hooks.  Return SESSION.  No project Lisp is loaded."
+  (unless (equal (file-name-as-directory (file-truename root))
+                 (file-name-as-directory
+                  (file-truename
+                   (or (benedict-session-get session :benedict-project-root) root))))
+    (signal 'benedict-project-error (list "Session root mismatch" root)))
+  (benedict-session-add-hook session 'benedict-context-filter-functions
+                             #'benedict-project--filter-instructions)
+  (benedict-session-add-hook session 'benedict-request-prepare-functions
+                             #'benedict-project--prepare-instructions -100)
+  (benedict-project-refresh-instructions session root)
+  session)
+
+(defun benedict-project--check-snapshot-size (text limit)
+  "Return TEXT when within LIMIT bytes, otherwise signal a size condition."
+  (let ((bytes (string-bytes text)))
+    (when (> bytes limit)
+      (signal 'benedict-project-context-too-large (list bytes limit)))
+    text))
+
+(cl-defun benedict-project-attach-snapshot
+    (session text &key source kind revision (byte-limit benedict-project-attachment-byte-limit))
+  "Attach immutable TEXT to SESSION and return its durable context note.
+
+SOURCE is the absolute source path, KIND identifies the snapshot type, and
+REVISION identifies the editor revision from which it was copied.  The note
+records a SHA-256 content identity and survives context compaction through its
+`:context' metadata.  Signal `benedict-project-context-too-large' when TEXT
+exceeds BYTE-LIMIT, or `benedict-project-error' when SOURCE is outside the
+session project."
+  (let* ((root (benedict-session-get session :benedict-project-root))
+         (source (benedict-project--canonical-path source)))
+    (unless (and root (benedict-project--path-in-root-p source root))
+      (signal 'benedict-project-error
+              (list "Attachment source is outside the session project" source root)))
+    (benedict-project--check-snapshot-size text byte-limit)
+    ;; Registering the path surfaces newly applicable nested instructions
+    ;; before the scoped snapshot enters model context.
+    (benedict-project-refresh-instructions session source)
+    (let ((identity (secure-hash 'sha256 text)))
+      (benedict-session-note
+       session
+       (format "Editor %s snapshot from %s (revision %s, sha256 %s):\n\n%s"
+               (or kind 'content) source revision identity text)
+       (list :context t :source 'benedict-project
+             :benedict-editor-attachment
+             (list :kind (or kind 'content) :path source :revision revision
+                   :identity identity :bytes (string-bytes text)))))))
 
 (provide 'benedict-project)
 ;;; benedict-project.el ends here

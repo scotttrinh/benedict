@@ -349,6 +349,7 @@ configuration note, which is the session's first entry.  Signal
                                session config nil) :issues))
       (when issues (signal 'benedict-workspace-error issues))
       (benedict-workspace--attach-runtime session root nil nil)
+      (benedict-project-attach-instructions session root)
       (let ((workspace (benedict-workspace--make
                         :session session :root root :configuration config
                         :issues nil :unknown-tool-calls nil)))
@@ -391,6 +392,8 @@ propagate store conditions for an unreadable log."
     (let ((unknown (benedict-recovery-unknown-tool-calls session)))
       (setq issues (nreverse issues))
       (benedict-workspace--attach-runtime session root issues unknown)
+      (unless issues
+        (benedict-project-attach-instructions session root))
       (let ((workspace (benedict-workspace--make
                         :session session :root root :configuration config
                         :issues issues :unknown-tool-calls unknown)))
@@ -462,6 +465,7 @@ reconstruction is not successful."
             ;; old gate while the note passes through persistence observers.
             (benedict-workspace--attach-runtime
              session root old-issues (benedict-workspace-unknown-tool-calls workspace))
+            (benedict-project-attach-instructions session root)
             (benedict-session-note session "Repaired project session configuration"
                                    (list :benedict-workspace config))
             (setf (benedict-workspace-root workspace) root

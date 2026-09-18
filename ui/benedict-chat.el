@@ -69,6 +69,7 @@
 (require 'benedict-retry)
 (require 'benedict-project)
 (require 'benedict-workspace)
+(require 'flymake)
 (require 'vui)
 (require 'benedict-chat-widgets)
 (require 'benedict-chat-blocks)
@@ -432,6 +433,90 @@ kernel queues it as steering -- so one binding covers both cases."
   (or benedict-chat--session
       (signal 'benedict-session-error
               (list "Not a Benedict chat buffer" (current-buffer)))))
+
+(defun benedict-chat--attachment-session ()
+  "Return the sole live project chat session or prompt among several."
+  (let (choices)
+    (maphash
+     (lambda (session buffer)
+       (when (and (buffer-live-p buffer)
+                  (benedict-session-get session :benedict-project-root))
+         (push (cons (format "%s — %s"
+                             (benedict-session-id session)
+                             (benedict-session-get
+                              session :benedict-project-root))
+                     session)
+               choices)))
+     benedict-chat--buffers)
+    (pcase choices
+      ('nil (user-error "No live Benedict project chat"))
+      (`((,_ . ,session)) session)
+      (_ (cdr (assoc (completing-read "Attach to session: " choices nil t)
+                     choices))))))
+
+(defun benedict-chat--source-path (buffer)
+  "Return BUFFER's absolute visited path or signal `user-error'."
+  (or (buffer-file-name buffer)
+      (user-error "The source buffer does not visit a file")))
+
+;;;###autoload
+(defun benedict-chat-attach-region (session buffer start end)
+  "Attach BUFFER text between START and END to SESSION as a snapshot.
+
+The selected text is copied immediately, including unsaved edits.
+Interactively, use the active region in the current file buffer and select a
+live project chat."
+  (interactive
+   (let ((buffer (current-buffer)))
+     (unless (use-region-p) (user-error "No active region"))
+     (list (benedict-chat--attachment-session) buffer
+           (region-beginning) (region-end))))
+  (let ((text (with-current-buffer buffer
+                (buffer-substring-no-properties start end)))
+        (revision (with-current-buffer buffer (buffer-chars-modified-tick))))
+    (benedict-project-attach-snapshot
+     session text :source (benedict-chat--source-path buffer)
+     :kind 'region :revision revision)))
+
+;;;###autoload
+(defun benedict-chat-attach-buffer (session buffer)
+  "Attach all visible text in BUFFER to SESSION as a snapshot.
+
+Unsaved edits are included.  Interactively, attach the current file buffer to
+a selected live project chat."
+  (interactive (list (benedict-chat--attachment-session) (current-buffer)))
+  (let ((text (with-current-buffer buffer
+                (buffer-substring-no-properties (point-min) (point-max))))
+        (revision (with-current-buffer buffer (buffer-chars-modified-tick))))
+    (benedict-project-attach-snapshot
+     session text :source (benedict-chat--source-path buffer)
+     :kind 'buffer :revision revision)))
+
+;;;###autoload
+(defun benedict-chat-attach-diagnostics (session buffer)
+  "Attach current Flymake diagnostics in BUFFER to SESSION as a snapshot.
+
+Each line records severity, source range, and diagnostic text.  Interactively,
+use the current file buffer and select a live project chat."
+  (interactive (list (benedict-chat--attachment-session) (current-buffer)))
+  (let* ((diagnostics (with-current-buffer buffer
+                        (flymake-diagnostics (point-min) (point-max))))
+         (text
+          (if diagnostics
+              (mapconcat
+               (lambda (diagnostic)
+                 (format "%s %d-%d: %s"
+                         (flymake-diagnostic-type diagnostic)
+                         (flymake-diagnostic-beg diagnostic)
+                         (flymake-diagnostic-end diagnostic)
+                         (substring-no-properties
+                          (flymake-diagnostic-text diagnostic))))
+               diagnostics "\n")
+            "No diagnostics."))
+         (revision (with-current-buffer buffer (buffer-chars-modified-tick))))
+    (benedict-project-attach-snapshot
+     session text :source (benedict-chat--source-path buffer)
+     :kind 'diagnostics :revision revision)))
 
 ;;;###autoload
 (defun benedict-chat-for-session (session)

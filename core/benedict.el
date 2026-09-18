@@ -54,6 +54,9 @@
 (autoload 'benedict-chat-new-project-session "benedict-chat" nil t)
 (autoload 'benedict-chat-resume-project-session "benedict-chat" nil t)
 (autoload 'benedict-chat-repair-workspace "benedict-chat" nil t)
+(autoload 'benedict-chat-attach-region "benedict-chat" nil t)
+(autoload 'benedict-chat-attach-buffer "benedict-chat" nil t)
+(autoload 'benedict-chat-attach-diagnostics "benedict-chat" nil t)
 
 (provide 'benedict)
 
