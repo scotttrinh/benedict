@@ -69,6 +69,7 @@
 (require 'benedict-retry)
 (require 'benedict-project)
 (require 'benedict-workspace)
+(require 'benedict-approvals)
 (require 'flymake)
 (require 'vui)
 (require 'benedict-chat-widgets)
@@ -118,6 +119,47 @@ without their renderers interfering.")
 (defun benedict-chat-detach (session)
   "Stop rendering SESSION.  Return t when it had a buffer."
   (remhash session benedict-chat--buffers))
+
+(defun benedict-chat--approval-presenter (session)
+  "Return an asynchronous inline approval presenter for SESSION."
+  (lambda (request respond)
+    (let ((start (make-marker)) (end (make-marker)) active)
+      (when-let* ((buffer (benedict-chat-buffer-for-session session)))
+        (with-current-buffer buffer
+          (let ((inhibit-read-only t))
+            (goto-char (point-max))
+            (set-marker start (point) (current-buffer))
+            (insert (format "\nApproval [%s%s]: %s\n"
+                            (benedict-approval-request-session-id request)
+                            (if-let ((child (benedict-approval-request-child-id request)))
+                                (format "/child %s" child) "")
+                            (benedict-approval-request-summary request)))
+            (dolist (choice '(("Approve once" . allow-once)
+                              ("Grant for session" . allow-session)
+                              ("Deny" . deny)))
+              (let ((decision (cdr choice)))
+                (insert-text-button
+                 (car choice) 'follow-link t
+                 'action (lambda (_button)
+                           (when active
+                             (setq active nil)
+                             (when (and (marker-buffer start) (marker-buffer end))
+                               (with-current-buffer (marker-buffer start)
+                                 (let ((inhibit-read-only t))
+                                   (delete-region start end))))
+                             (funcall respond (benedict-approval-request-id request)
+                                      decision))))
+                (insert "  ")))
+            (insert "\n")
+            (set-marker end (point) (current-buffer))
+            (setq active t))))
+      (lambda ()
+        (when active
+          (setq active nil)
+          (when (and (marker-buffer start) (marker-buffer end))
+            (with-current-buffer (marker-buffer start)
+              (let ((inhibit-read-only t))
+                (delete-region start end)))))))))
 
 (defmacro benedict-chat--in-buffer (session &rest body)
   "Evaluate BODY in SESSION's chat buffer, or do nothing when it has none."
@@ -538,6 +580,9 @@ displayed."
       (setq benedict-chat--session session)
       (setq benedict-chat--nodes (make-hash-table :test 'eq))
       (benedict-chat-attach session buffer)
+      (when (benedict-session-get session :benedict-approvals)
+        (benedict-approvals-set-presenter
+         session (benedict-chat--approval-presenter session)))
       (let ((inhibit-read-only t))
         (benedict-chat--rebuild session))
       (benedict-chat--refresh-header session))

@@ -49,6 +49,9 @@
     (benedict-eval
      :feature benedict-eval :files ("ext/benedict-eval.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-approvals
+     :feature benedict-approvals :files ("ext/benedict-approvals.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")))
     (benedict-files
      :feature benedict-files :files ("ext/benedict-files.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
@@ -84,18 +87,21 @@
                 (benedict-store "0.1.0")))
     (benedict-headless
      :feature benedict-headless :files ("ui/benedict-headless.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")))
+     :requires ((emacs "29.1") (benedict "0.1.0")
+                (benedict-approvals "0.1.0")))
     (benedict-ui
      :feature benedict-ui
      :files ("ui/benedict-chat-widgets.el" "ui/benedict-chat-blocks.el"
              "ui/benedict-chat-render.el" "ui/benedict-chat.el"
              "ui/benedict-ui.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
+                (benedict-approvals "0.1.0")
                 (benedict-project "0.1.0") (benedict-retry "0.1.0")
                 (benedict-workspace "0.1.0") (markdown-mode "2.5") (vui "1.3.0")))
     (benedict-distro
      :feature benedict-distro :files ("distro/benedict-distro.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
+                (benedict-approvals "0.1.0")
                 (benedict-artifacts "0.1.0") (benedict-eval "0.1.0")
                 (benedict-files "0.1.0") (benedict-introspect "0.1.0")
                 (benedict-process "0.1.0") (benedict-recovery "0.1.0")

@@ -145,7 +145,7 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-artifacts.el` | distro | session-owned retained output and ranged reads |
 | `benedict-process.el` | distro | asynchronous subprocess jobs and lifecycle cleanup |
 | `benedict-introspect.el` | distro | bounded live function/variable documentation and apropos data |
-| `benedict-approvals.el` *(planned)* | distro | planned permission policy |
+| `benedict-approvals.el` | distro | session-scoped dispatch approval policy and sanitized decision records |
 | `benedict-retry.el` | distro | Visible request-attempt retry policy above sessions |
 | `benedict-retry-http.el` | distro | Safe HTTP failure classification for request retry |
 | `benedict-compact.el` *(planned)* | distro | planned context compaction |
@@ -2090,15 +2090,17 @@ runtime forbidding what it cannot forbid.
 
 ### 9.5 Ordering
 
-Hook order matters for dispatch filters — a sandbox router should run after an
-approval gate, not before. Global hooks always run before session-local hooks;
+Hook order matters for dispatch filters — a router must run before the approval
+gate so the gate authorizes the exact operation that will execute. Global hooks
+always run before session-local hooks;
 `add-hook`'s `DEPTH` orders functions within each scope only, so a local
 negative depth cannot precede a global hook. Equal-depth global ties retain
 Emacs's existing behavior, while session-local ties retain insertion order.
 Repeated named session-local registration replaces and re-inserts the function.
-The convention remains approval-type filters at depth 0, routing filters at
-depth 90, and observation-only wrappers at depth -90. Install policy functions
-whose order is coupled together in the appropriate scope.
+The convention is routing filters at depth 90, approval at the final session
+depth, and observation-only wrappers at depth -90. No mutating filter may run
+after approval. Install coupled routing and policy functions in the same scope;
+a global mutating filter cannot satisfy this ordering against a session policy.
 
 ### 9.6 Scope: how long a change lives
 
@@ -2343,9 +2345,36 @@ much harder to add to a renderer built around a linear list.
 ### 11.4 Approval UI
 
 The approval extension owns the *decision*; the frontend owns the *presentation*.
-The extension calls an abstract `benedict-ui-confirm` that the attached frontend
-implements — an inline region with keybindings in chat, `y-or-n-p` in batch, a
-stub in tests. The kernel is not involved at any point.
+`benedict-approvals-set-presenter` attaches an asynchronous function of
+`(REQUEST RESPOND)` to one session.  REQUEST carries an opaque request id, the
+session and optional child identity, the final routed tool, policy category,
+canonical target, and a sanitized summary.  RESPOND accepts that id and one of
+`allow-once`, `allow-session`, or `deny`.  The chat frontend presents inline
+buttons.  Headless callers queue explicit decisions; an absent or exhausted
+queue denies immediately and never leaves an invisible prompt waiting.
+
+Policy is session scoped. Reads inside the canonical project root are allowed
+by default. Writes are configurable and initially ask. Process execution,
+explicit shell mode, unrestricted in-image eval, unknown capabilities, and any
+path outside the root ask independently. Existing symlinks and the nearest
+existing ancestor of missing targets are resolved before containment checks;
+string-prefix path checks are insufficient. A session grant is visibly scoped
+to its category and canonical target. There are no persistent grants and no
+model-generated approval decisions.
+
+Routing and rewriting precede the gate. The request holds the exact invocation
+snapshot shown to the user and verifies its fingerprint before releasing that
+same value. Abort or detach cancels presentation, removes pending requests, and
+makes stale responses inert. Records include identity, category, target,
+decision, and time, but never arguments, file contents, forms, or commands.
+Project instructions, skills, and child output are text and cannot mutate this
+state or grant authority.
+
+This is mediation for cooperating tools, not confinement. A grant for
+`eval-elisp` trusts code with the authority of the running Emacs image,
+including access to hooks and policy state. A shell grant similarly trusts a
+program whose filesystem effects cannot be constrained by structured file-tool
+ownership. The kernel is not involved in presentation or decision making.
 
 ---
 

@@ -4,7 +4,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -31,6 +31,7 @@
 (require 'benedict-message)
 (require 'benedict-session)
 (require 'benedict-core)
+(require 'benedict-approvals)
 
 (defvar benedict-headless--sinks
   (make-hash-table :test 'eq :weakness 'key)
@@ -39,6 +40,31 @@
 A sink is a plist carrying `:insert', a function of one string, and
 `:on-finish', a function of one session or nil.  Weak on the key so a
 finished session is not held alive by having once been rendered.")
+
+(defvar benedict-headless--approval-decisions
+  (make-hash-table :test 'eq :weakness 'key)
+  "Weak map from session to explicit queued approval decisions.")
+
+(defun benedict-headless-set-approval-decisions (session decisions)
+  "Supply explicit DECISIONS for SESSION and install its approval presenter.
+
+Each decision is `allow-once', `allow-session', or `deny'.  One is consumed per
+request.  An exhausted queue denies immediately, so headless execution never
+waits on an invisible prompt.  Return SESSION."
+  (unless (seq-every-p (lambda (decision)
+                         (memq decision '(allow-once allow-session deny)))
+                       decisions)
+    (signal 'wrong-type-argument (list 'benedict-approval-decisions decisions)))
+  (puthash session (copy-sequence decisions) benedict-headless--approval-decisions)
+  (benedict-approvals-set-presenter
+   session
+   (lambda (request respond)
+     (let* ((queue (gethash session benedict-headless--approval-decisions))
+            (decision (or (pop queue) 'deny)))
+       (puthash session queue benedict-headless--approval-decisions)
+       (funcall respond (benedict-approval-request-id request) decision))
+     nil))
+  session)
 
 (defun benedict-headless--sink (session)
   "Return SESSION's output sink, or nil when it has none."
@@ -145,6 +171,7 @@ global sink map; `benedict-headless-detach' undoes it."
 
 (defun benedict-headless-detach (session)
   "Stop rendering SESSION.  Return t when it had a sink."
+  (remhash session benedict-headless--approval-decisions)
   (remhash session benedict-headless--sinks))
 
 (defun benedict-headless-collector (session &optional on-finish)
