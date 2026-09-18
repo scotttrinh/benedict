@@ -262,6 +262,79 @@
     (should (string-match-p "y" diff))
     (should (string-match-p "\\[truncated\\]" diff))))
 
+(ert-deftest benedict-files-search-clean-stale-buffer-preflights-current-disk ()
+  (benedict-files-test--with-file "x"
+    (let ((buffer (find-file-noselect path)) (calls 0)
+          (original (symbol-function 'benedict-files--source)))
+      (with-temp-file path (insert (make-string 100 ?d)))
+      (set-file-times path (time-add (current-time) 2))
+      (cl-letf (((symbol-function 'benedict-files--source)
+                 (lambda (&rest arguments)
+                   (cl-incf calls) (apply original arguments))))
+        (let ((result (benedict-files-search path "d" :max-file-size 10)))
+          (should (= (plist-get result :files-skipped-large) 1))
+          (should (zerop calls))
+          (with-current-buffer buffer (should (equal (buffer-string) "x"))))))))
+
+(ert-deftest benedict-files-mutation-checks-and-refreshes-all-visitors ()
+  (benedict-files-test--with-file "old"
+    (let ((first (find-file-noselect path))
+          (second (generate-new-buffer " *benedict-second-visitor*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer second
+              (insert-file-contents path)
+              (setq buffer-file-name path)
+              (set-visited-file-modtime)
+              (set-buffer-modified-p nil)
+              (goto-char 2))
+            (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+              (with-current-buffer second (goto-char (point-max)) (insert " dirty"))
+              (should-error (benedict-files-write path "new text" identity)
+                            :type 'benedict-files-dirty-buffer)
+              (with-current-buffer second
+                (erase-buffer) (insert "old") (set-buffer-modified-p nil)
+                (set-visited-file-modtime) (goto-char 2))
+              (with-current-buffer first (goto-char 2))
+              (benedict-files-write path "new text" identity)
+              (dolist (buffer (list first second))
+                (with-current-buffer buffer
+                  (should (equal (buffer-string) "new text"))
+                  (should (= (point) 2))))))
+        (when (buffer-live-p second) (kill-buffer second))))))
+
+(ert-deftest benedict-files-rejects-unusable-diff-budget-before-mutation ()
+  (benedict-files-test--with-file "abc"
+    (let ((identity (plist-get (benedict-files-read path) :disk-identity))
+          (benedict-files-max-diff-characters
+           (1- benedict-files-min-diff-characters)))
+      (dolist (change '(("a" "x") ("a" "") ("a" "ax")))
+        (should-error (benedict-files-edit path (car change) (cadr change) identity)
+                      :type 'benedict-files-error)
+        (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                       "abc"))))))
+
+(ert-deftest benedict-files-minimum-diff-shows-change-kinds ()
+  (let ((benedict-files-max-diff-characters benedict-files-min-diff-characters))
+    (dolist (case '(("a" "b" "a" "b") ("" "b" "" "b") ("a" "" "a" "")))
+      (let ((diff (benedict-files--diff (car case) (cadr case) "/long/path")))
+        (should (<= (length diff) benedict-files-min-diff-characters))
+        (when (not (string-empty-p (nth 2 case)))
+          (should (string-match-p (regexp-quote (nth 2 case)) diff)))
+        (when (not (string-empty-p (nth 3 case)))
+          (should (string-match-p (regexp-quote (nth 3 case)) diff)))))))
+
+(ert-deftest benedict-files-normalizes-decode-and-attribute-races ()
+  (benedict-files-test--with-file "text"
+    (let ((original (symbol-function 'insert-file-contents)))
+      (cl-letf (((symbol-function 'insert-file-contents)
+                 (lambda (&rest _arguments)
+                   (signal 'file-missing '("disappeared")))))
+        (should-error (benedict-files-read path) :type 'benedict-files-error))
+      (should original))
+    (cl-letf (((symbol-function 'file-attributes) (lambda (&rest _arguments) nil)))
+      (should-error (benedict-files-search path "x") :type 'benedict-files-error))))
+
 (ert-deftest benedict-files-registered-tools-return-structured-meta-and-errors ()
   (benedict-files-test--with-file "hello"
     (let* ((tool (benedict-tool-get 'read-file)) result

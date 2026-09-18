@@ -27,6 +27,9 @@
 (defcustom benedict-files-max-search-output-characters 20000 "Maximum total matching-line characters returned." :type 'integer :group 'benedict)
 (defcustom benedict-files-max-diff-characters 20000 "Maximum characters returned in a localized diff." :type 'integer :group 'benedict)
 
+(defconst benedict-files-min-diff-characters 16
+  "Smallest diff budget that can show old/new text and a truncation marker.")
+
 (defvar benedict-files--before-write-function nil
   "Internal test seam called after the final check and before a disk write.")
 
@@ -67,17 +70,30 @@ Signal benedict-files-error for an existing non-regular PATH."
   "Return (TEXT CODING BYTES) for PATH, nil if missing.
 Signal benedict-files-error for an existing non-regular PATH."
   (when-let ((bytes (benedict-files--disk-bytes path)))
-    (with-temp-buffer
-      (insert-file-contents path)
-      (list (buffer-string) buffer-file-coding-system bytes))))
+    (condition-case error
+        (with-temp-buffer
+          (insert-file-contents path)
+          (list (buffer-string) buffer-file-coding-system bytes))
+      (file-error
+       (signal 'benedict-files-error (list (error-message-string error) path))))))
+
+(defun benedict-files--visiting-buffers (path)
+  "Return every live buffer visiting canonical PATH, dirty buffers first."
+  (sort
+   (seq-filter
+    (lambda (buffer)
+      (when-let ((file (and (buffer-live-p buffer)
+                            (buffer-local-value 'buffer-file-name buffer))))
+        (condition-case nil (equal (file-truename file) path) (file-error nil))))
+    (buffer-list))
+   (lambda (a b)
+     (and (with-current-buffer a (buffer-modified-p))
+          (not (with-current-buffer b (buffer-modified-p)))))))
 
 (defun benedict-files--visiting-buffer (path)
-  "Return a live buffer visiting canonical PATH, including through an alias."
-  (seq-find
-   (lambda (buffer)
-     (when-let ((file (buffer-local-value 'buffer-file-name buffer)))
-       (condition-case nil (equal (file-truename file) path) (file-error nil))))
-   (buffer-list)))
+  "Return the preferred buffer visiting canonical PATH.
+A dirty visitor takes precedence over clean visitors."
+  (car (benedict-files--visiting-buffers path)))
 
 (defun benedict-files--refresh (buffer)
   "Refresh clean visiting BUFFER from disk while preserving point reasonably."
@@ -136,8 +152,8 @@ or missing file."
   "Guard canonical PATH using expected disk-byte identity EXPECTED.
 Signal benedict-files-dirty-buffer for unsaved text,
 benedict-files-stale for disagreement, or benedict-files-error for a bad target."
-  (when-let ((buffer (benedict-files--visiting-buffer path)))
-    (when (buffer-modified-p buffer)
+  (dolist (buffer (benedict-files--visiting-buffers path))
+    (when (with-current-buffer buffer (buffer-modified-p))
       (signal 'benedict-files-dirty-buffer
               (list (format "Save or revert the visiting buffer for %s, read again, then retry" path)))))
   (unless (and (stringp expected) (equal expected (benedict-files--disk-identity path)))
@@ -173,6 +189,15 @@ benedict-files-stale for disagreement, or benedict-files-error for a bad target.
                                     marker)))
               (substring bounded 0 (min limit (length bounded)))))))))))
 
+(defun benedict-files--validate-diff-limit ()
+  "Signal `benedict-files-error' when the configured diff budget is unusable."
+  (unless (and (integerp benedict-files-max-diff-characters)
+               (>= benedict-files-max-diff-characters
+                   benedict-files-min-diff-characters))
+    (signal 'benedict-files-error
+            (list (format "Diff budget must be at least %d characters"
+                          benedict-files-min-diff-characters)))))
+
 (defun benedict-files--write (path content old-text old-bytes coding expected)
   "Write CONTENT to canonical PATH preserving CODING and guarding OLD-BYTES.
 Signal benedict-files-dirty-buffer, benedict-files-stale, or
@@ -194,7 +219,7 @@ benedict-files-error as documented by benedict-files--assert-writable."
              (list "A file appeared during exclusive creation; read again" path)))
     (file-error
      (signal 'benedict-files-error (list (error-message-string error) path))))
-  (when-let ((buffer (benedict-files--visiting-buffer path)))
+  (dolist (buffer (benedict-files--visiting-buffers path))
     (benedict-files--refresh buffer))
   (let* ((new-bytes (benedict-files--disk-bytes path))
          (changed (not (equal old-bytes new-bytes))))
@@ -209,6 +234,7 @@ existing coding and EOL.  Signal benedict-files-error for invalid input,
 benedict-files-stale for byte disagreement, or benedict-files-dirty-buffer."
   (setq path (benedict-files--path path))
   (unless (stringp content) (signal 'benedict-files-error (list "Content must be a string")))
+  (benedict-files--validate-diff-limit)
   (pcase-let ((`(,old ,coding ,bytes)
                (or (benedict-files--disk-text path) (list "" 'utf-8-unix nil))))
     (benedict-files--write path content old bytes coding expected-disk-identity)))
@@ -222,6 +248,7 @@ benedict-files-dirty-buffer for unsaved text."
   (setq path (benedict-files--path path))
   (unless (and (stringp old-text) (not (string-empty-p old-text)) (stringp new-text))
     (signal 'benedict-files-error (list "Edit anchors must be non-empty strings")))
+  (benedict-files--validate-diff-limit)
   (benedict-files--assert-writable path expected-disk-identity)
   (pcase-let ((`(,text ,coding ,bytes)
                (or (benedict-files--disk-text path)
@@ -269,14 +296,20 @@ Signal `benedict-files-error' when directory enumeration fails."
   "Return PATH source byte extent without copying its contents.
 Use a visiting buffer's byte extent when present.  Signal
 `benedict-files-error' when file metadata cannot be read."
-  (if-let ((buffer (benedict-files--visiting-buffer path)))
+  (if-let ((buffer (seq-find
+                    (lambda (candidate)
+                      (with-current-buffer candidate (buffer-modified-p)))
+                    (benedict-files--visiting-buffers path))))
       (with-current-buffer buffer
         (if-let ((end (position-bytes (point-max)))
                  (start (position-bytes (point-min))))
             (- end start)
           (buffer-size)))
     (condition-case error
-        (file-attribute-size (file-attributes path))
+        (if-let ((attributes (file-attributes path)))
+            (file-attribute-size attributes)
+          (signal 'benedict-files-error
+                  (list "File disappeared before search preflight" path)))
       (file-error
        (signal 'benedict-files-error (list (error-message-string error) path))))))
 
@@ -290,12 +323,17 @@ Use a visiting buffer's byte extent when present.  Signal
 All buffers obey MAX-FILE-SIZE.  MAX-FILES, MAX-RESULTS,
 MAX-MATCH-CHARACTERS, and MAX-OUTPUT-CHARACTERS bound files, matches, each
 line, and total text.  Signal benedict-files-error for invalid input or
-missing PATH."
+  missing PATH."
   (setq path (benedict-files--path path))
-  (unless (file-exists-p path)
-    (signal 'benedict-files-error (list "Search path does not exist" path)))
-  (unless (or (file-regular-p path) (file-directory-p path))
-    (signal 'benedict-files-error (list "Search path is not a file or directory" path)))
+  (condition-case error
+      (progn
+        (unless (file-exists-p path)
+          (signal 'benedict-files-error (list "Search path does not exist" path)))
+        (unless (or (file-regular-p path) (file-directory-p path))
+          (signal 'benedict-files-error
+                  (list "Search path is not a file or directory" path))))
+    (file-error
+     (signal 'benedict-files-error (list (error-message-string error) path))))
   (unless (and (stringp pattern)
                (seq-every-p (lambda (n) (and (integerp n) (> n 0)))
                             (list max-results max-file-size max-files

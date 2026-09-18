@@ -69,5 +69,25 @@
       (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
                   'benedict-introspect-error)))))
 
+(ert-deftest benedict-introspect-tool-bounds-serialized-escaped-content ()
+  (let* ((name 'benedict-introspect-test--quote-heavy)
+         (doc (mapconcat #'identity (make-list 100 "\\\"quoted\\\"") ""))
+         (benedict-introspect-max-documentation 1000)
+         (benedict-introspect-max-result-characters 80)
+         (tool (benedict-tool-get 'describe)) result)
+    (fset name (list 'lambda nil doc nil))
+    (unwind-protect
+        (let ((invocation (benedict-invocation-create
+                           :id "quoted" :name 'describe
+                           :arguments (list :kind "function" :name (symbol-name name))
+                           :tool tool)))
+          (funcall (benedict-tool-handler tool) invocation
+                   (lambda (value) (setq result value)))
+          (should (<= (length (benedict-tool-result-value-content result))
+                      benedict-introspect-max-result-characters))
+          (should (string-suffix-p "[truncated]"
+                                   (benedict-tool-result-value-content result))))
+      (fmakunbound name))))
+
 (provide 'benedict-introspect-test)
 ;;; benedict-introspect-test.el ends here

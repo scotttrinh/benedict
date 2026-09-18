@@ -149,7 +149,19 @@ match reports which requested kinds it satisfies.  Signal
                         ('variable (benedict-introspect-variable name))
                         (_ (signal 'benedict-introspect-error
                                    (list "Describe requires function or variable kind")))))))
-        (benedict-tool-result :content (prin1-to-string value) :meta value))
+        (let* ((serialized (prin1-to-string value))
+               (marker "[truncated]")
+               (content
+                (if (> (length serialized) benedict-introspect-max-result-characters)
+                    (concat
+                     (substring serialized 0
+                                (max 0 (- benedict-introspect-max-result-characters
+                                          (length marker))))
+                     (substring marker 0
+                                (min (length marker)
+                                     benedict-introspect-max-result-characters)))
+                  serialized)))
+          (benedict-tool-result :content content :meta value)))
     (error (benedict-tool-result-error (error-message-string error)
                                        (list :condition (car error))))))
 
