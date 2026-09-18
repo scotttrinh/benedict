@@ -2370,8 +2370,10 @@ are canonicalized in that snapshot, canonical resolution is checked again when
 approval arrives, and the same canonicalized invocation is released. A symlink
 retarget while the prompt is pending therefore denies the call. Abort cancels
 requests synchronously on the transition to `stopping`, before deferred drain;
-run identity and state are checked before recording a decision or installing a
-grant. Detach and chat-buffer death deny visible prompts, while chat rebuilds
+after target and exact-invocation fingerprint validation, run identity,
+generation, and state are checked again before recording a decision or
+installing a grant. A mismatch records a sanitized denial and can never install
+a session grant. Detach and chat-buffer death deny visible prompts, while chat rebuilds
 re-render them. Stale responses are inert. Records include identity, category,
 target, decision, and time, but never arguments, file contents, forms, or commands.
 Project instructions, skills, and child output are text and cannot mutate this

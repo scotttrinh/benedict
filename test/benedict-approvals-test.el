@@ -202,6 +202,74 @@
                               'deny-target-changed))))))))
       (should (= runs 0)))))
 
+(ert-deftest benedict-approvals-rechecks-run-after-reentrant-canonicalization ()
+  "Abort during response validation prevents every approval side effect."
+  (benedict-test-with-clean-registries
+    (let ((runs 0) held)
+      (benedict-deftool write-file :parameters '((path :type string)) :sync t
+        :handler (lambda (_i) (cl-incf runs) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let* ((path (expand-file-name "target" root))
+               (session (benedict-approvals-test--session
+                         'write-file root
+                         `(((:tool-call write-file (:path ,path)))))))
+          (benedict-approvals-attach
+           session root nil
+           (lambda (request respond)
+             (setq held (lambda ()
+                          (funcall respond (benedict-approval-request-id request)
+                                   'allow-session)))))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (let ((canonical (symbol-function 'benedict-approvals--canonical)))
+              (cl-letf (((symbol-function 'benedict-approvals--canonical)
+                         (lambda (candidate)
+                           (benedict-session-abort session)
+                           (funcall canonical candidate))))
+                (funcall held)))
+            (should (= runs 0))
+            (should-not (benedict-approvals-records session))
+            (should (= 0 (hash-table-count
+                          (benedict-approvals--state-grants
+                           (benedict-session-get session :benedict-approvals)))))
+            (benedict-test-drain)))))))
+
+(ert-deftest benedict-approvals-rejects-mutated-nested-invocation ()
+  "Nested argument mutation cannot earn a grant or execute changed input."
+  (benedict-test-with-clean-registries
+    (let ((runs 0) held shared-argv)
+      (benedict-deftool process-start :parameters nil :sync t
+        :handler (lambda (_i) (cl-incf runs) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let ((session (benedict-approvals-test--session
+                        'process-start root
+                        `(((:tool-call process-start
+                                       (:cwd ,root :argv ("safe"))))))))
+          (benedict-session-add-hook
+           session 'benedict-tool-dispatch-functions
+           (lambda (invocation next)
+             (setq shared-argv (benedict-tool-arg invocation :argv))
+             (funcall next invocation)) 10)
+          (benedict-approvals-attach
+           session root nil
+           (lambda (request respond)
+             (setq held (lambda ()
+                          (funcall respond (benedict-approval-request-id request)
+                                   'allow-session)))))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (setcar shared-argv "changed")
+            (funcall held) (benedict-test-drain)
+            (should (= runs 0))
+            (should (equal (benedict-approvals-test--result session)
+                           "Approved invocation changed before execution"))
+            (should (eq (plist-get (car (benedict-approvals-records session))
+                                   :decision)
+                        'deny-invocation-changed))
+            (should (= 0 (hash-table-count
+                          (benedict-approvals--state-grants
+                           (benedict-session-get session :benedict-approvals)))))))))))
+
 (ert-deftest benedict-approvals-executes-canonical-reviewed-path ()
   "The handler receives the canonical target shown for approval."
   (benedict-test-with-clean-registries

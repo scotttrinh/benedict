@@ -19,6 +19,7 @@
 (require 'benedict)
 (require 'benedict-session)
 (require 'benedict-tool)
+(require 'benedict-core)
 
 (define-error 'benedict-approvals-error "Benedict approval error" 'benedict-error)
 
@@ -154,6 +155,7 @@
                                 reviewed (format "Approval policy denied %s" category))))
           (_
            (let* ((run (benedict-session-run session))
+                  (generation (benedict-run-generation run))
                   (id (format "approval-%d"
                               (cl-incf (benedict-approvals--state-next-id state))))
                   (request (benedict-approval-request--create
@@ -172,34 +174,54 @@
                   (respond
                    (lambda (response-id decision)
                      (when (and active (equal response-id id)
-                                (gethash id (benedict-approvals--state-pending state))
-                                (eq run (benedict-session-run session))
-                                (eq (benedict-session-state session) 'tool-wait))
-                       (setq active nil)
-                       (remhash id (benedict-approvals--state-pending state))
-                       (let ((target-still-matches
-                              (or (null path-key)
-                                  (condition-case nil
-                                      (equal target (benedict-approvals--canonical raw-path))
-                                    (error nil)))))
-                         (when (and target-still-matches
-                                    (eq decision 'allow-session))
-                           (puthash grant-key t
-                                    (benedict-approvals--state-grants state)))
-                         (benedict-approvals--record
-                          state request
-                          (if target-still-matches decision 'deny-target-changed))
-                         (if (and target-still-matches
-                                  (memq decision '(allow-once allow-session))
-                                  (equal fingerprint
-                                         (benedict-approvals--fingerprint
-                                          reviewed category target)))
-                             (funcall next reviewed)
-                           (funcall next (benedict-tool-blocked
-                                          reviewed
-                                          (if target-still-matches
-                                              "Approval denied"
-                                            "Approved target changed before execution")))))))))
+                                (gethash id (benedict-approvals--state-pending state)))
+                       ;; Validation may re-enter Emacs and abort this run.  It
+                       ;; must finish before the final ownership check and before
+                       ;; any audit or grant mutation.
+                       (let* ((target-matches
+                               (or (null path-key)
+                                   (condition-case nil
+                                       (equal target (benedict-approvals--canonical raw-path))
+                                     (error nil))))
+                              (fingerprint-matches
+                               (equal fingerprint
+                                      (benedict-approvals--fingerprint
+                                       reviewed category target)))
+                              (valid
+                               (and active
+                                    (gethash id
+                                             (benedict-approvals--state-pending state))
+                                    (eq run (benedict-session-run session))
+                                    (= generation (benedict-run-generation run))
+                                    (eq (benedict-session-state session) 'tool-wait))))
+                         (when valid
+                           (setq active nil)
+                           (remhash id (benedict-approvals--state-pending state))
+                           (let* ((approved
+                                   (and target-matches fingerprint-matches
+                                        (memq decision '(allow-once allow-session))))
+                                  (outcome
+                                   (cond ((not target-matches) 'deny-target-changed)
+                                         ((not fingerprint-matches)
+                                          'deny-invocation-changed)
+                                         (approved decision)
+                                         (t 'deny))))
+                             (when (and approved (eq decision 'allow-session))
+                               (puthash grant-key t
+                                        (benedict-approvals--state-grants state)))
+                             (benedict-approvals--record state request outcome)
+                             (if approved
+                                 (funcall next reviewed)
+                               (funcall
+                                next
+                                (benedict-tool-blocked
+                                 reviewed
+                                 (cond
+                                  ((not target-matches)
+                                   "Approved target changed before execution")
+                                  ((not fingerprint-matches)
+                                   "Approved invocation changed before execution")
+                                  (t "Approval denied"))))))))))))
              (puthash id (list :request request :cancel nil :invalidate
                                (lambda () (setq active nil)))
                       (benedict-approvals--state-pending state))
