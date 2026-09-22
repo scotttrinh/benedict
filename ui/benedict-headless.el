@@ -4,7 +4,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-models "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-models "0.1.0") (benedict-skills "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -33,6 +33,7 @@
 (require 'benedict-core)
 (require 'benedict-approvals)
 (require 'benedict-models)
+(require 'benedict-skills)
 
 (defvar benedict-headless--sinks
   (make-hash-table :test 'eq :weakness 'key)
@@ -209,6 +210,14 @@ is meaningful once ON-FINISH has fired."
   (let ((collect (benedict-headless-collector session on-finish)))
     (benedict-session-submit session input)
     collect))
+
+(defun benedict-headless-list-skills (session)
+  "Refresh and return persistence-safe skill summaries for SESSION."
+  (benedict-skills-list session))
+
+(defun benedict-headless-load-skill (session name &optional source)
+  "Explicitly load skill NAME from optional SOURCE into SESSION."
+  (benedict-skills-load session name source))
 
 (provide 'benedict-headless)
 ;;; benedict-headless.el ends here

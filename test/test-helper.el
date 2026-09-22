@@ -57,6 +57,7 @@ Each may only require from itself and the layers before it; see
 (require 'benedict-project)
 (require 'benedict-workspace)
 (require 'benedict-models)
+(require 'benedict-skills)
 (require 'benedict-chat-widgets)
 (require 'benedict-chat-blocks)
 (require 'benedict-chat-render)

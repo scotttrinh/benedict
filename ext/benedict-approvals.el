@@ -65,7 +65,8 @@
 (defun benedict-approvals--path-key (invocation)
   "Return the path argument key for final INVOCATION, or nil."
   (let ((name (benedict-approvals--effective-name invocation)))
-    (and (memq name '(read-file search write-file edit-file process-start))
+    (and (memq name '(read-file search write-file edit-file process-start
+                      read-skill-resource))
          (if (eq name 'process-start) :cwd :path))))
 
 (defun benedict-approvals--canonical-invocation (invocation)
@@ -89,7 +90,8 @@
                      (benedict-tool-arg invocation path-key))))
          (outside (and path (not (benedict-approvals--inside-p path root)))))
     (let ((base (cond
-                 ((memq name '(read-file search describe process-inspect process-wait)) 'read)
+                 ((memq name '(read-file search describe process-inspect process-wait
+                               read-skill-resource list-skills)) 'read)
                  ((memq name '(write-file edit-file process-cancel)) 'write)
                  ((eq name 'process-start)
                   (if (benedict-tool-arg invocation :shell) 'shell 'process))

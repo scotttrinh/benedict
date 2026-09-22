@@ -186,7 +186,8 @@ agent wrote is also ADVERTISED on the turn after it was written."
             (let ((requests (benedict-eval-session-test--requests session)))
               (should (equal (length requests) 3))
               (should (equal (mapcar #'benedict-tool-id (plist-get (nth 0 requests) :tools))
-                             '(eval-elisp)))
+                             '(eval-elisp list-skills load-skill
+                                          read-skill-resource)))
               (dolist (request (cdr requests))
                 (should (memq 'benedict-eval-session-test--minted
                               (mapcar #'benedict-tool-id (plist-get request :tools))))))))

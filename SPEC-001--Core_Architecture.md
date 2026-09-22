@@ -149,7 +149,7 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-retry.el` | distro | Visible request-attempt retry policy above sessions |
 | `benedict-retry-http.el` | distro | Safe HTTP failure classification for request retry |
 | `benedict-compact.el` *(planned)* | distro | planned context compaction |
-| `benedict-skills.el` *(planned)* | distro | planned Agent Skills discovery |
+| `benedict-skills.el` | distro | Agent Skills discovery, selection, and inert instruction loading |
 | `benedict-prompts.el` *(planned)* | distro | planned prompt template commands |
 | `benedict-chat*.el`, `ui/` | frontend | Chat buffer and render components |
 
@@ -2100,14 +2100,47 @@ capability field.  A `reasoning-p` hint alone never implies control support.
 
 `benedict-distro-new-project-session` is the default documented constructor.
 It installs retry and invokes the explicit workspace constructor with named
-process, approval, and model-control attachments; loaded structured-file and
-introspection modules register their tools.  Requiring the distro performs no
+process, approval, model-control, and skill attachments; loaded structured-file
+and introspection modules register their tools.  Requiring the distro performs no
 session construction.  Interactive commands outside leaf `benedict.el` are
 autoloaded from that leaf.  `benedict-chat-new-project-session` delegates to
 this constructor, so the normal interactive project-session path receives the
 same default assembly.
 The matching distro resume entrypoint loads and registers those named
 assemblers before workspace reconstruction, including in a fresh Emacs image.
+
+### 9.3.6 Agent Skill discovery and loading
+
+`benedict-skills` discovers immediate child directories containing `SKILL.md`
+under `<project>/.agents/skills/` and `~/.agents/skills/`. Discovery reads only
+YAML front matter descriptions. Project definitions precede user definitions
+with the same directory name; callers may explicitly select a shadowed source.
+Directory iteration and duplicate handling are deterministic. Malformed entries
+are excluded from the catalog with inspectable diagnostics, and every listing
+refreshes the catalog so a running session sees additions and repairs.
+
+Loading is explicit. It reads the complete `SKILL.md` as inert text and appends
+a context-flagged note carrying the name, source, canonical directory, and
+SHA-256 identity. Selected notes are filtered like project instructions, so
+superseded versions stay in append-only history while only the current version
+enters provider context. This metadata is also the narrow seam through which a
+later child-session extension can receive selected skills explicitly, without
+copying closures or the parent's extension state.
+
+Resume resolves definitions from the current filesystem. When selected bytes
+changed it appends a visible reload note before continuing; unavailable skills
+remain inert history and are never fabricated or evaluated. Request preparation
+rechecks selected definitions, preserving their current instructions across the
+compaction contract in §5.6.
+
+Supporting resources resolve relative to the selected canonical skill directory
+and may not escape it through `..` or symlinks. The `read-skill-resource` tool
+routes that canonical path through terminal approval, including outside-project
+policy for user skills. `load-skill` is otherwise an unknown capability under
+the default approval policy and therefore asks when model-invoked. Loading or
+resuming a skill never grants permissions. Bundled scripts must be invoked by
+the ordinary process tool and receive its ordinary approval; bundled Lisp is
+never automatically loaded or evaluated.
 
 ### 9.4 Discovery
 
@@ -2312,11 +2345,10 @@ kernel does not know (§9.4). The package selected by the user supplies that
 information. Hard-coding a path in the system prompt would bypass the discovery
 mechanism.
 
-The skills package makes the same decision for skill descriptions (§9.7). This
-project recommends putting descriptions in the prompt and reading full skill
-text on demand. It should implement the published Agent Skills standard so
-skills remain portable across runtimes (§12.4). None of this belongs in the
-kernel.
+The skills package makes the same decision for skill descriptions (§9.3.6). It
+exposes descriptions through discovery and reads full skill text on demand. It
+implements the Agent Skills directory and `SKILL.md` convention so skills remain
+portable across runtimes (§12.4). None of this belongs in the kernel.
 
 ---
 
@@ -2519,9 +2551,9 @@ Paths something in this repository actually reads:
 | `~/.local/share/benedict/sessions/` | Session logs | `benedict-store` |
 | `~/.cache/benedict/models/` | Model catalog cache | `benedict-provider` |
 
-Paths nothing reads by default. They are conventions, listed so that independent
-packages agree with each other rather than each inventing a location, and read
-only by a package the user opted into (§9.4, §9.7):
+Additional conventions are listed so that independent packages agree with each
+other rather than each inventing a location. Most are read only by a package the
+user opted into (§9.4, §9.7); the default distro reads the Agent Skills paths:
 
 | Path | Contents |
 |---|---|

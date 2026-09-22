@@ -69,6 +69,7 @@
 (require 'benedict-retry)
 (require 'benedict-models)
 (require 'benedict-project)
+(require 'benedict-skills)
 (require 'benedict-workspace)
 (require 'benedict-approvals)
 (require 'flymake)
@@ -838,6 +839,38 @@ STEP is 1 for the next sibling and -1 for the previous.  Wraps."
         (message "Branch %d/%d"
                  (1+ (mod (+ position step) (length ids)))
                  (length ids))))))
+
+;;;###autoload
+(defun benedict-chat-list-skills ()
+  "Refresh and display skills available to the attached session."
+  (interactive)
+  (let* ((session (benedict-chat--session-or-error))
+         (skills (benedict-skills-list session)))
+    (if skills
+        (message "%s"
+                 (mapconcat
+                  (lambda (skill)
+                    (format "%s [%s] — %s"
+                            (plist-get skill :name) (plist-get skill :source)
+                            (plist-get skill :description)))
+                  skills "\n"))
+      (message "No Agent Skills found"))
+    skills))
+
+;;;###autoload
+(defun benedict-chat-load-skill (name &optional source)
+  "Explicitly load skill NAME from optional SOURCE into the attached session."
+  (interactive
+   (let* ((session (benedict-chat--session-or-error))
+          (skills (benedict-skills-list session))
+          (name (completing-read "Skill: "
+                                 (mapcar (lambda (item) (plist-get item :name)) skills)
+                                 nil t)))
+     (list name nil)))
+  (let ((skill (benedict-skills-load (benedict-chat--session-or-error) name source)))
+    (message "Loaded skill %s from %s"
+             (benedict-skill-name skill) (benedict-skill-source skill))
+    skill))
 
 ;;;###autoload
 (defun benedict-chat-next-sibling ()

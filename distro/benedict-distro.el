@@ -2,7 +2,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-artifacts "0.1.0") (benedict-eval "0.1.0") (benedict-files "0.1.0") (benedict-introspect "0.1.0") (benedict-models "0.1.0") (benedict-process "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-store "0.1.0") (benedict-workspace "0.1.0") (benedict-ui "0.1.0") (benedict-headless "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-artifacts "0.1.0") (benedict-eval "0.1.0") (benedict-files "0.1.0") (benedict-introspect "0.1.0") (benedict-models "0.1.0") (benedict-process "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-skills "0.1.0") (benedict-store "0.1.0") (benedict-workspace "0.1.0") (benedict-ui "0.1.0") (benedict-headless "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -20,6 +20,7 @@
 (require 'benedict-process)
 (require 'benedict-recovery)
 (require 'benedict-retry)
+(require 'benedict-skills)
 (require 'benedict-store)
 (require 'benedict-workspace)
 (require 'benedict-ui)
@@ -30,10 +31,12 @@
  'approvals #'benedict-approvals-attach #'benedict-approvals-detach)
 (benedict-workspace-register-extension
  'models #'benedict-models-attach #'benedict-models-detach)
+(benedict-workspace-register-extension
+ 'skills #'benedict-skills-attach #'benedict-skills-detach)
 
 (defconst benedict-distro-default-extensions
-  '((process . nil) (approvals . nil) (models . nil))
-  "Named A1--A6 extensions attached by the default distro constructor.
+  '((process . nil) (approvals . nil) (models . nil) (skills . nil))
+  "Named A1--B1 extensions attached by the default distro constructor.
 
 Structured files and introspection register ordinary tools when loaded;
 project context and persistence are intrinsic to `benedict-workspace-create'.")
@@ -46,7 +49,7 @@ project context and persistence are intrinsic to `benedict-workspace-create'.")
 DIRECTORY and MODEL are passed to `benedict-workspace-create'.  TOOL-PROFILE
 defaults to `all'.  SYSTEM-PROMPT is optional.  The default visibly assembles
 project/store recovery, retry, structured files and introspection, processes,
-approvals, and model controls from milestones A1--A6."
+approvals, model controls, and Agent Skills from milestones A1--B1."
   (benedict-retry-install)
   (benedict-workspace-create
    :directory directory :model model :tool-profile tool-profile

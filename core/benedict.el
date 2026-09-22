@@ -59,6 +59,8 @@
 (autoload 'benedict-chat-attach-region "benedict-chat" nil t)
 (autoload 'benedict-chat-attach-buffer "benedict-chat" nil t)
 (autoload 'benedict-chat-attach-diagnostics "benedict-chat" nil t)
+(autoload 'benedict-chat-list-skills "benedict-chat" nil t)
+(autoload 'benedict-chat-load-skill "benedict-chat" nil t)
 (autoload 'benedict-distro-new-project-session "benedict-distro" nil nil)
 (autoload 'benedict-distro-resume-project-session "benedict-distro" nil nil)
 
