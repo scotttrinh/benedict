@@ -150,12 +150,19 @@ the switch remains visible after restart.  Signal `user-error' when SESSION is
 active and `benedict-models-incompatible' for unsupported capabilities."
   (unless (eq (benedict-session-state session) 'idle)
     (user-error "Cannot switch models while the Benedict session is active"))
-  (let* ((resolved (benedict-models--validate-selection
+  (let* ((run (benedict-session-run session))
+         (resolved (benedict-models--validate-selection
                     session (benedict-model-resolve model)))
          (old (benedict-session-model session))
          (config (benedict-models--workspace-config session resolved))
          (switch (list :from (and old (benedict-models-spec old))
                        :to (benedict-models-spec resolved))))
+    ;; Catalog resolution and capability checks are provider/extension code and
+    ;; may reenter the session.  Seal the idle run we validated before making
+    ;; any visible or durable change.
+    (unless (and (eq (benedict-session-state session) 'idle)
+                 (eq run (benedict-session-run session)))
+      (user-error "Cannot switch models while the Benedict session is active"))
     (benedict-retry-cancel session)
     (setf (benedict-session-model session) resolved)
     ;; A setting is meaningful only while the selected model advertises it.

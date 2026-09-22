@@ -77,6 +77,8 @@
 (require 'benedict-chat-blocks)
 (require 'benedict-chat-render)
 
+(declare-function benedict-distro-new-project-session "benedict-distro")
+
 ;;;; Buffer-local state
 
 (defvar-local benedict-chat--session nil
@@ -688,7 +690,8 @@ a provider-prefixed model name.  Return the created workspace."
   (interactive
    (list (read-directory-name "Project directory: " default-directory nil t)
          (benedict-models-read "Model: ")))
-  (let* ((workspace (benedict-workspace-create :directory directory :model model))
+  (let* ((workspace (benedict-distro-new-project-session
+                     :directory directory :model model))
          (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
     (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
     workspace))

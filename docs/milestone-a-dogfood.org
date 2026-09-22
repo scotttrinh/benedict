@@ -1,0 +1,25 @@
+#+title: Milestone A Dogfood Checkpoint
+
+This record closes PLAN-002 Milestone A.  The checkpoint was exercised through
+the default distro workspace, with the process extension running outside ERT so
+the test suite never recursively invokes itself.
+
+* Workflow
+
+1. A fake-provider Benedict turn used the structured =write-file= tool to add a
+   small lexical-binding extension in a temporary project.  The returned tool
+   result contained its unified diff, including the added file.
+2. The attached process extension ran =nix run .#test= and =nix run .#lint= from
+   the project root.  Both completed with exit status 0; the test run reported
+   616 passing tests before the A6 follow-up corrections.
+3. The idle session switched from =fake/dogfood-a= to =fake/dogfood-b=.  Its
+   workspace log retained the switch note and updated model configuration.
+4. The workspace was reconstructed from that log.  A new user submission then
+   completed with an assistant entry whose recorded origin was
+   =fake/dogfood-b=.
+
+The behavioral fixture =benedict-models-milestone-a-offline-dogfood-checkpoint=
+locks in the structured edit, diff inspection, model switch, reconstruction,
+and post-resume submission.  Process execution is deliberately represented by
+this run record rather than nested inside ERT.  Full tests and lint are run once
+at the repository validation boundary for every implementation commit.

@@ -45,6 +45,60 @@
             (should-error (benedict-models-switch session old) :type 'user-error))
         (when (timerp timer) (cancel-timer timer))))))
 
+(ert-deftest benedict-models-switch-rechecks-idle-run-after-catalog-callbacks ()
+  "Reentrant catalog resolution cannot mutate an active session switch."
+  (benedict-test-with-clean-registries
+    (let* ((old (benedict-provider-fake-model
+                 (benedict-provider-fake-script nil) :id "old"))
+           (new (benedict-provider-fake-model
+                 (benedict-provider-fake-script nil) :id "new"))
+           (session (benedict-session-create :model old))
+           (timer (run-at-time 3600 nil #'ignore))
+           (controls '(:reasoning high))
+           (head (benedict-session-head session)))
+      (unwind-protect
+          (progn
+            (benedict-session-put session :benedict-model-controls controls)
+            (puthash session (list :attempt 1 :timer timer) benedict-retry--states)
+            (let ((resolve (symbol-function 'benedict-model-resolve)))
+              (cl-letf (((symbol-function 'benedict-model-resolve)
+                         (lambda (spec)
+                           (setf (benedict-session-state session) 'provider-wait)
+                           (funcall resolve spec))))
+                (should-error (benedict-models-switch session new)
+                              :type 'user-error)))
+            (should (eq (benedict-session-model session) old))
+            (should (eq (benedict-session-head session) head))
+            (should (equal (benedict-models-controls session) controls))
+            (should (benedict-retry-pending-p session)))
+        (when (timerp timer) (cancel-timer timer))))))
+
+(ert-deftest benedict-chat-new-project-session-uses-default-distro ()
+  "The outside-facing interactive constructor assembles the default runtime."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-default-distro-" t))
+             (model (benedict-provider-fake-model
+                     (benedict-provider-fake-script nil) :id "default")))
+        (unwind-protect
+            (cl-letf (((symbol-function 'benedict-chat-for-session)
+                       (lambda (_session) (get-buffer-create " *distro-test*"))))
+              (let* ((workspace (benedict-chat-new-project-session root model))
+                     (session (benedict-workspace-session workspace))
+                     (config (benedict-workspace-configuration workspace)))
+                (should (equal (plist-get config :extensions)
+                               benedict-distro-default-extensions))
+                (should (benedict-session-get session :benedict-approvals))
+                (should (memq #'benedict-process--on-run-end
+                              (benedict-session-hook-functions
+                               session 'benedict-run-end-functions)))
+                (should (memq #'benedict-models--request-controls
+                              (benedict-session-hook-functions
+                               session 'benedict-request-filter-functions)))
+                (should benedict-retry--installed)))
+          (when (get-buffer " *distro-test*") (kill-buffer " *distro-test*"))
+          (delete-directory root t))))))
+
 (ert-deftest benedict-models-switch-persists-through-workspace-resume ()
   "The latest switch configuration reconstructs the selected model."
   (benedict-test-with-clean-registries
@@ -127,7 +181,9 @@
                         ((:text "Extension implemented.")))))
              (first (benedict-provider-fake-model script :id "dogfood-a"))
              (second (benedict-provider-fake-model
-                      (benedict-provider-fake-script nil) :id "dogfood-b"))
+                      (benedict-provider-fake-script
+                       '(((:text "Continued after restart."))))
+                      :id "dogfood-b"))
              (benedict-distro-default-extensions
               '((process . nil) (approvals . ((write . allow))) (models . nil))))
         (unwind-protect
@@ -148,11 +204,20 @@
                                           (benedict-block-get result :content)))
                   (should (string-match-p "^+" (benedict-block-get result :content))))
                 (benedict-models-switch session second)
-                (let ((resumed (benedict-workspace-resume id)))
+                (let* ((resumed (benedict-workspace-resume id))
+                       (resumed-session (benedict-workspace-session resumed)))
                   (should (equal (benedict-model-id
-                                  (benedict-session-model
-                                   (benedict-workspace-session resumed)))
-                                 "dogfood-b")))))
+                                  (benedict-session-model resumed-session))
+                                 "dogfood-b"))
+                  (benedict-session-submit resumed-session
+                                           "Continue on the switched model.")
+                  (benedict-test-drain)
+                  (let ((assistant (car (last (benedict-session-path
+                                               resumed-session)))))
+                    (should (eq (benedict-entry-role assistant) 'assistant))
+                    (should (equal (plist-get (benedict-entry-origin assistant)
+                                              :model)
+                                   "dogfood-b"))))))
           (delete-directory root t))))))
 
 (provide 'benedict-models-test)

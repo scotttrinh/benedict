@@ -2084,6 +2084,9 @@ project workspace, that note also carries the complete updated
 selection durable with its visible explanation, and resume resolves it afresh.
 The next request lowers the same canonical transcript through the target model
 using §7.8; switching adds no pairwise conversion path.
+Catalog lookup and capability validation may call provider or extension code.
+The switch therefore rechecks both idle state and the captured run identity
+after those callbacks and before retry cancellation or any session mutation.
 
 Reasoning and output controls are absent unless effective model compatibility
 metadata explicitly declares `:reasoning-controls` or `:output-controls`.
@@ -2098,7 +2101,9 @@ It installs retry and invokes the explicit workspace constructor with named
 process, approval, and model-control attachments; loaded structured-file and
 introspection modules register their tools.  Requiring the distro performs no
 session construction.  Interactive commands outside leaf `benedict.el` are
-autoloaded from that leaf.
+autoloaded from that leaf.  `benedict-chat-new-project-session` delegates to
+this constructor, so the normal interactive project-session path receives the
+same default assembly.
 
 ### 9.4 Discovery
 
