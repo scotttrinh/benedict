@@ -78,6 +78,7 @@
 (require 'benedict-chat-render)
 
 (declare-function benedict-distro-new-project-session "benedict-distro")
+(declare-function benedict-distro-resume-project-session "benedict-distro")
 
 ;;;; Buffer-local state
 
@@ -710,7 +711,7 @@ reconstructed workspace."
           (ids (mapcar #'benedict-workspace-summary-session-id summaries)))
      (unless ids (user-error "No stored Benedict project sessions"))
      (list (completing-read "Resume session: " ids nil t nil nil (car ids)))))
-  (let* ((workspace (benedict-workspace-resume session-id))
+  (let* ((workspace (benedict-distro-resume-project-session session-id))
          (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
     (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
     workspace))

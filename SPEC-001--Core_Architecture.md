@@ -2091,7 +2091,8 @@ after those callbacks and before retry cancellation or any session mutation.
 Reasoning and output controls are absent unless effective model compatibility
 metadata explicitly declares `:reasoning-controls` or `:output-controls`.
 `benedict-models-set-control` accepts only an advertised value and the attached
-request filter carries it as `:model-controls`; each API maps those families to
+request filter carries it as `:model-controls` only when the final routed
+request model advertises the value; each API maps those families to
 its wire shape.  Vercel advertises Responses reasoning effort and text verbosity
 only for its OpenAI GPT-5 family because its catalog has no general control
 capability field.  A `reasoning-p` hint alone never implies control support.
@@ -2104,6 +2105,8 @@ session construction.  Interactive commands outside leaf `benedict.el` are
 autoloaded from that leaf.  `benedict-chat-new-project-session` delegates to
 this constructor, so the normal interactive project-session path receives the
 same default assembly.
+The matching distro resume entrypoint loads and registers those named
+assemblers before workspace reconstruction, including in a fresh Emacs image.
 
 ### 9.4 Discovery
 

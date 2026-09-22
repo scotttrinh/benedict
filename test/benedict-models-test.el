@@ -99,6 +99,34 @@
           (when (get-buffer " *distro-test*") (kill-buffer " *distro-test*"))
           (delete-directory root t))))))
 
+(ert-deftest benedict-chat-resume-loads-default-distro-in-fresh-image ()
+  "The chat resume autoload registers distro assemblers before reconstruction."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-fresh-resume-" t))
+             (model (benedict-provider-fake-model
+                     (benedict-provider-fake-script nil) :id "fresh"))
+             (workspace (benedict-distro-new-project-session
+                         :directory root :model model))
+             (id (benedict-session-id (benedict-workspace-session workspace))))
+        (unwind-protect
+            (progn
+              (unload-feature 'benedict-distro t)
+              (setq benedict-workspace-extension-assemblers nil)
+              (autoload 'benedict-distro-resume-project-session
+                "benedict-distro" nil nil)
+              (cl-letf (((symbol-function 'benedict-chat-for-session)
+                         (lambda (_session) (get-buffer-create " *fresh-resume*"))))
+                (let* ((resumed (benedict-chat-resume-project-session id))
+                       (session (benedict-workspace-session resumed)))
+                  (should-not (benedict-workspace-issues resumed))
+                  (should (benedict-session-get session :benedict-approvals))
+                  (should (assq 'process benedict-workspace-extension-assemblers))
+                  (should (assq 'models benedict-workspace-extension-assemblers)))))
+          (require 'benedict-distro)
+          (when (get-buffer " *fresh-resume*") (kill-buffer " *fresh-resume*"))
+          (delete-directory root t))))))
+
 (ert-deftest benedict-models-switch-persists-through-workspace-resume ()
   "The latest switch configuration reconstructs the selected model."
   (benedict-test-with-clean-registries
@@ -139,11 +167,26 @@
       (benedict-models-set-control session 'output 'medium)
       (should (equal (plist-get
                       (benedict-models--request-controls
-                       '(:entries nil) capable session)
+                       (list :entries nil :model capable) capable session)
                       :model-controls)
                      '(:reasoning high :output medium)))
       (benedict-models-switch session plain)
       (should-not (benedict-models-controls session)))))
+
+(ert-deftest benedict-models-controls-follow-final-routed-model ()
+  "Routing to an unsupported model strips session-model controls."
+  (benedict-test-with-clean-registries
+    (let* ((capable (benedict-provider-fake-model
+                     (benedict-provider-fake-script nil) :id "capable"
+                     :compat '(:reasoning-controls (high))))
+           (routed (benedict-provider-fake-model
+                    (benedict-provider-fake-script nil) :id "routed"))
+           (session (benedict-session-create :model capable)))
+      (benedict-session-put session :benedict-model-controls '(:reasoning high))
+      (should-not
+       (plist-get (benedict-models--request-controls
+                   (list :model routed) capable session)
+                  :model-controls)))))
 
 (ert-deftest benedict-models-rejects-tools-for-declared-text-only-model ()
   "A model explicitly declaring no tool support cannot replace a tool session."

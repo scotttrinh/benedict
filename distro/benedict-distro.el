@@ -51,5 +51,11 @@ approvals, and model controls from milestones A1--A6."
   (benedict-workspace-create
    :directory directory :model model :tool-profile tool-profile
    :system-prompt system-prompt :extensions benedict-distro-default-extensions))
+
+;;;###autoload
+(defun benedict-distro-resume-project-session (session-id)
+  "Resume default distro SESSION-ID after installing its runtime policy."
+  (benedict-retry-install)
+  (benedict-workspace-resume session-id))
 (provide 'benedict-distro)
 ;;; benedict-distro.el ends here

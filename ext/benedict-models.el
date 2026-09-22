@@ -205,7 +205,9 @@ metadata.  Signal `benedict-models-control-unsupported' otherwise."
 (defun benedict-models--request-controls (request _model session)
   "Add SESSION's explicitly supported controls to REQUEST.
 MODEL is accepted as the middle hook argument and intentionally unused."
-  (let ((controls (benedict-models-controls session)))
+  (let* ((model (plist-get request :model))
+         (controls (and (benedict-model-p model)
+                        (benedict-models--controls-for session model))))
     (if controls (plist-put (copy-sequence request) :model-controls controls) request)))
 
 (defun benedict-models-attach (session _root _settings)

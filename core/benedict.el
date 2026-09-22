@@ -60,6 +60,7 @@
 (autoload 'benedict-chat-attach-buffer "benedict-chat" nil t)
 (autoload 'benedict-chat-attach-diagnostics "benedict-chat" nil t)
 (autoload 'benedict-distro-new-project-session "benedict-distro" nil nil)
+(autoload 'benedict-distro-resume-project-session "benedict-distro" nil nil)
 
 (provide 'benedict)
 
