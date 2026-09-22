@@ -1,3 +1,0 @@
-command: nix run .#lint
-exit-code: 0
-result: checkdoc checked 40 files; no issues found
