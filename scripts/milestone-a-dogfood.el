@@ -48,7 +48,11 @@
     (setq clean (replace-regexp-in-string "/private<work>/" "<work>/" clean t t)
           clean (replace-regexp-in-string
                  "<home>/github\\.com/[^/]+/benedict/daily-driver/?"
-                 "<repo>/" clean t))
+                 "<repo>/" clean t)
+          clean (replace-regexp-in-string
+                 "warning: Git tree '[^']+' has uncommitted changes\n" "" clean)
+          clean (replace-regexp-in-string
+                 "Ran \\([0-9]+\\) tests in [0-9.]+ seconds" "Ran \\1 tests" clean))
     (substring clean 0 (min 1200 (length clean)))))
 
 (defun milestone-a--write (path value)

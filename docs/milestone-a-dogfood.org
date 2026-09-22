@@ -3,7 +3,9 @@
 Run =nix develop -c emacs -Q --batch -l scripts/milestone-a-dogfood.el= from
 the repository root to reproduce the non-ERT default-distro checkpoint.  The
 runner creates an isolated temporary project and store, removes them afterward,
-and rewrites only =checkpoint.sexp=.  That bounded artifact records the two
+and rewrites only =checkpoint.sexp=.  Process artifact identifiers in the
+checkpoint are stable aliases for the inspected, temporary artifacts, which are
+removed with the isolated work area.  That bounded artifact records the two
 image identities, structured edit and returned diff, process job inspections,
 model switch note, durable resume, and the final assistant origin.  Command
 outputs are retained separately and contain no paths, credentials, or provider
@@ -13,7 +15,7 @@ The workflow used the fake provider but the real structured file, process,
 workspace/store, model, and retry extensions.  Image one created the extension,
 inspected the tool diff, and started and inspected both Nix commands.  After
 switching models and closing the store, image two resumed by session id through
-=benedict-chat-resume-project-session= and submitted the continuation.  ERT did
+=benedict-distro-resume-project-session= and submitted the continuation.  ERT did
 not invoke Nix; repository validation ran the same commands once at the outer
 boundary.
 

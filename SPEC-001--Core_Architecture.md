@@ -2085,13 +2085,14 @@ selection durable with its visible explanation, and resume resolves it afresh.
 The next request lowers the same canonical transcript through the target model
 using §7.8; switching adds no pairwise conversion path.
 Catalog lookup and capability validation may call provider or extension code.
-The switch therefore rechecks both idle state and the captured run identity
-after those callbacks and before retry cancellation or any session mutation.
+The switch therefore requires idle state with no run object, snapshots the
+terminal epoch, and after those callbacks rechecks idle state, a nil run, and
+the unchanged epoch before retry cancellation or any session mutation.
 
 Reasoning and output controls are absent unless effective model compatibility
 metadata explicitly declares `:reasoning-controls` or `:output-controls`.
 `benedict-models-set-control` accepts only an advertised value and the attached
-request filter carries it as `:model-controls` only when the final routed
+terminal request filter carries it as `:model-controls` only when the final routed
 request model advertises the value; each API maps those families to
 its wire shape.  Vercel advertises Responses reasoning effort and text verbosity
 only for its OpenAI GPT-5 family because its catalog has no general control

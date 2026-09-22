@@ -148,9 +148,10 @@ MODEL is a model record or provider-prefixed name.  Cancels a pending automatic
 retry before changing the selection.  Appends a non-context transcript note so
 the switch remains visible after restart.  Signal `user-error' when SESSION is
 active and `benedict-models-incompatible' for unsupported capabilities."
-  (unless (eq (benedict-session-state session) 'idle)
+  (unless (and (eq (benedict-session-state session) 'idle)
+               (null (benedict-session-run session)))
     (user-error "Cannot switch models while the Benedict session is active"))
-  (let* ((run (benedict-session-run session))
+  (let* ((epoch (benedict-session-terminal-epoch session))
          (resolved (benedict-models--validate-selection
                     session (benedict-model-resolve model)))
          (old (benedict-session-model session))
@@ -161,7 +162,8 @@ active and `benedict-models-incompatible' for unsupported capabilities."
     ;; may reenter the session.  Seal the idle run we validated before making
     ;; any visible or durable change.
     (unless (and (eq (benedict-session-state session) 'idle)
-                 (eq run (benedict-session-run session)))
+                 (null (benedict-session-run session))
+                 (= epoch (benedict-session-terminal-epoch session)))
       (user-error "Cannot switch models while the Benedict session is active"))
     (benedict-retry-cancel session)
     (setf (benedict-session-model session) resolved)
@@ -205,21 +207,25 @@ metadata.  Signal `benedict-models-control-unsupported' otherwise."
 (defun benedict-models--request-controls (request _model session)
   "Add SESSION's explicitly supported controls to REQUEST.
 MODEL is accepted as the middle hook argument and intentionally unused."
-  (let* ((model (plist-get request :model))
+  (let* ((request (copy-sequence request))
+         (model (plist-get request :model))
          (controls (and (benedict-model-p model)
                         (benedict-models--controls-for session model))))
-    (if controls (plist-put (copy-sequence request) :model-controls controls) request)))
+    (if controls
+        (plist-put request :model-controls controls)
+      (cl-remf request :model-controls)
+      request)))
 
 (defun benedict-models-attach (session _root _settings)
   "Attach provider-supported request controls to SESSION and return SESSION."
-  (benedict-session-add-hook session 'benedict-request-filter-functions
-                             #'benedict-models--request-controls)
+  (benedict-session-set-terminal-hook session 'benedict-request-filter-functions
+                                      #'benedict-models--request-controls)
   session)
 
 (defun benedict-models-detach (session _root _settings)
   "Detach model request controls from SESSION and return SESSION."
-  (benedict-session-remove-hook session 'benedict-request-filter-functions
-                                #'benedict-models--request-controls)
+  (benedict-session-clear-terminal-hook session 'benedict-request-filter-functions
+                                        #'benedict-models--request-controls)
   session)
 
 (provide 'benedict-models)

@@ -73,6 +73,39 @@
             (should (benedict-retry-pending-p session)))
         (when (timerp timer) (cancel-timer timer))))))
 
+(ert-deftest benedict-models-switch-rejects-completed-reentrant-run ()
+  "A complete reentrant run changes the epoch and invalidates a switch."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((old (benedict-provider-fake-model
+                   (benedict-provider-fake-script '(((:text "reentrant"))))
+                   :id "old"))
+             (new (benedict-provider-fake-model
+                   (benedict-provider-fake-script nil) :id "new"))
+             (session (benedict-session-create :model old))
+             (timer (run-at-time 3600 nil #'ignore))
+             (controls '(:reasoning high)))
+        (unwind-protect
+            (progn
+              (benedict-session-put session :benedict-model-controls controls)
+              (puthash session (list :attempt 1 :timer timer) benedict-retry--states)
+              (let ((resolve (symbol-function 'benedict-model-resolve)))
+                (cl-letf (((symbol-function 'benedict-model-resolve)
+                           (lambda (spec)
+                             (benedict-session-submit session "nested")
+                             (benedict-test-drain)
+                             (funcall resolve spec))))
+                  (should-error (benedict-models-switch session new)
+                                :type 'user-error)))
+              (should (eq (benedict-session-model session) old))
+              (should (equal (benedict-models-controls session) controls))
+              (should (benedict-retry-pending-p session))
+              (should-not (seq-some
+                           (lambda (entry)
+                             (benedict-entry-meta-get entry :benedict-model-switch))
+                           (benedict-session-path session))))
+          (when (timerp timer) (cancel-timer timer)))))))
+
 (ert-deftest benedict-chat-new-project-session-uses-default-distro ()
   "The outside-facing interactive constructor assembles the default runtime."
   (benedict-test-with-clean-registries
@@ -92,9 +125,9 @@
                 (should (memq #'benedict-process--on-run-end
                               (benedict-session-hook-functions
                                session 'benedict-run-end-functions)))
-                (should (memq #'benedict-models--request-controls
-                              (benedict-session-hook-functions
-                               session 'benedict-request-filter-functions)))
+                (should (eq (cdr (assq 'benedict-request-filter-functions
+                                       (benedict-session-terminal-hooks session)))
+                            #'benedict-models--request-controls))
                 (should benedict-retry--installed)))
           (when (get-buffer " *distro-test*") (kill-buffer " *distro-test*"))
           (delete-directory root t))))))
@@ -187,6 +220,30 @@
        (plist-get (benedict-models--request-controls
                    (list :model routed) capable session)
                   :model-controls)))))
+
+(ert-deftest benedict-models-controls-run-after-late-max-depth-router ()
+  "The terminal control filter observes the model from the latest router."
+  (benedict-test-with-clean-registries
+    (let* ((capable (benedict-provider-fake-model
+                     (benedict-provider-fake-script nil) :id "capable"
+                     :compat '(:reasoning-controls (high))))
+           (routed (benedict-provider-fake-model
+                    (benedict-provider-fake-script nil) :id "routed"))
+           (session (benedict-session-create :model capable)))
+      (benedict-session-put session :benedict-model-controls '(:reasoning high))
+      (benedict-session-set-terminal-hook
+       session 'benedict-request-filter-functions #'benedict-models--request-controls)
+      (benedict-session-add-hook
+       session 'benedict-request-filter-functions
+       (lambda (request _model _session)
+         (plist-put (plist-put (copy-sequence request) :model routed)
+                    :model-controls '(:reasoning high)))
+       most-positive-fixnum)
+      (let ((request (benedict-hook-filter
+                      session 'benedict-request-filter-functions
+                      (list :model capable) capable session)))
+        (should (eq (plist-get request :model) routed))
+        (should-not (plist-member request :model-controls))))))
 
 (ert-deftest benedict-models-rejects-tools-for-declared-text-only-model ()
   "A model explicitly declaring no tool support cannot replace a tool session."
