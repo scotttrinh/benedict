@@ -36,6 +36,11 @@ Each immediate child directory is a skill and must contain `SKILL.md'."
   :type 'directory
   :group 'benedict)
 
+(defcustom benedict-skills-front-matter-byte-limit 16384
+  "Maximum bytes read while discovering one skill's YAML front matter."
+  :type 'integer
+  :group 'benedict)
+
 (cl-defstruct (benedict-skill (:constructor benedict-skill--create) (:copier nil))
   "One discovered Agent Skill definition."
   (name nil :documentation "Skill name, taken from its directory basename.")
@@ -53,6 +58,14 @@ Each immediate child directory is a skill and must contain `SKILL.md'."
   "Return FILE contents without text properties."
   (with-temp-buffer
     (insert-file-contents file)
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(defun benedict-skills--read-front-matter (file)
+  "Return FILE's bounded front-matter prefix.
+
+Discovery never reads beyond `benedict-skills-front-matter-byte-limit'."
+  (with-temp-buffer
+    (insert-file-contents file nil 0 benedict-skills-front-matter-byte-limit)
     (buffer-substring-no-properties (point-min) (point-max))))
 
 (defun benedict-skills--description (text file)
@@ -96,12 +109,12 @@ instead of pretending to implement a general YAML parser."
             (when (file-exists-p file)
               (condition-case error
                   (let* ((file (file-truename file))
-                         (text (benedict-skills--read-text file)))
+                         (header (benedict-skills--read-front-matter file)))
                     (push (benedict-skill--create
                            :name (file-name-nondirectory (directory-file-name child))
-                           :description (benedict-skills--description text file)
+                           :description (benedict-skills--description header file)
                            :source source :directory (file-name-directory file)
-                           :file file :identity (secure-hash 'sha256 text))
+                           :file file)
                           skills))
                 (error
                  (push (list :path file :source source
@@ -206,6 +219,7 @@ Signal `benedict-skills-unknown' when the requested definition is unavailable."
          (prior (seq-find (lambda (origin) (equal name (plist-get origin :name)))
                           (benedict-skills--selected-from-history session))))
     (setf (benedict-skill-body skill) text)
+    (setf (benedict-skill-identity skill) (secure-hash 'sha256 text))
     (unless (and prior
                  (eq (plist-get prior :source) (benedict-skill-source skill))
                  (equal (plist-get prior :directory) (benedict-skill-directory skill))
@@ -260,6 +274,9 @@ file."
   "Refresh selected skills before passing REQUEST to NEXT."
   (let* ((session benedict-current-session)
          (selected (copy-tree (benedict-skills--selected-from-history session))))
+    ;; Reconstruct executable state from current files every time.  A selected
+    ;; definition that vanished or became malformed stays only in history.
+    (setf (plist-get (benedict-skills--state session) :selected) nil)
     (dolist (origin selected)
       (condition-case nil
           (benedict-skills-load session (plist-get origin :name)
@@ -307,6 +324,7 @@ anything.  Return SESSION."
     (benedict-session-put session :benedict-skills-user-directory
                           benedict-skills-user-directory)
     (benedict-skills-discover session)
+    (setf (plist-get (benedict-skills--state session) :selected) nil)
     (dolist (origin (benedict-skills--selected-from-history session))
       (condition-case nil
           (benedict-skills-load session (plist-get origin :name)

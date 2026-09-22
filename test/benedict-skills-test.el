@@ -67,6 +67,23 @@
       (benedict-skills-test--write-skill user "later" "added later" "BODY")
       (should (equal (plist-get (car (benedict-skills-list session)) :name) "later")))))
 
+(ert-deftest benedict-skills-discovery-does-not-read-instruction-bodies ()
+  "Catalog refresh uses only the bounded front-matter reader."
+  (benedict-skills-test--with-directories (root user)
+    (benedict-skills-test--write-skill user "lazy" "discover cheaply"
+                                       (make-string 50000 ?x))
+    (let ((session (benedict-session-create))
+          body-read)
+      (benedict-session-put session :benedict-project-root root)
+      (benedict-session-put session :benedict-skills-user-directory user)
+      (cl-letf (((symbol-function 'benedict-skills--read-text)
+                 (lambda (_file) (setq body-read t) (error "body read"))))
+        (should (equal (plist-get (car (benedict-skills-list session)) :name)
+                       "lazy"))
+        (should-not (benedict-skill-identity
+                     (car (plist-get (benedict-skills--state session) :skills)))))
+      (should-not body-read))))
+
 (ert-deftest benedict-skills-resources-are-relative-and-contained ()
   "Supporting resources resolve inside their selected skill directory only."
   (benedict-skills-test--with-directories (root user)
@@ -130,6 +147,39 @@
               (should (string-match-p "NEW"
                                       (benedict-skill-body
                                        (car (benedict-skills-selected again))))))))))))
+
+(ert-deftest benedict-skills-prepare-drops-invalid-selection-and-can-restore-it ()
+  "Deleted or malformed skills leave active context in the same request."
+  (benedict-skills-test--with-directories (root user)
+    (let* ((directory (benedict-skills-test--write-skill
+                       user "volatile" "may change" "BODY"))
+           (file (expand-file-name "SKILL.md" directory))
+           (session (benedict-skills-test--session root user)))
+      (benedict-skills-load session "volatile")
+      (cl-labels ((prepare ()
+                    (let ((benedict-current-session session) result)
+                      (benedict-skills--prepare
+                       (list :entries (benedict-session-path session))
+                       (lambda (request) (setq result request)) #'ignore)
+                      result)))
+        (delete-file file)
+        (let ((request (prepare)))
+          (should-not (benedict-skills-selected session))
+          (should-not (seq-some #'benedict-skills--origin
+                                (plist-get request :entries))))
+        (write-region "not front matter" nil file nil 'silent)
+        (let ((request (prepare)))
+          (should-not (benedict-skills-selected session))
+          (should-not (seq-some #'benedict-skills--origin
+                                (plist-get request :entries))))
+        (write-region "---\ndescription: may change\n---\nRESTORED" nil file nil 'silent)
+        (let ((request (prepare)))
+          (should (= (length (benedict-skills-selected session)) 1))
+          (should (seq-some #'benedict-skills--origin
+                            (plist-get request :entries)))
+          (should (string-match-p "RESTORED"
+                                  (benedict-skill-body
+                                   (car (benedict-skills-selected session))))))))))
 
 (ert-deftest benedict-skills-resource-read-is-classified-for-terminal-approval ()
   "A user skill resource is reviewed as its exact outside-root path."

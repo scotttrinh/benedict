@@ -2112,8 +2112,10 @@ assemblers before workspace reconstruction, including in a fresh Emacs image.
 ### 9.3.6 Agent Skill discovery and loading
 
 `benedict-skills` discovers immediate child directories containing `SKILL.md`
-under `<project>/.agents/skills/` and `~/.agents/skills/`. Discovery reads only
-YAML front matter descriptions. Project definitions precede user definitions
+under `<project>/.agents/skills/` and `~/.agents/skills/`. Discovery performs a
+bounded read of only the YAML front matter needed for descriptions; complete
+instruction bodies and their identities are deferred until selection. Project
+definitions precede user definitions
 with the same directory name; callers may explicitly select a shadowed source.
 Directory iteration and duplicate handling are deterministic. Malformed entries
 are excluded from the catalog with inspectable diagnostics, and every listing
@@ -2131,7 +2133,11 @@ Resume resolves definitions from the current filesystem. When selected bytes
 changed it appends a visible reload note before continuing; unavailable skills
 remain inert history and are never fabricated or evaluated. Request preparation
 rechecks selected definitions, preserving their current instructions across the
-compaction contract in §5.6.
+compaction contract in §5.6. Each refresh rebuilds active selection from the
+definitions that resolve successfully at that moment. A deleted, unreadable, or
+newly malformed skill is therefore removed from the same request's context while
+its old note remains inert history; restoring it makes the historical selection
+resolvable again.
 
 Supporting resources resolve relative to the selected canonical skill directory
 and may not escape it through `..` or symlinks. The `read-skill-resource` tool
