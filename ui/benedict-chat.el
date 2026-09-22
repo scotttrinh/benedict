@@ -67,6 +67,7 @@
 (require 'benedict-session)
 (require 'benedict-core)
 (require 'benedict-retry)
+(require 'benedict-models)
 (require 'benedict-project)
 (require 'benedict-workspace)
 (require 'benedict-approvals)
@@ -501,6 +502,7 @@ Does not detach any session or kill any buffer."
     (define-key map (kbd "C-c C-s") #'benedict-chat-send)
     (define-key map (kbd "C-c C-c") #'benedict-chat-abort)
     (define-key map (kbd "C-c C-r") #'benedict-chat-retry)
+    (define-key map (kbd "C-c C-m") #'benedict-chat-switch-model)
     (define-key map (kbd "C-c C-n") #'benedict-chat-next-sibling)
     (define-key map (kbd "C-c C-p") #'benedict-chat-previous-sibling)
     ;; Shadow `vui-refresh'.  Its idea of a refresh is a root re-render, which
@@ -685,7 +687,7 @@ Interactively, DIRECTORY defaults to the current project and MODEL is read as
 a provider-prefixed model name.  Return the created workspace."
   (interactive
    (list (read-directory-name "Project directory: " default-directory nil t)
-         (read-string "Model (provider/model): ")))
+         (benedict-models-read "Model: ")))
   (let* ((workspace (benedict-workspace-create :directory directory :model model))
          (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
     (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
@@ -776,6 +778,46 @@ Bound to \\[benedict-chat-retry].  Signal `user-error' when the session is
 active or its current head is not an errored assistant entry."
   (interactive)
   (benedict-retry-now (benedict-chat--session-or-error)))
+
+;;;###autoload
+(defun benedict-chat-switch-model (model)
+  "Switch this idle chat session to MODEL and redraw its visible state.
+
+Interactively, complete from registered provider catalogs with configured
+favorites first.  Bound to \\[benedict-chat-switch-model]."
+  (interactive
+   (let* ((session (benedict-chat--session-or-error))
+          (current (plist-get (benedict-models-current session) :spec)))
+     (list (benedict-models-read "Switch model: " current))))
+  (let ((session (benedict-chat--session-or-error)))
+    (benedict-models-switch session model)
+    (benedict-chat-revert)
+    (message "Benedict now uses %s"
+             (plist-get (benedict-models-current session) :spec))))
+
+;;;###autoload
+(defun benedict-chat-set-model-control (family value)
+  "Set provider-supported control FAMILY to VALUE for this chat session.
+
+Interactively, offer only controls declared by the current model.  FAMILY is
+`reasoning' or `output'."
+  (interactive
+   (let* ((session (benedict-chat--session-or-error))
+          (model (benedict-session-model session))
+          (families
+           (delq nil
+                 (list (when (benedict-model-compat-get model :reasoning-controls)
+                         'reasoning)
+                       (when (benedict-model-compat-get model :output-controls)
+                         'output))))
+          (family (if families
+                      (intern (completing-read "Control: " families nil t))
+                    (user-error "This model declares no reasoning/output controls")))
+          (key (if (eq family 'reasoning) :reasoning-controls :output-controls))
+          (values (benedict-model-compat-get model key)))
+     (list family (intern (completing-read "Value: " values nil t)))))
+  (benedict-models-set-control (benedict-chat--session-or-error) family value)
+  (message "Benedict %s control set to %s" family value))
 
 (defun benedict-chat--cycle-sibling (step)
   "Move head to the sibling STEP positions from the entry at head.

@@ -1,0 +1,159 @@
+;;; benedict-models-test.el --- Model selection behavior  -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'ert)
+(require 'test-helper)
+(require 'benedict-models)
+(require 'benedict-distro)
+
+(ert-deftest benedict-models-completion-orders-available-favorites-first ()
+  "Completion uses all catalogs and promotes only available favorites."
+  (benedict-test-with-clean-registries
+    (let* ((a (benedict-provider-fake-model
+               (benedict-provider-fake-script nil) :id "a"))
+           (b (benedict-provider-fake-model
+               (benedict-provider-fake-script nil) :id "b"))
+           (benedict-models-favorites '("fake/b" "missing/nope")))
+      (should (equal (seq-take (mapcar #'car (benedict-models-completion-table)) 2)
+                     '("fake/b" "fake/a")))
+      (should (eq (cdr (car (benedict-models-completion-table))) b))
+      (should (memq a (benedict-models-catalog))))))
+
+(ert-deftest benedict-models-switch-is-idle-visible-and-cancels-retry ()
+  "A switch is an idle durable transcript operation and invalidates retry."
+  (benedict-test-with-clean-registries
+    (let* ((old (benedict-provider-fake-model
+                 (benedict-provider-fake-script nil) :id "old"))
+           (new (benedict-provider-fake-model
+                 (benedict-provider-fake-script nil) :id "new"))
+           (session (benedict-session-create :model old))
+           (timer (run-at-time 3600 nil #'ignore)))
+      (unwind-protect
+          (progn
+            (puthash session (list :attempt 1 :timer timer) benedict-retry--states)
+            (benedict-models-switch session new)
+            (should (eq (benedict-session-model session) new))
+            (should-not (benedict-retry-pending-p session))
+            (let ((note (car (last (benedict-session-path session)))))
+              (should (eq (benedict-entry-role note) 'note))
+              (should (equal (plist-get
+                              (benedict-entry-meta-get note :benedict-model-switch)
+                              :to)
+                             "fake/new")))
+            (setf (benedict-session-state session) 'provider-wait)
+            (should-error (benedict-models-switch session old) :type 'user-error))
+        (when (timerp timer) (cancel-timer timer))))))
+
+(ert-deftest benedict-models-switch-persists-through-workspace-resume ()
+  "The latest switch configuration reconstructs the selected model."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-model-switch-" t))
+             (old (benedict-provider-fake-model
+                   (benedict-provider-fake-script nil) :id "old"))
+             (new (benedict-provider-fake-model
+                   (benedict-provider-fake-script nil) :id "new")))
+        (unwind-protect
+            (let* ((workspace (benedict-workspace-create :directory root :model old))
+                   (session (benedict-workspace-session workspace))
+                   (id (benedict-session-id session)))
+              (benedict-models-switch session new)
+              (let* ((resumed (benedict-workspace-resume id))
+                     (again (benedict-workspace-session resumed)))
+                (should (equal (benedict-model-id (benedict-session-model again)) "new"))
+                (should (seq-some
+                         (lambda (entry)
+                           (benedict-entry-meta-get entry :benedict-model-switch))
+                         (benedict-session-path again)))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-models-controls-require-explicit-model-support ()
+  "Controls are offered and sent only when current metadata declares them."
+  (benedict-test-with-clean-registries
+    (let* ((plain (benedict-provider-fake-model
+                   (benedict-provider-fake-script nil) :id "plain"))
+           (capable (benedict-provider-fake-model
+                     (benedict-provider-fake-script nil) :id "capable"
+                     :compat '(:reasoning-controls (low high)
+                               :output-controls (low medium high))))
+           (session (benedict-session-create :model plain)))
+      (should-error (benedict-models-set-control session 'reasoning 'high)
+                    :type 'benedict-models-control-unsupported)
+      (setf (benedict-session-model session) capable)
+      (benedict-models-set-control session 'reasoning 'high)
+      (benedict-models-set-control session 'output 'medium)
+      (should (equal (plist-get
+                      (benedict-models--request-controls
+                       '(:entries nil) capable session)
+                      :model-controls)
+                     '(:reasoning high :output medium)))
+      (benedict-models-switch session plain)
+      (should-not (benedict-models-controls session)))))
+
+(ert-deftest benedict-models-rejects-tools-for-declared-text-only-model ()
+  "A model explicitly declaring no tool support cannot replace a tool session."
+  (benedict-test-with-clean-registries
+    (let* ((old (benedict-provider-fake-model
+                 (benedict-provider-fake-script nil) :id "old"))
+           (limited (benedict-provider-fake-model
+                     (benedict-provider-fake-script nil) :id "limited"
+                     :compat '(:supports-tools nil)))
+           (tool (benedict-tool-create :id 'anything :description "Anything."
+                                       :parameters nil :sync t
+                                       :handler (lambda (_invocation)
+                                                  (benedict-tool-result
+                                                   :content "ok"))))
+           (_registered (benedict-tool-register tool))
+           (session (benedict-session-create :model old :tools '(anything))))
+      (should-error (benedict-models-switch session limited)
+                    :type 'benedict-models-incompatible)
+      (should (eq (benedict-session-model session) old)))))
+
+(ert-deftest benedict-models-milestone-a-offline-dogfood-checkpoint ()
+  "Default assembly writes an extension, exposes its diff, switches, and resumes."
+  (benedict-test-with-clean-registries
+    ;; The clean-registry fixture deliberately retains only its minimal baseline;
+    ;; reload the distro tool module as a user requiring the distro would.
+    (load "benedict-files" nil t)
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-dogfood-" t))
+             (path (expand-file-name "dogfood-extension.el" root))
+             (content ";;; dogfood-extension.el --- Dogfood fixture  -*- lexical-binding: t; -*-\n(provide 'dogfood-extension)\n;;; dogfood-extension.el ends here\n")
+             (script (benedict-provider-fake-script
+                      `(((:tool-call write-file
+                          (:path ,path :content ,content
+                           :expected_identity "missing")))
+                        ((:text "Extension implemented.")))))
+             (first (benedict-provider-fake-model script :id "dogfood-a"))
+             (second (benedict-provider-fake-model
+                      (benedict-provider-fake-script nil) :id "dogfood-b"))
+             (benedict-distro-default-extensions
+              '((process . nil) (approvals . ((write . allow))) (models . nil))))
+        (unwind-protect
+            (benedict-test-with-manual-defer
+              (let* ((workspace (benedict-distro-new-project-session
+                                 :directory root :model first))
+                     (session (benedict-workspace-session workspace))
+                     (id (benedict-session-id session)))
+                (benedict-session-submit session "Implement a small extension.")
+                (benedict-test-drain)
+                (should (equal (car (benedict-files--disk-text path)) content))
+                (let* ((result-entry
+                        (seq-find (lambda (entry)
+                                    (eq (benedict-entry-role entry) 'tool-result))
+                                  (benedict-session-path session)))
+                       (result (car (benedict-entry-content result-entry))))
+                  (should (string-match-p "dogfood-extension.el"
+                                          (benedict-block-get result :content)))
+                  (should (string-match-p "^+" (benedict-block-get result :content))))
+                (benedict-models-switch session second)
+                (let ((resumed (benedict-workspace-resume id)))
+                  (should (equal (benedict-model-id
+                                  (benedict-session-model
+                                   (benedict-workspace-session resumed)))
+                                 "dogfood-b")))))
+          (delete-directory root t))))))
+
+(provide 'benedict-models-test)
+;;; benedict-models-test.el ends here

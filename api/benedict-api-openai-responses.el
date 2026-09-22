@@ -98,6 +98,7 @@ serialized as flat function definitions."
                                  entries)))
          (system-prompt (plist-get request :system-prompt))
          (tools (plist-get request :tools))
+         (controls (plist-get request :model-controls))
          (body (list :model (benedict-model-id model)
                      :input (if items (vconcat items) (vector))
                      :stream t
@@ -109,6 +110,16 @@ serialized as flat function definitions."
                             (vconcat (mapcar
                                       #'benedict-api-openai-responses--tool-item
                                       tools)))))
+    (when-let ((reasoning (plist-get controls :reasoning)))
+      (setq body (plist-put body :reasoning
+                            (list :effort (if (symbolp reasoning)
+                                              (symbol-name reasoning)
+                                            reasoning)))))
+    (when-let ((output (plist-get controls :output)))
+      (setq body (plist-put body :text
+                            (list :verbosity (if (symbolp output)
+                                                 (symbol-name output)
+                                               output)))))
     (json-serialize body :false-object :false)))
 
 ;;;;; Serializing entries to input items

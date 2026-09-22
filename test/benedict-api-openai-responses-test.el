@@ -447,6 +447,18 @@ synthetic `fc_'-prefixed id derived from a hash of the call id."
                          (list :event "response.created"
                                :data "not json at all")))))
 
+(ert-deftest benedict-api-openai-responses-maps-declared-model-controls ()
+  "Canonical reasoning and output controls map to Responses request fields."
+  (let* ((model (benedict-test-model :id "controlled"))
+         (body (json-parse-string
+                (benedict-api-openai-responses--build
+                 '(:entries nil :tools nil
+                   :model-controls (:reasoning high :output low))
+                 model)
+                :object-type 'plist)))
+    (should (equal (plist-get (plist-get body :reasoning) :effort) "high"))
+    (should (equal (plist-get (plist-get body :text) :verbosity) "low"))))
+
 (provide 'benedict-api-openai-responses-test)
 
 ;;; benedict-api-openai-responses-test.el ends here

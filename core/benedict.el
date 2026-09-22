@@ -49,6 +49,8 @@
 (autoload 'benedict-chat-send "benedict-chat" nil t)
 (autoload 'benedict-chat-abort "benedict-chat" nil t)
 (autoload 'benedict-chat-retry "benedict-chat" nil t)
+(autoload 'benedict-chat-switch-model "benedict-chat" nil t)
+(autoload 'benedict-chat-set-model-control "benedict-chat" nil t)
 (autoload 'benedict-chat-next-sibling "benedict-chat" nil t)
 (autoload 'benedict-chat-previous-sibling "benedict-chat" nil t)
 (autoload 'benedict-chat-new-project-session "benedict-chat" nil t)
@@ -57,6 +59,7 @@
 (autoload 'benedict-chat-attach-region "benedict-chat" nil t)
 (autoload 'benedict-chat-attach-buffer "benedict-chat" nil t)
 (autoload 'benedict-chat-attach-diagnostics "benedict-chat" nil t)
+(autoload 'benedict-distro-new-project-session "benedict-distro" nil t)
 
 (provide 'benedict)
 

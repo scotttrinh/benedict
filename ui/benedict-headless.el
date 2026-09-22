@@ -4,7 +4,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-models "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -32,6 +32,7 @@
 (require 'benedict-session)
 (require 'benedict-core)
 (require 'benedict-approvals)
+(require 'benedict-models)
 
 (defvar benedict-headless--sinks
   (make-hash-table :test 'eq :weakness 'key)
@@ -158,6 +159,14 @@ Idempotent, because `add-hook' with a named function is."
   t)
 
 ;;;; Entry points
+
+(defun benedict-headless-switch-model (session model)
+  "Switch idle SESSION to MODEL and return its new current-status plist.
+
+Uses the same capability validation, retry cancellation, persistence, and
+transcript note as the interactive frontend."
+  (benedict-models-switch session model)
+  (benedict-models-current session))
 
 (defun benedict-headless-attach (session insert &optional on-finish)
   "Send SESSION's rendered transcript to INSERT.  Return SESSION.

@@ -82,7 +82,9 @@
     :max-tokens 128000
     :reasoning-p t
     :input-modalities '(text image)
-    :cost '(:input 1.25 :output 10.0 :cache-read 0.125))
+    :cost '(:input 1.25 :output 10.0 :cache-read 0.125)
+    :compat '(:reasoning-controls (minimal low medium high)
+              :output-controls (low medium high)))
    (benedict-model-create
     :id "anthropic/claude-sonnet-4.5"
     :name "Claude Sonnet 4.5"
@@ -219,7 +221,13 @@ cannot serve produces a confusing 404 rather than a useful conversation."
        :input-modalities
        (mapcar #'intern (append (plist-get modalities :input) nil))
        :cost (benedict-provider-vercel--parse-cost
-              (plist-get entry :pricing))))))
+              (plist-get entry :pricing))
+       ;; The gateway catalog has no request-control capability field.  Its
+       ;; Responses endpoint documents these controls for OpenAI GPT-5 family
+       ;; models, so advertise them only for that concrete family.
+       :compat (when (string-prefix-p "openai/gpt-5" (plist-get entry :id))
+                 '(:reasoning-controls (minimal low medium high)
+                   :output-controls (low medium high)))))))
 
 (defun benedict-provider-vercel--parse-cost (pricing)
   "Parse PRICING (per-token strings) into per-million rates.

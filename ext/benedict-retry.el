@@ -98,6 +98,13 @@ Aborted entries and earlier failed entries away from head are ineligible."
   "Return non-nil when SESSION has an automatic retry timer pending."
   (and (plist-get (gethash session benedict-retry--states) :timer) t))
 
+(defun benedict-retry-cancel (session)
+  "Cancel SESSION's pending automatic retry and discard its retry budget.
+Return non-nil when a retry was pending."
+  (let ((pending (benedict-retry-pending-p session)))
+    (benedict-retry--cancel session t)
+    pending))
+
 (defun benedict-retry--cancel (session &optional forget)
   "Cancel SESSION's pending timer; when FORGET, discard its budget too."
   (when-let* ((state (gethash session benedict-retry--states))

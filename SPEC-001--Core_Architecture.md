@@ -2066,6 +2066,40 @@ Install and uninstall add or remove both the classifier and generic retry policy
 idempotently.  Equivalent WebSocket or custom-transport modules can attach their
 own metadata through an equivalent result seam without changing retry policy.
 
+### 9.3.5 Model selection and request controls
+
+`benedict-models` owns catalog selection rather than adding policy to the
+kernel.  It combines every registered provider catalog, validates model
+identity, positive context/output limits, modality symbols, and compatibility
+metadata, and offers configurable provider-prefixed favorites first.  Catalog
+refresh remains provider-owned and completion never invents a missing favorite.
+Current status is the selected model plus usage from the latest assistant entry.
+
+`benedict-models-switch` accepts only an idle session.  It cancels and forgets
+any pending automatic retry before replacing the model, rejects a model that
+explicitly declares no tool support when the session exposes tools, and appends
+a non-context note containing the old and new provider-prefixed names.  For a
+project workspace, that note also carries the complete updated
+`:benedict-workspace` configuration.  Store observation therefore makes the
+selection durable with its visible explanation, and resume resolves it afresh.
+The next request lowers the same canonical transcript through the target model
+using §7.8; switching adds no pairwise conversion path.
+
+Reasoning and output controls are absent unless effective model compatibility
+metadata explicitly declares `:reasoning-controls` or `:output-controls`.
+`benedict-models-set-control` accepts only an advertised value and the attached
+request filter carries it as `:model-controls`; each API maps those families to
+its wire shape.  Vercel advertises Responses reasoning effort and text verbosity
+only for its OpenAI GPT-5 family because its catalog has no general control
+capability field.  A `reasoning-p` hint alone never implies control support.
+
+`benedict-distro-new-project-session` is the default documented constructor.
+It installs retry and invokes the explicit workspace constructor with named
+process, approval, and model-control attachments; loaded structured-file and
+introspection modules register their tools.  Requiring the distro performs no
+session construction.  Interactive commands outside leaf `benedict.el` are
+autoloaded from that leaf.
+
 ### 9.4 Discovery
 
 **Benedict has no discovery mechanism, and loads nothing on its own.** Emacs
@@ -2412,9 +2446,9 @@ benedict/
   api/           benedict-api-openai-responses.el, ...
   providers/     benedict-provider-vercel.el, benedict-provider-fake.el, ...
   ext/           benedict-eval.el, benedict-retry.el, benedict-retry-http.el,
-                 benedict-store.el (current);
-                 benedict-files, -introspect, -approvals, -compact, -skills,
-                 -prompts are planned extensions
+                 benedict-store.el, -files, -introspect, -approvals, -models,
+                 -process, -artifacts, -project, -workspace (current);
+                 benedict-compact, -skills, -prompts are planned extensions
   ui/            benedict-chat*.el and render components
   docs/          extending-benedict.org (the shipped extension guide)
   skills/        placeholder only; no loader or discovery mechanism
