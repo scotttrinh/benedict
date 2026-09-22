@@ -95,6 +95,7 @@
       (make-directory (file-name-directory resource) t)
       (write-region "inside" nil resource nil 'silent)
       (write-region "outside" nil outside nil 'silent)
+      (benedict-skills-load session "helper")
       (should (equal (benedict-skills-resource-path session "helper"
                                                     "references/example.txt")
                      (file-truename resource)))
@@ -146,7 +147,38 @@
                                       (benedict-entry-text (car (last notes)))))
               (should (string-match-p "NEW"
                                       (benedict-skill-body
-                                       (car (benedict-skills-selected again))))))))))))
+                                       (car (benedict-skills-selected again)))))
+              (let* ((selected (car (benedict-skills-selected again)))
+                     (decoded (benedict-skill-body selected))
+                     (identity (benedict-skill-identity selected))
+                     (coding-system-for-write 'utf-8-dos))
+                (write-region decoded nil (expand-file-name "SKILL.md" directory)
+                              nil 'silent)
+                (let* ((encoded-resume (benedict-workspace-resume id))
+                       (encoded-session (benedict-workspace-session encoded-resume))
+                       (encoded (car (benedict-skills-selected encoded-session))))
+                  (should (equal (benedict-skill-body encoded) decoded))
+                  (should-not (equal (benedict-skill-identity encoded) identity))
+                  (should (string-match-p
+                           "Reloaded changed Skill instructions"
+                           (benedict-entry-text
+                            (car (last (seq-filter
+                                        (lambda (entry)
+                                          (benedict-entry-meta-get entry
+                                                                   :benedict-skill))
+                                        (benedict-session-path encoded-session))))))))
+                (cl-letf (((symbol-function 'benedict-skills--read-text)
+                           (lambda (_file) (signal 'file-error '("unreadable")))))
+                  (let* ((unreadable-resume (benedict-workspace-resume id))
+                         (unreadable-session
+                          (benedict-workspace-session unreadable-resume)))
+                    (should (benedict-workspace-ready-p unreadable-resume))
+                    (should-not (benedict-skills-selected unreadable-session))
+                    (should-not
+                     (seq-some #'benedict-skills--origin
+                               (benedict-skills--filter
+                                (benedict-session-path unreadable-session)
+                                unreadable-session)))))))))))))
 
 (ert-deftest benedict-skills-prepare-drops-invalid-selection-and-can-restore-it ()
   "Deleted or malformed skills leave active context in the same request."
@@ -179,7 +211,16 @@
                             (plist-get request :entries)))
           (should (string-match-p "RESTORED"
                                   (benedict-skill-body
-                                   (car (benedict-skills-selected session))))))))))
+                                   (car (benedict-skills-selected session))))))
+        (cl-letf (((symbol-function 'benedict-skills--read-text)
+                   (lambda (_file) (signal 'file-error '("unreadable")))))
+          (let ((request (prepare)))
+            (should-not (benedict-skills-selected session))
+            (should-not (seq-some #'benedict-skills--origin
+                                  (plist-get request :entries)))))
+        (should (= (length (benedict-skills-selected session)) 0))
+        (prepare)
+        (should (= (length (benedict-skills-selected session)) 1))))))
 
 (ert-deftest benedict-skills-resource-read-is-classified-for-terminal-approval ()
   "A user skill resource is reviewed as its exact outside-root path."
@@ -189,6 +230,7 @@
            (resource (expand-file-name "data.txt" directory))
            (session (benedict-skills-test--session root user)) routed)
       (write-region "secret" nil resource nil 'silent)
+      (benedict-skills-load session "external")
       (let* ((benedict-current-session session)
              (invocation (benedict-invocation-create
                           :name 'read-skill-resource
@@ -200,6 +242,72 @@
              (classification (benedict-approvals--classification routed state)))
         (should (eq (car classification) 'outside-root))
         (should (equal (cadr classification) (file-truename resource)))))))
+
+(ert-deftest benedict-skills-resources-require-current-active-selection ()
+  "Direct and routed resource access reject unselected and stale skills."
+  (benedict-skills-test--with-directories (root user)
+    (let* ((directory (benedict-skills-test--write-skill
+                       user "guarded" "guard resources" "BODY"))
+           (file (expand-file-name "SKILL.md" directory))
+           (resource (expand-file-name "data.txt" directory))
+           (session (benedict-skills-test--session root user)))
+      (write-region "data" nil resource nil 'silent)
+      (should-error (benedict-skills-resource-path session "guarded" "data.txt")
+                    :type 'benedict-skills-resource-error)
+      (let ((benedict-current-session session) routed)
+        (benedict-skills--route-resource
+         (benedict-invocation-create
+          :name 'read-skill-resource
+          :arguments '(:name "guarded" :relative "data.txt"))
+         (lambda (value) (setq routed value)))
+        (should (benedict-invocation-blocked-p routed)))
+      (benedict-skills-load session "guarded")
+      (should (equal (benedict-skills-resource-path session "guarded" "data.txt")
+                     (file-truename resource)))
+      (delete-file file)
+      (should-error (benedict-skills-resource-path session "guarded" "data.txt")
+                    :type 'benedict-skills-resource-error)
+      (let ((benedict-current-session session) routed)
+        (benedict-skills--route-resource
+         (benedict-invocation-create
+          :name 'read-skill-resource
+          :arguments '(:name "guarded" :relative "data.txt"))
+         (lambda (value) (setq routed value)))
+        (should (benedict-invocation-blocked-p routed))))))
+
+(ert-deftest benedict-skills-front-matter-read-stops-at-body-boundary ()
+  "Discovery reads exactly through the closing delimiter and honors its limit."
+  (benedict-skills-test--with-directories (root user)
+    (let* ((header "---\ndescription: bounded\n---\n")
+           (directory (expand-file-name "bounded" user))
+           (file (expand-file-name "SKILL.md" directory))
+           (original (symbol-function 'insert-file-contents-literally))
+           ends)
+      (make-directory directory t)
+      (write-region (concat header "BODY-MUST-NOT-BE-READ") nil file nil 'silent)
+      (let ((benedict-skills-front-matter-byte-limit (string-bytes header)))
+        (cl-letf (((symbol-function 'insert-file-contents-literally)
+                   (lambda (filename &optional visit beg end replace)
+                     (when (equal filename (file-truename file)) (push end ends))
+                     (funcall original filename visit beg end replace))))
+          (should (equal (benedict-skills--read-front-matter (file-truename file))
+                         header))))
+      (should (= (apply #'max ends) (string-bytes header))))))
+
+(ert-deftest benedict-skills-front-matter-rejects-unterminated-and-oversized ()
+  "A missing close or a close beyond the hard header bound is malformed."
+  (benedict-skills-test--with-directories (_root user)
+    (let* ((directory (expand-file-name "broken" user))
+           (file (expand-file-name "SKILL.md" directory)))
+      (make-directory directory t)
+      (write-region "---\ndescription: never closes\n" nil file nil 'silent)
+      (let ((benedict-skills-front-matter-byte-limit 64))
+        (should-error (benedict-skills--read-front-matter file)
+                      :type 'benedict-skills-malformed))
+      (write-region "---\ndescription: header is too large\n---\n" nil file nil 'silent)
+      (let ((benedict-skills-front-matter-byte-limit 20))
+        (should-error (benedict-skills--read-front-matter file)
+                      :type 'benedict-skills-malformed)))))
 
 (provide 'benedict-skills-test)
 ;;; benedict-skills-test.el ends here

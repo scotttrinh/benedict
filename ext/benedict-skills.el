@@ -56,17 +56,71 @@ Each immediate child directory is a skill and must contain `SKILL.md'."
 
 (defun benedict-skills--read-text (file)
   "Return FILE contents without text properties."
-  (with-temp-buffer
-    (insert-file-contents file)
-    (buffer-substring-no-properties (point-min) (point-max))))
+  (condition-case error
+      (with-temp-buffer
+        (insert-file-contents file)
+        (buffer-substring-no-properties (point-min) (point-max)))
+    (file-error
+     (signal 'benedict-skills-error
+             (list "Cannot read skill instructions" file
+                   (error-message-string error))))))
+
+(defun benedict-skills--literal-identity (file)
+  "Return SHA-256 identity of FILE's literal bytes.
+
+Signal `benedict-skills-error' when FILE cannot be read."
+  (condition-case error
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally file)
+        (secure-hash 'sha256 (buffer-string)))
+    (file-error
+     (signal 'benedict-skills-error
+             (list "Cannot identify skill instructions" file
+                   (error-message-string error))))))
 
 (defun benedict-skills--read-front-matter (file)
-  "Return FILE's bounded front-matter prefix.
+  "Return FILE's YAML front matter without consuming body bytes.
 
-Discovery never reads beyond `benedict-skills-front-matter-byte-limit'."
-  (with-temp-buffer
-    (insert-file-contents file nil 0 benedict-skills-front-matter-byte-limit)
-    (buffer-substring-no-properties (point-min) (point-max))))
+Read through the closing delimiter's newline one literal byte at a time and no
+farther.  Signal `benedict-skills-malformed' if the opening delimiter is absent,
+the closing delimiter is unterminated, or the header exceeds
+`benedict-skills-front-matter-byte-limit'."
+  (let (bytes line-bytes
+        (offset 0)
+        opening closed)
+    (condition-case error
+        (while (and (not closed)
+                    (< offset benedict-skills-front-matter-byte-limit))
+          (let ((byte (with-temp-buffer
+                        (set-buffer-multibyte nil)
+                        (insert-file-contents-literally file nil offset (1+ offset))
+                        (buffer-string))))
+            (when (string-empty-p byte)
+              (signal 'benedict-skills-malformed
+                      (list "SKILL.md has unterminated YAML front matter" file)))
+            (push byte bytes)
+            (push byte line-bytes)
+            (setq offset (1+ offset))
+            (when (= (aref byte 0) ?\n)
+              (let ((line (apply #'concat (nreverse line-bytes))))
+                (setq line-bytes nil)
+                (if (not opening)
+                    (if (member line '("---\n" "---\r\n"))
+                        (setq opening t)
+                      (signal 'benedict-skills-malformed
+                              (list "SKILL.md has no YAML front matter" file)))
+                  (when (member line '("---\n" "---\r\n"))
+                    (setq closed t)))))))
+      (file-error
+       (signal 'benedict-skills-malformed
+               (list "Cannot read SKILL.md front matter" file
+                     (error-message-string error)))))
+    (unless closed
+      (signal 'benedict-skills-malformed
+              (list "SKILL.md YAML front matter exceeds byte limit" file
+                    benedict-skills-front-matter-byte-limit)))
+    (decode-coding-string (apply #'concat (nreverse bytes)) 'utf-8)))
 
 (defun benedict-skills--description (text file)
   "Parse and return Agent Skill description from TEXT in FILE.
@@ -198,7 +252,7 @@ Malformed entries are omitted and reported by `benedict-skills-errors'."
   (let ((origin (list :name (benedict-skill-name skill)
                       :source (benedict-skill-source skill)
                       :directory (benedict-skill-directory skill)
-                      :identity (secure-hash 'sha256 text))))
+                      :identity (benedict-skill-identity skill))))
     (benedict-session-note
      session
      (format "%sSkill instructions for %s from %s:\n\n%s"
@@ -216,14 +270,15 @@ Signal `benedict-skills-unknown' when the requested definition is unavailable."
   (let* ((state (benedict-skills--state session))
          (skill (benedict-skills--find session name source))
          (text (benedict-skills--read-text (benedict-skill-file skill)))
+         (identity (benedict-skills--literal-identity (benedict-skill-file skill)))
          (prior (seq-find (lambda (origin) (equal name (plist-get origin :name)))
                           (benedict-skills--selected-from-history session))))
     (setf (benedict-skill-body skill) text)
-    (setf (benedict-skill-identity skill) (secure-hash 'sha256 text))
+    (setf (benedict-skill-identity skill) identity)
     (unless (and prior
                  (eq (plist-get prior :source) (benedict-skill-source skill))
                  (equal (plist-get prior :directory) (benedict-skill-directory skill))
-                 (equal (plist-get prior :identity) (secure-hash 'sha256 text)))
+                 (equal (plist-get prior :identity) identity))
       (benedict-skills--note session skill text (and prior t)))
     (setf (alist-get name (plist-get state :selected) nil nil #'equal) skill)
     (benedict-session-put session benedict-skills--state-key state)
@@ -246,7 +301,32 @@ skill directory through components or symlinks, or does not name a regular
 file."
   (when (file-name-absolute-p relative)
     (signal 'benedict-skills-resource-error (list "Resource must be relative" relative)))
-  (let* ((skill (benedict-skills--find session name source))
+  (let* ((selected (seq-find
+                    (lambda (skill)
+                      (and (equal name (benedict-skill-name skill))
+                           (or (null source)
+                               (eq source (benedict-skill-source skill)))))
+                    (benedict-skills-selected session)))
+         (_ (or selected
+                (signal 'benedict-skills-resource-error
+                        (list "Skill is not actively selected" name source))))
+         (current (condition-case error
+                      (benedict-skills--find session name
+                                             (benedict-skill-source selected))
+                    (benedict-skills-error
+                     (signal 'benedict-skills-resource-error (cdr error)))))
+         (current-identity
+          (condition-case error
+              (benedict-skills--literal-identity (benedict-skill-file current))
+            (benedict-skills-error
+             (signal 'benedict-skills-resource-error (cdr error)))))
+         (_ (unless (and (equal (benedict-skill-directory selected)
+                                (benedict-skill-directory current))
+                         (equal (benedict-skill-identity selected)
+                                current-identity))
+              (signal 'benedict-skills-resource-error
+                      (list "Selected skill instructions are stale" name source))))
+         (skill selected)
          (directory (file-name-as-directory (file-truename (benedict-skill-directory skill))))
          (path (file-truename (expand-file-name relative directory))))
     (unless (and (file-regular-p path) (file-in-directory-p path directory))
@@ -281,7 +361,7 @@ file."
       (condition-case nil
           (benedict-skills-load session (plist-get origin :name)
                                 (plist-get origin :source))
-        (benedict-skills-error nil)))
+        ((benedict-skills-error file-error) nil)))
     (setq request (copy-sequence request))
     (plist-put request :entries
                (benedict-skills--filter (plist-get request :entries) session))
@@ -329,7 +409,7 @@ anything.  Return SESSION."
       (condition-case nil
           (benedict-skills-load session (plist-get origin :name)
                                 (plist-get origin :source))
-        (benedict-skills-error nil)))
+        ((benedict-skills-error file-error) nil)))
     (dolist (name (plist-get settings :selected))
       (benedict-skills-load session name)))
   (benedict-session-add-hook session 'benedict-context-filter-functions

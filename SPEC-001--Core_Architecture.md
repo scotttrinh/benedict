@@ -2113,17 +2113,22 @@ assemblers before workspace reconstruction, including in a fresh Emacs image.
 
 `benedict-skills` discovers immediate child directories containing `SKILL.md`
 under `<project>/.agents/skills/` and `~/.agents/skills/`. Discovery performs a
-bounded read of only the YAML front matter needed for descriptions; complete
-instruction bodies and their identities are deferred until selection. Project
-definitions precede user definitions
-with the same directory name; callers may explicitly select a shadowed source.
+bounded literal read that stops at the closing YAML delimiter, without consuming
+body bytes; complete instruction bodies and their identities are deferred until
+selection. The bound includes the delimiter and rejects unterminated or oversized
+headers. Project
+definitions precede user definitions with the same directory name; callers may
+explicitly select a shadowed source.
 Directory iteration and duplicate handling are deterministic. Malformed entries
 are excluded from the catalog with inspectable diagnostics, and every listing
 refreshes the catalog so a running session sees additions and repairs.
 
 Loading is explicit. It reads the complete `SKILL.md` as inert text and appends
 a context-flagged note carrying the name, source, canonical directory, and
-SHA-256 identity. Selected notes are filtered like project instructions, so
+SHA-256 identity of the literal `SKILL.md` bytes. Instruction text is decoded
+separately and remains inert, so a byte-level rewrite that decodes identically is
+still a visible source change. Selected notes are filtered like project
+instructions, so
 superseded versions stay in append-only history while only the current version
 enters provider context. This metadata is also the narrow seam through which a
 later child-session extension can receive selected skills explicitly, without
@@ -2139,8 +2144,10 @@ newly malformed skill is therefore removed from the same request's context while
 its old note remains inert history; restoring it makes the historical selection
 resolvable again.
 
-Supporting resources resolve relative to the selected canonical skill directory
-and may not escape it through `..` or symlinks. The `read-skill-resource` tool
+Supporting resources resolve relative to an actively selected canonical skill
+directory and may not escape it through `..` or symlinks. Resolution rechecks the
+selected source and literal identity, so discovered-only, deleted, and stale
+definitions cannot authorize resource access. The `read-skill-resource` tool
 routes that canonical path through terminal approval, including outside-project
 policy for user skills. `load-skill` is otherwise an unknown capability under
 the default approval policy and therefore asks when model-invoked. Loading or
