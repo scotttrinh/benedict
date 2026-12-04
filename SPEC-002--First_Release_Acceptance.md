@@ -14,11 +14,12 @@ is written. See the test command, its working directory, its output, and its exi
 status. Stop the agent if necessary. Restart Emacs tomorrow and continue the same
 conversation without losing an entry or repeating an edit.
 
-The supported starting point is a clean Emacs with the released `benedict-distro` and
-`benedict-vercel` packages and their declared dependencies. The user supplies a Vercel
+The supported starting point is a clean Emacs 31.1 or later with the released
+`benedict-distro` and separate `benedict-vercel` packages and their declared
+dependencies, including `vui` 1.3.0 or later for the UI. The user supplies a Vercel
 AI Gateway API key. Benedict replaces the coding client and its model picker. It uses
-the gateway as a service; it does not run a proxy for other clients. The fake provider
-exercises the same workflow offline.
+the gateway as a service; it does not run a proxy for other clients. The separate
+`benedict-fake` provider exercises the same workflow offline.
 
 ## What belongs where
 
@@ -40,7 +41,9 @@ contracts. A convenient place to put a default is not evidence of a missing hook
 entry, streamed assistant text, tool results, and a terminal state without a manual
 redraw. `M-x benedict-chat-resume-project-session` restores the same working interface.
 Neither command depends on `scripts/dev-init.el`, test setup, or a source-tree load
-path.
+path. Without the optional Markdown grammars, chat displays plain text and does not
+try to install them. With highlighting enabled, untrusted fence labels never invoke
+native Emacs major modes (SPEC-001 §12.2).
 
 A fresh session gets the small prompt from SPEC-001 §10.4: the agent works inside Emacs,
 can inspect the live API, and can distinguish session, image, and disk changes. A user
@@ -139,15 +142,22 @@ chooses the thresholds and automation outside core.
 ### R8. Ship the workflow, not just loadable packages
 
 A new user can follow the root README to install the artifacts, configure one provider,
-open a project chat, and resume it. It explains the system `curl` dependency, the Emacs
-version supported by the packages, what approval grants mean, and how to use a local
-profile without modifying Benedict. The standalone kernel still loads without the distro
-or UI.
+open a project chat, and resume it. The README explains system `curl`, the supported
+Emacs and package versions, what approval grants mean, and how to use a local profile
+without modifying Benedict. It documents the optional `markdown` and `markdown-inline` grammars:
+Nix supplies both; outside Nix, `M-x markdown-ts-mode-install-parsers` is an explicit,
+optional step. There is no separate `markdown-mode` package to install.
+
+Qualify the installed UI and distro on Emacs 31.1. Verify every released artifact on
+its declared Emacs floor, including packages claiming Emacs 29.1, which the Nix suite
+does not exercise. The kernel must load without the distro, UI, or transport. Resolve
+any unverified version claim before publishing.
 
 The release requires both proofs below on the same candidate:
 
-1. **Offline:** A fresh `emacs -Q` uses installed artifacts and a scripted provider.
-   Through the ordinary chat and tool paths, it changes a failing fixture to passing,
+1. **Offline:** A fresh `emacs -Q` installs the tarballs through `package.el`,
+   uses no checkout load paths, and explicitly loads the scripted provider. Through
+   the ordinary chat and tool paths, it changes a failing fixture to passing,
    handles denial and interruption, and resumes in a second Emacs. The file bytes, exit
    statuses, visible reply, and reloaded history are evidence. Test setup may script
    replies and user decisions. It may not perform the edit, start the test process on
@@ -156,8 +166,9 @@ The release requires both proofs below on the same candidate:
 2. **Live:** A person repeats the coding task from the installed UI with the documented
    gateway setup in a disposable project. The release record identifies the candidate,
    Emacs version, provider/model, approved change, test result, and restart outcome. The
-   run is separate from ERT, explicitly authorized, and may spend money. An arithmetic
-   tool-call smoke test alone does not meet this requirement.
+   run is separate from ERT and requires explicit permission for potentially billable
+   calls. The `nix run .#live` arithmetic smoke check is also separately authorized
+   from offline work and does not meet this requirement by itself.
 
 ## Outside this release
 

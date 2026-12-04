@@ -4,16 +4,53 @@
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
-## Start from the candidate, not the feature list on main
+## Candidate baseline
+
+The current implementation baseline is the clean `first-release` tree at `4e1a08f`.
+`9825fb1` put the release documents on top of `663509f`. `418ebc3` integrated the
+previously staged `daily-driver` skill fix and its review corrections: the loaded
+instruction text and its literal-byte identity come from one snapshot, property-free
+decoding is covered, and resource reads retain normal Emacs file decoding. No sibling
+worktree changes are needed.
+
+At `4e1a08f`, `flake.lock` and `flake.nix` provide Emacs 31.1, `vui` 1.3.0, and the
+two Markdown Tree-sitter grammars. The manifest declares Emacs 31.1 for UI and distro
+and `vui` 1.3.0 for UI. The UI uses built-in `markdown-ts-mode`, with no
+`markdown-mode` package dependency. Outside Nix, grammar
+installation is explicit; without both grammars, chat stays readable as plain text
+with no download. A fence label never invokes a native major mode (SPEC-001 §12.2).
+Nix supplies the dependencies for tests and lint without an Eask or package-archive
+bootstrap. The favorites completion test no longer includes the registered Vercel
+catalog; malformed Vercel row handling still needs its own acceptance coverage.
+
+On clean `4e1a08f`, using the Nix-pinned Emacs 31.1:
+
+| Check | Result |
+|---|---|
+| `nix run --offline .#test` | Exit 0; 638/638 expected, no unexpected results. |
+| `nix run --offline .#lint` | Exit 0; checkdoc and package-lint passed. |
+
+`--offline` prevents Nix from fetching during these runs; it is not an ERT network
+sandbox. The green suite includes a standalone kernel tarball install and separate
+staged-artifact loads, including a Markdown render, in `test/benedict-packaging-test.el`.
+It does not establish the clean `package.el` distro/provider controls or the installed
+coding workflow. The declared Emacs 29.1 floor for the kernel, headless frontend,
+providers, and other packages is unverified. `nix run .#live` and the installed live
+coding run were not performed;
+both require explicit separate permission and may incur provider charges. Phase 0
+remains open.
+
+### Historical review at `663509f`
 
 The December 4, 2026 review compared `main` at `ffebb4c` with the committed
 `daily-driver` tree at `663509f`. `git rev-list --left-right --count ffebb4c...663509f`
-returns `0 38`. The candidate already has guarded file tools, process jobs and
-artifacts, project workspaces, approval presenters, skills, and model selection. Only
+returned `0 38`. That tree already had guarded file tools, process jobs and artifacts,
+project workspaces, approval presenters, skills, and model selection. Only
 `core/benedict.el` and `core/benedict-session.el` changed under `core/` between those
 commits. Do not rebuild those extensions on `main`.
 
-These observations are a starting point, not release evidence:
+These observations are historical, not release evidence. The individual probes were
+not repeated on `4e1a08f`:
 
 | Probe at `663509f` | Observed result |
 |---|---|
@@ -23,10 +60,11 @@ These observations are a starting point, not release evidence:
 | Direct ERT on Emacs 31.1 | 632 of 633 results were as expected. `benedict-models-completion-orders-available-favorites-first` failed on a `scaledown/toolcall` catalog row with `max-tokens=0`. With a cold cache and a mock transport, the same test attempted three catalog requests. |
 | Prior Milestone A checkpoint | The fake provider requested a real write and a second Emacs resumed the session. The driver started the test processes itself. Its recorded 622 tests and successful lint apply to that checkpoint, not this candidate. |
 
-The pinned Nix suite was not verified in the review. Its offline build scheduled 1,405
-uncached derivations and was stopped before ERT. The staged changes to
+The pinned Nix suite was not verified in that review. Its offline build scheduled
+1,405 uncached derivations and was stopped before ERT. The staged changes to
 `SPEC-001--Core_Architecture.md`, `ext/benedict-skills.el`, and
-`test/benedict-skills-test.el` in the sibling worktree were not part of `663509f`.
+`test/benedict-skills-test.el` were outside `663509f`; see `418ebc3` for the integrated
+version.
 
 ## Work sequence
 
@@ -37,33 +75,34 @@ installed-workflow test as each step starts passing.
 
 ### 0. Identify the exact release input
 
-- Record the candidate SHA, worktree status, Emacs version, and package manifest. If the
-  candidate has moved, compare it with `663509f` and recheck the failures above. Treat
-  new commits and staged work separately. Do not depend on a sibling worktree's
+- Record the exact clean input SHA, Emacs version, and package manifest. Compare any
+  further changes with the `4e1a08f` baseline. Recheck the historical failures before
+  relying on them as current evidence. Do not depend on a sibling worktree's
   uncommitted files.
-- Bring the numbered documents and the agreed candidate together on the implementation
-  line before changing code. Preserve the candidate's detailed approval contract in
-  SPEC-001 §11.4 alongside the new local preview rule. Do not replace the candidate spec
-  with the older `main` copy.
-- Use the package builder in `scripts/build-packages.el` and the fresh-process helpers
-  in `test/benedict-packaging-test.el`. Give the child Emacs a temporary package
-  directory, project, store, and XDG directories. Make the declared frontend
-  dependencies available offline. Install the Benedict tarballs with `package.el`; do
-  not give the child checkout directories on `load-path`.
-- Establish two controls: the kernel artifact works without UI or transport; the distro
-  and fake-provider artifacts load in a separate image with no provider registered until
-  selected. Record `locate-library` paths to distinguish installed files from checkout
-  files.
+- Keep the numbered documents with the implementation. Preserve the detailed approval
+  contract in SPEC-001 §11.4 alongside the local preview rule.
+- Use `scripts/build-packages.el` and the fresh-process helpers in
+  `test/benedict-packaging-test.el`. Give each child Emacs a temporary package
+  directory, project, store, and XDG directories. Supply `vui` offline; provision the
+  grammars offline for the highlighting check. Install the Benedict tarballs with
+  `package.el`; no checkout directories on the child's `load-path`.
+- Recheck the standalone kernel control: the installed artifact works without UI or
+  transport. In a separate clean image, load the installed distro and check that no
+  provider is registered. Then explicitly load the separately installed `benedict-fake`
+  package, whose load registers `fake`. Record `locate-library` paths to distinguish
+  installed files from checkout files. Staged-artifact loads do not substitute for this
+  install check.
 
-**Exit:** The controls pass from a clean candidate. Record the exact input SHA for
-subsequent phases. If staged work is to ship, include it only after its owner has
-finished it and repeat the checks on that SHA.
+**Exit:** The installed controls pass from a clean candidate. Record the exact input SHA
+for subsequent phases. Neither a green source suite nor the preparatory commits alone
+close this phase.
 
 ### 1. Isolate the catalog and fix model selection (R2)
 
-- In `test/benedict-models-test.el`, supply fixture catalogs rather than the global
-  Vercel catalog. Start with a cold cache. Fail the test if it tries to open the real
-  transport. Tests of the HTTP layer can still use explicit fixture transports.
+- Keep `test/benedict-models-test.el` on fixture catalogs, not the global Vercel
+  catalog. Extend the isolation at `4e1a08f`: start with a cold cache and fail the
+  test if it tries to open the real transport. HTTP tests can use explicit fixture
+  transports.
 - Add one unusable model beside a valid favorite in the same Vercel response. Normalize
   unknown optional metadata if the provider defines it as unknown; otherwise omit the
   bad row with a useful diagnostic. Keep valid models selectable. Test empty and failed
@@ -229,23 +268,27 @@ after restart. No budget or summary policy lives in `core/`.
   offline and unconditional under `nix run .#test`; do not launch Nix recursively from
   ERT.
 - Write the root README against this exact workflow. Document the artifact install order
-  or package archive, external UI dependencies, system `curl`, `AI_GATEWAY_API_KEY`, the
-  separate provider package, start/resume commands, and a local restricted-profile
-  example. Link the [extension guide](docs/extending-benedict.org) rather than copying
-  its API reference. Label `scripts/dev-init.el` as a developer launcher, not the
-  install recipe.
+  or package archive, supported Emacs versions, `vui` 1.3.0, system `curl`,
+  `AI_GATEWAY_API_KEY`, the separate provider package, start/resume commands, and a local
+  restricted-profile example.
+  Explain that Markdown highlighting uses the two Nix-supplied grammars, that users
+  outside Nix can install them with `M-x markdown-ts-mode-install-parsers`, and that
+  chat otherwise shows plain text. Link the [extension guide](docs/extending-benedict.org)
+  rather than copying its API reference. Label `scripts/dev-init.el` as a developer
+  launcher, not the install recipe.
 - From a clean candidate run `nix run .#test` and `nix run .#lint`. Build the tarballs
   with
   `emacs -Q --batch -L packages -l scripts/build-packages.el -f benedict-package-build-all dist`.
-  Exercise the documented chat and distro install on the pinned Emacs 31.1, and
-  verify the kernel and headless artifacts separately on their claimed Emacs 29.1
-  floor. If either floor cannot be verified, resolve the support claim before
+  Exercise the documented chat and distro install on the pinned Emacs 31.1, including
+  highlighted Markdown with the grammars and readable plain text without them.
+  Verify every released artifact on its declared Emacs floor, including all packages
+  claiming Emacs 29.1. If a floor cannot be verified, resolve the support claim before
   publishing.
-- With explicit permission and a disposable project, run `nix run .#live` as the wire
-  smoke check. Separately follow the README in an interactive Emacs with a real gateway
-  model. Reproduce the failing-test edit, inspect the approval, run the test, and
-  continue after restart. Do not substitute the arithmetic smoke result for the coding
-  task.
+- Get explicit permission for each paid provider check. Run `nix run .#live` as the
+  wire smoke check in a disposable project. Separately follow the README in an
+  interactive Emacs with a real gateway model and a disposable project: reproduce the
+  failing-test edit, inspect the approval, run the test, and continue after restart. Do
+  not substitute the arithmetic smoke result for the coding task.
 
 **Exit:** Record the SHA, package versions and checksums, Emacs versions, commands and
 exit codes, selected model, and observed workflow outcomes. Keep only sanitized

@@ -2135,12 +2135,12 @@ a context-flagged note carrying the name, source, canonical directory, and
 SHA-256 identity of the literal `SKILL.md` bytes. Instruction text is decoded
 from that same single byte snapshot and remains inert, so body and identity
 cannot straddle a concurrent rewrite. A byte-level rewrite that decodes
-identically is still a visible source change. Selected notes are filtered like project
-instructions, so
-superseded versions stay in append-only history while only the current version
-enters provider context. This metadata is also the narrow seam through which a
-later child-session extension can receive selected skills explicitly, without
-copying closures or the parent's extension state.
+identically is still a visible source change. Selected notes are filtered like
+project instructions: superseded versions stay in append-only history while only
+the current version enters provider context. Resource reads are separate and use
+normal Emacs file decoding. The note metadata also lets a later child-session
+extension receive selected skills explicitly, without copying closures or the
+parent's extension state.
 
 Resume resolves definitions from the current filesystem. When selected bytes
 changed it appends a visible reload note before continuing; unavailable skills
@@ -2513,11 +2513,11 @@ benedict/
   providers/     benedict-provider-vercel.el, benedict-provider-fake.el, ...
   ext/           benedict-eval.el, benedict-retry.el, benedict-retry-http.el,
                  benedict-store.el, -files, -introspect, -approvals, -models,
-                 -process, -artifacts, -project, -workspace (current);
-                 benedict-compact, -skills, -prompts are planned extensions
+                 -process, -artifacts, -project, -workspace, -skills (current);
+                 benedict-compact and -prompts are planned extensions
   ui/            benedict-chat*.el and render components
   docs/          extending-benedict.org (the shipped extension guide)
-  skills/        placeholder only; no loader or discovery mechanism
+  skills/        repository placeholder; see §9.3.6 for runtime discovery
   test/          ERT suites mirroring the above
 ```
 
@@ -2527,32 +2527,33 @@ semantic.
 
 ### 12.2 Package boundaries
 
-Ship as separate packages once the shape settles:
+The artifact manifest, `packages/benedict-packages.el`, is authoritative for
+exact `Package-Requires`. The release package boundaries are:
 
-| Package | Contains | Depends on |
+| Package | Role | Dependency boundary |
 |---|---|---|
-| `benedict` | `core/` | Emacs 29.1 |
-| `benedict-transport` | shared logging and HTTP support | `benedict`, system `curl` (D18) |
-| `benedict-auth` | credential resolution | `benedict-transport` |
-| `benedict-api` | protocol-neutral lowering and stream composition | `benedict-transport`, `benedict-auth` |
-| `benedict-openai-responses` | reusable OpenAI Responses adapter | `benedict-api` |
-| `benedict-vercel` | Vercel service catalog | `benedict-openai-responses` |
-| `benedict-eval`, `-retry`, `-store`, `-recovery` | one first-party extension each | declared lower packages only |
-| `benedict-ui` | interactive chat frontend | Emacs 31.1, `vui` 1.3.0, declared policy packages |
-| `benedict-headless` | independently installable headless frontend | Emacs 29.1 and declared policy packages |
-| `benedict-distro` | dependency aggregation for first-party extensions/UI | Emacs 31.1 and the packages above |
+| `benedict` | Kernel in `core/` | Emacs 29.1; no sibling package |
+| `benedict-transport`, `benedict-auth`, `benedict-api`, `benedict-openai-responses` | Shared HTTP/logging, credentials, protocol lowering, and a reusable Responses adapter | Kernel and declared lower-layer packages; HTTP also needs system `curl` (D18) |
+| `benedict-vercel`, `benedict-fake` | Separate service and scripted providers | Vercel uses the Responses adapter, transport, and auth; the fake provider only needs the kernel |
+| First-party extensions | One package per extension | Declared lower-layer packages |
+| `benedict-headless` | Independently installable headless frontend | Emacs 29.1 and declared first-party dependencies; no chat UI or `vui` |
+| `benedict-ui` | Interactive chat frontend | Emacs 31.1, `vui` 1.3.0, and declared first-party dependencies |
+| `benedict-distro` | Composes the default environment | Emacs 31.1, `benedict-ui`, `benedict-headless`, and declared kernel and extension packages; no provider package |
 
 A user who wants the kernel and nothing else installs `benedict`. The default
-experience is `benedict-distro`. Provider packages are independent, which is the
-whole point of §7.1 — a fifth provider never touches the core.
+experience is `benedict-distro`; the user separately opts into a provider (§7.1).
+The Emacs 29.1 floors are package declarations, not verified by the Emacs 31.1
+Nix suite. SPEC-002 R8 requires verification on the supported versions.
 
-The chat UI uses Emacs's built-in `markdown-ts-mode`. Highlighting requires the
-`markdown` and `markdown-inline` Tree-sitter grammars. Nix supplies both; outside
-Nix, install them explicitly with `M-x markdown-ts-mode-install-parsers`. Without
-both, chat displays plain text and does not attempt a download. Completed text
-blocks are parsed independently; streaming deltas and transcript chrome are not
-passed to the parser. Fenced code retains Markdown styling but not embedded
-language syntax highlighting: model output must not invoke an Emacs mode.
+The chat UI uses Emacs's built-in `markdown-ts-mode`, not the `markdown-mode`
+package. Optional highlighting requires the `markdown` and `markdown-inline`
+Tree-sitter grammars, not additional `Package-Requires` entries. Nix supplies
+both; outside Nix, install them explicitly with
+`M-x markdown-ts-mode-install-parsers`. If either grammar is missing, chat
+shows plain text and does not attempt a download. Completed text blocks are
+parsed independently; streaming deltas and transcript chrome are not passed to
+the parser. Fences retain Markdown styling, but a language label in untrusted
+input must never invoke a native Emacs major mode for syntax highlighting.
 
 `curl` is a *system* dependency, not a `Package-Requires` entry — package.el has
 no vocabulary for one. `benedict-http` must therefore fail with a message naming
@@ -2560,11 +2561,12 @@ no vocabulary for one. `benedict-http` must therefore fail with a message naming
 whatever `make-process` signals; a missing binary is the one dependency failure
 a user can act on immediately.
 
-`packages/benedict-packages.el` is the artifact manifest and
-`scripts/build-packages.el` builds ordinary package tarballs.  The root Eask is
-the aggregate development environment, not the runtime manifest.  Artifact
-tests install the kernel alone and load every package from staged artifact
-contents, so source-tree load paths cannot hide undeclared files.
+`scripts/build-packages.el` builds ordinary package tarballs from the manifest.
+The root `Eask` describes aggregate development, not runtime dependencies.
+Artifact tests install the kernel alone and load every package from staged
+artifact contents, so source-tree load paths cannot hide undeclared files.
+Staged-artifact loads do not replace the clean `package.el` installation and
+workflow proof in SPEC-002 R8.
 
 ### 12.3 Distribution
 
@@ -2613,15 +2615,18 @@ ERT throughout, run by `nix run .#test`. Requirements:
   format drift without spending tokens. Fixtures live in `test/fixtures/` with a
   README recording, per fixture, which model produced it and the command that
   re-captures it; recorded bytes with no provenance rot silently.
-- **`nix run .#test` never touches the network and never reads a credential.**
-  Every ERT suite runs unconditionally — no skips, no tags, no environment
-  probes. A suite that would need a key belongs outside `test/`.
+- **ERT makes no network requests and reads no credentials.** Every suite
+  runs unconditionally — no skips, tags, or environment probes for live
+  services. The Nix test and lint apps use the flake's provisioned Emacs and
+  dependencies; they do not bootstrap Eask, refresh package archives, or
+  download grammars at runtime. With the Nix inputs and build closure already
+  available, use `nix run --offline .#test` and `nix run --offline .#lint` to
+  disallow Nix fetches. `--offline` does not sandbox the Emacs process.
 - Exercising a real service is a **script**, not a test: `nix run .#live` runs
-  `scripts/live-smoke.el` against whatever is in `auth.json`. It is how a phase
-  demonstrates its exit criterion once, not something CI runs. The separation is
-  deliberate — a credentialed test in the suite makes the suite's guarantees
-  conditional on the runner's environment, and the whole value of the fake
-  provider is that they are not.
+  `scripts/live-smoke.el` with credentials resolved by `benedict-auth`. It is
+  a separately authorized, potentially billable smoke check, not a CI step or
+  a substitute for the installed coding run in SPEC-002 R8. A credentialed
+  ERT suite would make the test guarantees depend on the runner's environment.
 - A dependency test asserts the §12.2 boundaries: no kernel file may `require` a
   file from `ext/`, `ui/`, `api/`, or `providers/`.
 - The reducer is tested by driving it with synthetic events and asserting state
