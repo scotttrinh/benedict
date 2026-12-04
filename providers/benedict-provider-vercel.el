@@ -19,8 +19,8 @@
 ;; The catalog is resolved at runtime with an on-disk cache rather than
 ;; generated at build time, because Benedict has no build step (P8).  The
 ;; cache lives at `~/.cache/benedict/models/vercel-ai-gateway.eld' with a
-;; 24-hour TTL.  On a cold cache or network failure, a small hardcoded list
-;; of known-good model ids keeps the system usable offline.
+;; 24-hour TTL.  A failed refresh keeps usable cached models, even if stale;
+;; when no usable cache exists, a small built-in list keeps resolution offline.
 ;;
 ;; Two things the Vercel catalog made concrete (SPEC-001 7.6):
 ;;
@@ -29,7 +29,7 @@
 ;;     unit it is holding.
 ;;   - Catalog resolution is the one place a blocking request is acceptable,
 ;;     because `benedict-model-resolve' is synchronous and the transport is
-;;     not.  The cache makes the blocking path cold-cache-only.
+;;     not.  A fresh cache avoids that request unless refresh is forced.
 
 ;;; Code:
 
@@ -40,6 +40,7 @@
 (require 'xdg)
 (require 'benedict-provider)
 (require 'benedict-http)
+(require 'benedict-log)
 (require 'benedict-auth)
 (require 'benedict-api-openai-responses)
 
@@ -104,157 +105,258 @@
     :input-modalities '(text)))
   "Models used when the catalog cannot be fetched or read.")
 
+;;;; Catalog record validation
+
+(defconst benedict-provider-vercel--model-size (length (benedict-model-create))
+  "Size of a complete `benedict-model' record in this Emacs image.")
+
+(defconst benedict-provider-vercel--modalities
+  '(("text" . text) ("image" . image) ("pdf" . pdf))
+  "Gateway input modalities understood by the catalog adapter.")
+
+(defconst benedict-provider-vercel--price-fields
+  '(("input" . :input) ("output" . :output)
+    ("input_cache_read" . :cache-read) ("input_cache_write" . :cache-write))
+  "Gateway pricing fields and their model metadata keys.")
+
+(defun benedict-provider-vercel--plain-text-p (value)
+  "Return non-nil if VALUE is a string without text properties."
+  (and (stringp value)
+       (equal-including-properties value (substring-no-properties value))))
+
+(defun benedict-provider-vercel--optional-limit-p (value)
+  "Return non-nil if VALUE is absent or a positive integer token limit."
+  (or (null value) (and (integerp value) (> value 0))))
+
+(defun benedict-provider-vercel--finite-rate-p (value)
+  "Return non-nil if VALUE is a finite, nonnegative rate."
+  (and (numberp value) (<= 0 value) (< value 1.0e+INF)))
+
+(defun benedict-provider-vercel--plist-p (value)
+  "Return non-nil if VALUE is a finite, even-length list with keyword keys."
+  (let ((size (proper-list-p value)))
+    (and size (cl-evenp size)
+         (cl-loop for (key _) on value by #'cddr always (keywordp key)))))
+
+(defun benedict-provider-vercel--compat-p (compat)
+  "Return non-nil if COMPAT has valid catalog capability declarations."
+  (and (benedict-provider-vercel--plist-p compat)
+       (cl-loop for (key value) on compat by #'cddr
+                always (pcase key
+                         (:supports-tools (memq value '(nil t)))
+                         ((or :reasoning-controls :output-controls)
+                          (and (proper-list-p value)
+                               (seq-every-p #'symbolp value)))
+                         (_ nil)))))
+
+(defun benedict-provider-vercel--model-problem (model)
+  "Return a fixed reason for rejecting MODEL, or nil if it is usable."
+  (cond
+   ((not (and (benedict-model-p model)
+              (= (length model) benedict-provider-vercel--model-size))) 'invalid-record)
+   ((not (and (eq (benedict-model-provider model) 'vercel-ai-gateway)
+              (eq (benedict-model-api model) 'openai-responses))) 'invalid-origin)
+   ((not (and (benedict-provider-vercel--plain-text-p (benedict-model-id model))
+              (not (string-blank-p (benedict-model-id model))))) 'invalid-id)
+   ((not (or (null (benedict-model-name model))
+             (benedict-provider-vercel--plain-text-p (benedict-model-name model)))) 'invalid-name)
+   ((not (benedict-provider-vercel--optional-limit-p (benedict-model-context-window model)))
+    'invalid-context)
+   ((not (benedict-provider-vercel--optional-limit-p (benedict-model-max-tokens model)))
+    'invalid-max-tokens)
+   ((not (memq (benedict-model-reasoning-p model) '(nil t))) 'invalid-reasoning)
+   ((let ((modalities (benedict-model-input-modalities model)))
+      (not (and (proper-list-p modalities)
+                (seq-every-p (lambda (kind)
+                               (rassq kind benedict-provider-vercel--modalities))
+                             modalities)))) 'invalid-modalities)
+   ((let ((cost (benedict-model-cost model)))
+      (not (and (benedict-provider-vercel--plist-p cost)
+                (cl-loop for (key rate) on cost by #'cddr
+                         always (and (rassq key benedict-provider-vercel--price-fields)
+                                     (benedict-provider-vercel--finite-rate-p rate))))))
+    'invalid-pricing)
+   ((not (benedict-provider-vercel--compat-p (benedict-model-compat model)))
+    'invalid-capabilities)
+   ((benedict-model-meta model) 'invalid-record)))
+
+(defun benedict-provider-vercel--usable-models (rows decode source)
+  "Decode ROWS, retaining the first usable model of each id.
+DECODE returns a model, nil to skip, or a fixed reason symbol.  Log
+counts by reason and SOURCE without printing any raw row data."
+  (let ((seen (make-hash-table :test #'equal)) models rejected)
+    (seq-doseq (row rows)
+      (let ((result (funcall decode row)))
+        (when (benedict-model-p result)
+          (let ((id (benedict-model-id result)))
+            (if (gethash id seen)
+                (setq result 'duplicate-id)
+              (puthash id t seen)
+              (push result models)
+              (setq result nil))))
+        (when result
+          (cl-incf (alist-get result rejected 0)))))
+    (dolist (entry rejected)
+      (benedict-log-warn "Vercel catalog: ignored %d %s row(s): %s"
+        (cdr entry) source (car entry)))
+    (nreverse models)))
+
 ;;;; Cache
 
 (defun benedict-provider-vercel--cache-file ()
-  "Return the on-disk cache path for the gateway catalog.
-Resolved through `xdg-cache-home' at call time, so XDG_CACHE_HOME can
-change after Emacs starts."
-  (expand-file-name "benedict/models/vercel-ai-gateway.eld"
-                    (xdg-cache-home)))
+  "Return the current XDG cache path for the gateway catalog."
+  (expand-file-name "benedict/models/vercel-ai-gateway.eld" (xdg-cache-home)))
 
 (defun benedict-provider-vercel--read-cache ()
-  "Return the cached catalog as a plist `(:fetched TIME :models ...)', or nil.
-
-Returns nil when the file is absent, unreadable, older than the TTL, or
-malformed — every one of those falls through to a fetch or the fallback."
+  "Return a validated cache snapshot including stale data, or nil."
   (let ((file (benedict-provider-vercel--cache-file)))
     (when (file-readable-p file)
-      (condition-case nil
-          (let* ((data (with-temp-buffer
-                         (let ((coding-system-for-read 'utf-8-emacs-unix))
-                           (insert-file-contents file))
-                         (read (current-buffer))))
-                 (fetched (plist-get data :fetched))
-                 (models (plist-get data :models)))
-            (and (numberp fetched)
-                 (consp models)
-                 (< (- (float-time) fetched)
-                    benedict-provider-vercel--catalog-ttl)
-                 data))
-        (error nil)))))
+      (let ((data (condition-case nil
+                      (with-temp-buffer
+                        (let ((coding-system-for-read 'utf-8-emacs-unix))
+                          (insert-file-contents file))
+                        ;; The reader can call custom hash tests when decoding tables.
+                        ;; Catalog snapshots need records, but never hash tables.
+                        (let ((read-circle t)
+                              (read-symbol-shorthands '(("hash-table" . "benedict-cache-invalid"))))
+                          (condition-case nil (read (current-buffer)) (error nil))))
+                    (file-error nil))))
+        (if (and (benedict-provider-vercel--plist-p data)
+                 (benedict-provider-vercel--finite-rate-p (plist-get data :fetched))
+                 (proper-list-p (plist-get data :models)))
+            (when-let* ((models
+                         (benedict-provider-vercel--usable-models
+                          (plist-get data :models)
+                          (lambda (model) (or (benedict-provider-vercel--model-problem model) model))
+                          'cached)))
+              (list :fetched (plist-get data :fetched) :models models))
+          (benedict-log-warn "Vercel catalog: ignored invalid cache snapshot; refreshing")
+          nil)))))
 
 (defun benedict-provider-vercel--write-cache (models)
-  "Write MODELS to the cache file as a `read'-able s-expression."
-  (let ((file (benedict-provider-vercel--cache-file)))
-    (ignore-errors
-      (make-directory (file-name-directory file) t))
-    (condition-case nil
-        (with-temp-buffer
-          (let ((coding-system-for-write 'utf-8-emacs-unix)
-                (print-length nil)
-                (print-level nil)
-                (print-circle t))
-            (prin1 (list :fetched (float-time) :models models)
-                   (current-buffer))
-          (write-region (buffer-string) nil file nil 'silent)))
-      (error nil))))
+  "Publish MODELS as a complete cache snapshot; ignore filesystem failures."
+  (let* ((file (benedict-provider-vercel--cache-file))
+         (directory (file-name-directory file))
+         temporary)
+    (unwind-protect
+        (condition-case nil
+            (progn
+              (make-directory directory t)
+              (setq temporary (make-temp-file (expand-file-name ".vercel-models-" directory)))
+              (with-temp-buffer
+                (let ((coding-system-for-write 'utf-8-emacs-unix)
+                      (print-length nil)
+                      (print-level nil)
+                      (print-circle t))
+                  (prin1 (list :fetched (float-time) :models models) (current-buffer))
+                  (write-region (point-min) (point-max) temporary nil 'silent)))
+              (rename-file temporary file t)
+              (setq temporary nil))
+          (file-error nil))
+      (when temporary
+        (condition-case nil (delete-file temporary) (file-error nil))))))
 
 ;;;; Fetching
 
 (defun benedict-provider-vercel--fetch-catalog ()
-  "Fetch and parse the gateway catalog, returning a list of models or nil."
-  (let ((result (benedict-http-request-sync
-                 (concat benedict-provider-vercel--base-url "/models")
-                 :method "GET"
-                 :timeout benedict-provider-vercel--catalog-timeout)))
-    (if (plist-member result :error)
-        nil
-      (benedict-provider-vercel--parse-catalog
-       (plist-get result :body)))))
-
-;;;; The catalog function
+  "Fetch usable gateway models without resolving credentials."
+  (let* ((result (benedict-http-request-sync
+                  (concat benedict-provider-vercel--base-url "/models")
+                  :method "GET"
+                  :timeout benedict-provider-vercel--catalog-timeout))
+         (status (plist-get result :status)))
+    (if (and (not (plist-member result :error))
+             (integerp status) (<= 200 status) (< status 300))
+        (benedict-provider-vercel--parse-catalog (plist-get result :body))
+      (benedict-log-warn "Vercel catalog: refresh request failed; using available fallback")
+      nil)))
 
 (defun benedict-provider-vercel--catalog (&optional force)
-  "Return the gateway model catalog, refreshing the cache when stale or FORCE.
-
-The cache is consulted first; on a miss, a blocking fetch is attempted;
-on failure, a stale cache is preferred over the hardcoded fallback, which
-is the last resort.  This ordering is why a warm cache makes the system
-work offline — `benedict-model-resolve' calls this, and it is the one
-synchronous path in an otherwise async system."
-  (or (and (not force)
-           (plist-get (benedict-provider-vercel--read-cache) :models))
-      (let ((models (benedict-provider-vercel--fetch-catalog)))
-        (cond
-         (models
-          (benedict-provider-vercel--write-cache models)
-          models)
-         ((and (not force)
-               (plist-get (benedict-provider-vercel--read-cache) :models)))
-         (t benedict-provider-vercel--fallback-models)))))
+  "Return usable gateway models, trying a fetch first if FORCE is non-nil.
+Normally a fresh cache avoids a fetch.  If refresh fails or yields no usable
+rows, return valid cached models (even when stale), then built-in models."
+  (let* ((snapshot (benedict-provider-vercel--read-cache))
+         (cached (plist-get snapshot :models))
+         (age (and cached (- (float-time) (plist-get snapshot :fetched)))))
+    (if (and (not force) age (<= 0 age) (< age benedict-provider-vercel--catalog-ttl))
+        cached
+      (if-let* ((models (benedict-provider-vercel--fetch-catalog)))
+          (progn (benedict-provider-vercel--write-cache models) models)
+        (or cached benedict-provider-vercel--fallback-models)))))
 
 ;;;; Parsing the catalog
 
 (defun benedict-provider-vercel--parse-catalog (body)
-  "Parse the /v1/models response BODY into a list of `benedict-model' records.
-Returns nil when BODY is missing or unparseable."
-  (when (and body (stringp body))
-    (let ((json (condition-case nil
-                    (json-parse-string body
-                                       :object-type 'plist
-                                       :null-object nil
-                                       :false-object nil)
-                  (error nil))))
-      (when json
-        (delq nil
-              (mapcar #'benedict-provider-vercel--parse-model
-                      (append (plist-get json :data) nil)))))))
+  "Return the usable language models decoded from BODY."
+  (let* ((json (and (stringp body)
+                    (condition-case nil
+                        (json-parse-string body :object-type 'hash-table
+                                           :null-object nil :false-object :false)
+                      (json-error nil))))
+         (rows (and (hash-table-p json) (gethash "data" json))))
+    (if (vectorp rows)
+        (benedict-provider-vercel--usable-models
+         rows #'benedict-provider-vercel--parse-model 'response)
+      (benedict-log-warn "Vercel catalog: ignored invalid models response; using available fallback")
+      nil)))
 
 (defun benedict-provider-vercel--parse-model (entry)
-  "Parse one catalog ENTRY into a `benedict-model', or nil to skip.
-
-Non-`language' models (embeddings, rerankers) are filtered out: the
-Responses API addresses language models, and resolving a model the API
-cannot serve produces a confusing 404 rather than a useful conversation."
-  (when (equal (plist-get entry :type) "language")
-    (let ((tags (append (plist-get entry :tags) nil))
-          (modalities (plist-get entry :modalities)))
-      (benedict-model-create
-       :id (plist-get entry :id)
-       :name (plist-get entry :name)
-       :provider 'vercel-ai-gateway
-       :api 'openai-responses
-       :context-window (plist-get entry :context_window)
-       :max-tokens (plist-get entry :max_tokens)
-       :reasoning-p (and (member "reasoning" tags) t)
-       :input-modalities
-       (mapcar #'intern (append (plist-get modalities :input) nil))
-       :cost (benedict-provider-vercel--parse-cost
-              (plist-get entry :pricing))
-       ;; The gateway catalog has no request-control capability field.  Its
-       ;; Responses endpoint documents these controls for OpenAI GPT-5 family
-       ;; models, so advertise them only for that concrete family.
-       :compat (when (string-prefix-p "openai/gpt-5" (plist-get entry :id))
-                 '(:reasoning-controls (minimal low medium high)
-                   :output-controls (low medium high)))))))
+  "Decode ENTRY to a model, nil for non-language, or a fixed rejection reason."
+  (let ((type (and (hash-table-p entry) (gethash "type" entry))))
+    (cond
+     ((not (and (stringp type) (not (string-blank-p type)))) 'invalid-record)
+     ((not (equal type "language")) nil)
+     (t
+      (let* ((id (gethash "id" entry))
+             (tags (gethash "tags" entry))
+             (modalities (gethash "modalities" entry))
+             (input (and (hash-table-p modalities) (gethash "input" modalities)))
+             (cost (benedict-provider-vercel--parse-cost (gethash "pricing" entry))))
+        (cond
+         ((not (or (null tags) (and (vectorp tags) (seq-every-p #'stringp tags))))
+          'invalid-tags)
+         ((not (and (or (null modalities) (hash-table-p modalities))
+                    (or (null input)
+                        (and (vectorp input)
+                             (seq-every-p (lambda (kind)
+                                            (assoc kind benedict-provider-vercel--modalities))
+                                          input))))) 'invalid-modalities)
+         ((eq cost 'invalid-pricing) cost)
+         (t
+          (let ((model (benedict-model-create
+                        :id id :name (gethash "name" entry)
+                        :provider 'vercel-ai-gateway :api 'openai-responses
+                        :context-window (gethash "context_window" entry)
+                        :max-tokens (gethash "max_tokens" entry)
+                        :reasoning-p (and tags (seq-contains-p tags "reasoning") t)
+                        :input-modalities
+                        (seq-map (lambda (kind)
+                                   (cdr (assoc kind benedict-provider-vercel--modalities)))
+                                 input)
+                        :cost cost
+                        :compat (when (and (stringp id) (string-prefix-p "openai/gpt-5" id))
+                                  '(:reasoning-controls (minimal low medium high)
+                                    :output-controls (low medium high))))))
+            (or (benedict-provider-vercel--model-problem model) model)))))))))
 
 (defun benedict-provider-vercel--parse-cost (pricing)
-  "Parse PRICING (per-token strings) into per-million rates.
-
-The gateway reports rates as per-token strings like \"0.00000013\"; model
-records carry per-million rates.  Multiplying by 1e6 at parse time means
-nothing downstream has to know which unit it is holding.  Missing rates are
-omitted rather than defaulted to zero — a missing `output' rate is not the
-same claim as a free model.  See SPEC-001 7.6."
-  (when pricing
-    (let ((input (benedict-provider-vercel--per-million
-                  (plist-get pricing :input)))
-          (output (benedict-provider-vercel--per-million
-                   (plist-get pricing :output)))
-          (cache-read (benedict-provider-vercel--per-million
-                       (plist-get pricing :input_cache_read)))
-          (cache-write (benedict-provider-vercel--per-million
-                        (plist-get pricing :input_cache_write))))
-      (append (when input (list :input input))
-              (when output (list :output output))
-              (when cache-read (list :cache-read cache-read))
-              (when cache-write (list :cache-write cache-write))))))
-
-(defun benedict-provider-vercel--per-million (string)
-  "Return STRING (a per-token rate) as a per-million number, or nil."
-  (when (stringp string)
-    (* (string-to-number string) 1000000)))
+  "Convert known PRICING fields from per token to per million.
+Return `invalid-pricing' if a declared rate cannot be represented."
+  (cond
+   ((null pricing) nil)
+   ((not (hash-table-p pricing)) 'invalid-pricing)
+   (t
+    (catch 'invalid-pricing
+      (let (cost)
+        (dolist (field benedict-provider-vercel--price-fields cost)
+          (when-let* ((raw (gethash (car field) pricing)))
+            (let ((rate (and (stringp raw)
+                             (string-match-p
+                              "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\(?:[eE][+-]?[0-9]+\\)?\\'" raw)
+                             (* (string-to-number raw) 1000000.0))))
+              (unless (benedict-provider-vercel--finite-rate-p rate)
+                (throw 'invalid-pricing 'invalid-pricing))
+              (setq cost (nconc cost (list (cdr field) rate)))))))))))
 
 ;;;; Registration
 
