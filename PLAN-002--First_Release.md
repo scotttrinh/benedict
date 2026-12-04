@@ -1,6 +1,6 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phase 0 verified; phases 1–8 remain open.
+**Status:** Phases 0 and 1 verified; phases 2–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
@@ -123,6 +123,15 @@ show the reply; phase 4 must test and fix that separately.
 `test/benedict-provider-vercel-test.el`. A bad row does not hide the favorite. The
 favorites test makes zero unmocked catalog calls. The switched model and its origin
 agree on the following turn.
+
+**Verified input:** Clean `05aa0c3`, Nix Emacs 31.1. The focused command
+`nix run --offline .#test -- test/benedict-models-test.el test/benedict-provider-vercel-test.el`
+passed 42/42, exit 0. The same suites passed with runtime network access denied.
+`nix run --offline .#test -- test/benedict-packaging-test.el test/benedict-boundaries-test.el`
+passed 8/8, and `nix run --offline .#lint` passed; both exited 0. Tests cover a bad
+row alongside a favorite, isolated cold and stale caches, missing provider and key,
+and a switch followed by resume and a matching request origin in a second Emacs.
+Retry display and cancellation remain part of phase 4.
 
 ### 2. Contain errors after asynchronous dispatch resumes (R3)
 
