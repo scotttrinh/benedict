@@ -1,6 +1,6 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phases 0 and 1 verified; phases 2–8 remain open.
+**Status:** Phases 0–2 verified; phases 3–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
@@ -149,6 +149,13 @@ Retry display and cancellation remain part of phase 4.
 `test/benedict-core-abort-test.el`. The owned failure records one condition and one run
 end, executes no tool, and returns to idle. A stale callback changes nothing. The next
 run completes.
+
+**Verified input:** Clean `8b45d73`, Nix Emacs 31.1. The focused command
+`nix run --offline .#test -- test/benedict-core-dispatch-test.el test/benedict-core-abort-test.el`
+passed 46/46, exit 0. The additional boundary, core, provider, fake-provider, and
+approval suites passed 95/95, exit 0. All seven suites passed with runtime network
+access denied; `nix run --offline .#lint` passed, exit 0. The tests cover synchronous
+and resumed failure, duplicate continuations, replacement runs, and a fresh submission.
 
 ### 3. Give the transcript log one writer (R4)
 
