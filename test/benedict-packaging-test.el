@@ -13,7 +13,7 @@
   (with-temp-buffer
     (let* ((process-environment
             (seq-remove (lambda (entry)
-                          (string-prefix-p "EMACSLOADPATH=" entry))
+                          (string-match-p "\\`EMACS\\(?:NATIVE\\)?LOADPATH=" entry))
                         process-environment))
            (status (apply #'call-process
                           (expand-file-name invocation-name invocation-directory)
@@ -60,20 +60,63 @@
                                          (version-to-list (cadr requirement))))
                                  (plist-get (cdr spec) :requires)))))))))
 
+(defun benedict-packaging-test--installed-child (root form)
+  "Evaluate FORM in a fresh child using the temporary directories under ROOT."
+  (let ((process-environment (copy-sequence process-environment))
+        (default-directory (expand-file-name "project/" root))
+        (fixture (expand-file-name "benedict-installed-artifacts.el" root)))
+    (make-directory default-directory t)
+    (dolist (setting '(("HOME" . "home") ("XDG_CONFIG_HOME" . "config")
+                       ("XDG_CACHE_HOME" . "cache") ("XDG_DATA_HOME" . "data")
+                       ("XDG_STATE_HOME" . "state")))
+      (let ((directory (expand-file-name (cdr setting) root)))
+        (make-directory directory t)
+        (setenv (car setting) directory)))
+    (setenv "AI_GATEWAY_API_KEY" nil)
+    (copy-file (expand-file-name "test/fixtures/benedict-installed-artifacts.el"
+                                 benedict-test-root)
+               fixture t)
+    (let ((result (benedict-packaging-test--emacs "-l" fixture "--eval" (prin1-to-string form))))
+      (benedict-packaging-test--should-succeed result)
+      (dolist (line (split-string (cdr result) "\n" t))
+        (when (string-prefix-p "Installed artifact " line)
+          (message "%s" line))))))
+
 (ert-deftest benedict-packaging-kernel-tar-installs-alone ()
   "The actual benedict artifact installs and loads with no sibling package."
-  (let ((output (make-temp-file "benedict-artifacts-" t))
-        (user-dir (make-temp-file "benedict-package-user-" t)))
+  (let ((root (make-temp-file "benedict-installed-kernel-" t)))
     (unwind-protect
-        (let ((artifact (benedict-package-build (car benedict-packages) output)))
-          (benedict-packaging-test--should-succeed
-           (benedict-packaging-test--emacs
-            "--eval"
-            (format
-             "(progn (require 'package) (setq package-user-dir %S package-check-signature nil) (package-install-file %S) (require 'benedict-core) (let ((session (benedict-session-create :id \"artifact\"))) (unless (and (equal (benedict-session-id session) \"artifact\") (null (benedict-session-path session))) (kill-emacs 3))) (unless (and (null (locate-library \"benedict-http\")) (null (locate-library \"benedict-chat\"))) (kill-emacs 2)))"
-             user-dir artifact))))
-      (delete-directory output t)
-      (delete-directory user-dir t))))
+        (let ((artifact (benedict-package-build (benedict-packaging-test--spec 'benedict)
+                                                (expand-file-name "tarballs" root))))
+          (benedict-packaging-test--installed-child
+           root `(benedict-installed-artifacts-kernel ,artifact)))
+      (delete-directory root t))))
+
+(ert-deftest benedict-packaging-installed-distro-uses-explicit-provider ()
+  "A fresh installation opens and resumes a project chat with an opted-in provider."
+  (let* ((root (make-temp-file "benedict-installed-distro-" t))
+         (vui-source (expand-file-name "vui" root))
+         (output (expand-file-name "tarballs" root))
+         (distro (benedict-packaging-test--spec 'benedict-distro))
+         (fake (benedict-packaging-test--spec 'benedict-fake)))
+    (unwind-protect
+        (progn
+          (make-directory vui-source)
+          ;; Nix supplies VUI as site Lisp, not as a package.el descriptor.
+          (dolist (library '("vui.el" "vui-components.el"))
+            (let ((file (locate-library library t)))
+              (should file)
+              (copy-file file (expand-file-name library vui-source))))
+          (let ((artifacts
+                 (mapcar (lambda (spec) (benedict-package-build spec output))
+                         (append (benedict-packaging-test--dependency-closure distro)
+                                 (list fake)))))
+            (benedict-packaging-test--installed-child
+             root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
+          (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-start))
+          (benedict-packaging-test--installed-child
+           root `(benedict-installed-artifacts-resume ',treesit-extra-load-path)))
+      (delete-directory root t))))
 
 (defun benedict-packaging-test--artifact-check (spec)
   "Return the form a clean child Emacs evaluates for artifact SPEC."
