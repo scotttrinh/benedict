@@ -48,36 +48,49 @@ Each immediate child directory is a skill and must contain `SKILL.md'."
   (source nil :documentation "Origin symbol, either `project' or `user'.")
   (directory nil :documentation "Canonical absolute skill directory.")
   (file nil :documentation "Canonical absolute `SKILL.md' path.")
-  (identity nil :documentation "SHA-256 identity of the complete instruction text.")
+  (identity nil :documentation "SHA-256 identity of the literal `SKILL.md' bytes.")
   (body nil :documentation "Complete instruction text, populated only when loaded."))
 
 (defconst benedict-skills--state-key :benedict-skills
   "Session property holding skill discovery and selection state.")
 
+(defun benedict-skills--read-literal-bytes (file)
+  "Return FILE's literal bytes or signal `benedict-skills-error'."
+  (condition-case error
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally file)
+        (buffer-string))
+    (file-error
+     (signal 'benedict-skills-error
+             (list "Cannot read skill instructions" file
+                   (error-message-string error))))))
+
+(defun benedict-skills--read-snapshot (file)
+  "Return decoded text and literal-byte identity from one FILE snapshot.
+
+The result is (TEXT . IDENTITY).  FILE is opened exactly once."
+  (let* ((bytes (benedict-skills--read-literal-bytes file))
+         (coding (or (detect-coding-string bytes t) 'utf-8))
+         (text (decode-coding-string bytes coding)))
+    (cons (substring-no-properties text) (secure-hash 'sha256 bytes))))
+
 (defun benedict-skills--read-text (file)
-  "Return FILE contents without text properties."
+  "Return FILE contents decoded by Emacs, or signal `benedict-skills-error'."
   (condition-case error
       (with-temp-buffer
         (insert-file-contents file)
         (buffer-substring-no-properties (point-min) (point-max)))
     (file-error
      (signal 'benedict-skills-error
-             (list "Cannot read skill instructions" file
+             (list "Cannot read skill resource" file
                    (error-message-string error))))))
 
 (defun benedict-skills--literal-identity (file)
   "Return SHA-256 identity of FILE's literal bytes.
 
 Signal `benedict-skills-error' when FILE cannot be read."
-  (condition-case error
-      (with-temp-buffer
-        (set-buffer-multibyte nil)
-        (insert-file-contents-literally file)
-        (secure-hash 'sha256 (buffer-string)))
-    (file-error
-     (signal 'benedict-skills-error
-             (list "Cannot identify skill instructions" file
-                   (error-message-string error))))))
+  (secure-hash 'sha256 (benedict-skills--read-literal-bytes file)))
 
 (defun benedict-skills--read-front-matter (file)
   "Return FILE's YAML front matter without consuming body bytes.
@@ -269,8 +282,9 @@ may explicitly select `project' or `user', including a shadowed user skill.
 Signal `benedict-skills-unknown' when the requested definition is unavailable."
   (let* ((state (benedict-skills--state session))
          (skill (benedict-skills--find session name source))
-         (text (benedict-skills--read-text (benedict-skill-file skill)))
-         (identity (benedict-skills--literal-identity (benedict-skill-file skill)))
+         (snapshot (benedict-skills--read-snapshot (benedict-skill-file skill)))
+         (text (car snapshot))
+         (identity (cdr snapshot))
          (prior (seq-find (lambda (origin) (equal name (plist-get origin :name)))
                           (benedict-skills--selected-from-history session))))
     (setf (benedict-skill-body skill) text)

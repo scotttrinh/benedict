@@ -76,7 +76,7 @@
           body-read)
       (benedict-session-put session :benedict-project-root root)
       (benedict-session-put session :benedict-skills-user-directory user)
-      (cl-letf (((symbol-function 'benedict-skills--read-text)
+      (cl-letf (((symbol-function 'benedict-skills--read-snapshot)
                  (lambda (_file) (setq body-read t) (error "body read"))))
         (should (equal (plist-get (car (benedict-skills-list session)) :name)
                        "lazy"))
@@ -167,7 +167,7 @@
                                           (benedict-entry-meta-get entry
                                                                    :benedict-skill))
                                         (benedict-session-path encoded-session))))))))
-                (cl-letf (((symbol-function 'benedict-skills--read-text)
+                (cl-letf (((symbol-function 'benedict-skills--read-snapshot)
                            (lambda (_file) (signal 'file-error '("unreadable")))))
                   (let* ((unreadable-resume (benedict-workspace-resume id))
                          (unreadable-session
@@ -212,7 +212,7 @@
           (should (string-match-p "RESTORED"
                                   (benedict-skill-body
                                    (car (benedict-skills-selected session))))))
-        (cl-letf (((symbol-function 'benedict-skills--read-text)
+        (cl-letf (((symbol-function 'benedict-skills--read-snapshot)
                    (lambda (_file) (signal 'file-error '("unreadable")))))
           (let ((request (prepare)))
             (should-not (benedict-skills-selected session))
@@ -221,6 +221,65 @@
         (should (= (length (benedict-skills-selected session)) 0))
         (prepare)
         (should (= (length (benedict-skills-selected session)) 1))))))
+
+(ert-deftest benedict-skills-load-body-and-identity-share-one-snapshot ()
+  "A rewrite after the one read cannot mix old body with new identity."
+  (benedict-skills-test--with-directories (root user)
+    (let* ((old "---\ndescription: coherent\n---\nOLD")
+           (new "---\ndescription: coherent\n---\nNEW")
+           (directory (benedict-skills-test--write-skill
+                       user "coherent" "coherent" "OLD"))
+           (file (file-truename (expand-file-name "SKILL.md" directory)))
+           (session (benedict-skills-test--session root user))
+           (original (symbol-function 'insert-file-contents-literally))
+           (reads 0))
+      (cl-letf (((symbol-function 'insert-file-contents-literally)
+                 (lambda (path &optional visit beg end replace)
+                   (prog1 (funcall original path visit beg end replace)
+                     (when (and (equal path file) (null beg) (null end))
+                       (cl-incf reads)
+                       (write-region new nil file nil 'silent))))))
+        (let ((skill (benedict-skills-load session "coherent")))
+          (should (= reads 1))
+          (should (equal (benedict-skill-body skill) old))
+          (should (equal (benedict-skill-identity skill)
+                         (secure-hash 'sha256 old)))))
+      (let ((skill (benedict-skills-load session "coherent")))
+        (should (equal (benedict-skill-body skill) new))
+        (should (equal (benedict-skill-identity skill)
+                       (secure-hash 'sha256 new)))))))
+
+(ert-deftest benedict-skills-load-decoded-instructions-without-text-properties ()
+  "Decoding a non-UTF-8 skill does not attach charset properties to the body."
+  (benedict-skills-test--with-directories (root user)
+    (let ((coding-system-for-write 'iso-2022-jp)
+          (session (benedict-skills-test--session root user)))
+      (benedict-skills-test--write-skill user "japanese" "instructions" "日本")
+      (let ((body (benedict-skill-body (benedict-skills-load session "japanese"))))
+        (should (equal-including-properties
+                 body "---\ndescription: instructions\n---\n日本"))))))
+
+(ert-deftest benedict-skills-resource-tool-decodes-utf-16-with-bom ()
+  "The resource tool uses normal Emacs file decoding for a UTF-16 resource."
+  (benedict-test-with-clean-registries
+    (benedict-skills-test--with-directories (root user)
+      (let* ((directory (benedict-skills-test--write-skill
+                         user "encoded" "read encoded data" "BODY"))
+             (resource (expand-file-name "data.txt" directory))
+             (session (benedict-skills-test--session root user))
+             (benedict-current-session session)
+             result)
+        (let ((coding-system-for-write 'utf-16le-with-signature))
+          (write-region "日本" nil resource nil 'silent))
+        (benedict-skills-load session "encoded")
+        (benedict-tool-execute
+         (benedict-invocation-create
+          :name 'read-skill-resource :tool (benedict-tool-get 'read-skill-resource)
+          :arguments (list :name "encoded" :relative "data.txt"
+                           :path (file-truename resource)))
+         (lambda (value) (setq result value)))
+        (should (equal-including-properties
+                 (plist-get (benedict-tool-result-value-meta result) :content) "日本"))))))
 
 (ert-deftest benedict-skills-resource-read-is-classified-for-terminal-approval ()
   "A user skill resource is reviewed as its exact outside-root path."

@@ -2133,8 +2133,9 @@ refreshes the catalog so a running session sees additions and repairs.
 Loading is explicit. It reads the complete `SKILL.md` as inert text and appends
 a context-flagged note carrying the name, source, canonical directory, and
 SHA-256 identity of the literal `SKILL.md` bytes. Instruction text is decoded
-separately and remains inert, so a byte-level rewrite that decodes identically is
-still a visible source change. Selected notes are filtered like project
+from that same single byte snapshot and remains inert, so body and identity
+cannot straddle a concurrent rewrite. A byte-level rewrite that decodes
+identically is still a visible source change. Selected notes are filtered like project
 instructions, so
 superseded versions stay in append-only history while only the current version
 enters provider context. This metadata is also the narrow seam through which a
