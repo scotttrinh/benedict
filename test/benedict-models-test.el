@@ -32,6 +32,123 @@
         (should (zerop credential-requests))
         (should (equal choices (list (cons "fake/b" b) (cons "fake/a" a))))))))
 
+(defun benedict-models-test--clear-providers ()
+  "Clear the provider registry inside a clean-registries fixture."
+  (dolist (provider (benedict-provider-list))
+    (benedict-provider-unregister (benedict-provider-id provider))))
+
+(ert-deftest benedict-models-catalog-keeps-first-usable-record-and-isolates-providers ()
+  "Malformed rows, collections, and expected callback failures do not hide choices."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--clear-providers)
+    (let* ((a (benedict-model-create :id "a" :provider 'fixture :api 'fixture-api))
+           (b (benedict-model-create :id "b" :provider 'fixture :api 'fixture-api))
+           (other (benedict-model-create :id "a" :provider 'other :api 'fixture-api))
+           (cyclic (list 'text))
+           (warnings nil)
+           (calls nil)
+           (benedict-log-level 'warn)
+           (benedict-log-echo-level nil))
+      (setcdr cyclic cyclic)
+      (benedict-defprovider fixture :api 'fixture-api
+        :models (lambda (force)
+                  (push (cons 'fixture force) calls)
+                  (list (benedict-model-create :id "b" :provider 'fixture :api 'fixture-api :max-tokens 0)
+                        b nil #s(benedict-model "sentinel-forged") a
+                        (benedict-model-create :id "b" :provider 'fixture :api 'fixture-api :max-tokens 42)
+                        (benedict-model-create :id "sentinel-owner" :provider 'other :api 'fixture-api)
+                        (benedict-model-create :id "sentinel-api" :provider 'fixture)
+                        (benedict-model-create :id "sentinel-provider" :api 'fixture-api)
+                        (benedict-model-create :id "" :provider 'fixture :api 'fixture-api)
+                        (benedict-model-create :id "sentinel-modalities" :provider 'fixture
+                                               :api 'fixture-api :input-modalities cyclic)
+                        (benedict-model-create :id "sentinel-compat" :provider 'fixture
+                                               :api 'fixture-api :compat '(:supports-tools . t))
+                        (benedict-model-create :id "sentinel-controls" :provider 'fixture
+                                               :api 'fixture-api :compat (list :reasoning-controls cyclic)))))
+      (benedict-defprovider nil :api 'fixture-api
+        :models (lambda (force)
+                  (push (cons 'missing-owner force) calls)
+                  (list (benedict-model-create :id "sentinel-other" :provider 'other :api 'fixture-api))))
+      (benedict-defprovider other :api 'fixture-api
+        :models (lambda (force) (push (cons 'other force) calls) (list other)))
+      (benedict-defprovider sentinel-broken :api 'fixture-api
+        :models (lambda (force) (push (cons 'broken force) calls) '(nil . "sentinel-tail")))
+      (benedict-defprovider sentinel-unavailable :api 'fixture-api
+        :models (lambda (force)
+                  (push (cons 'unavailable force) calls)
+                  (signal 'benedict-provider-error '("sentinel-auth"))))
+      (cl-letf (((symbol-function 'benedict-log-record)
+                 (lambda (_level text) (push text warnings))))
+        (should (equal (benedict-models-catalog t) (list a b other))))
+      (should (equal (nreverse calls)
+                     '((fixture . t) (missing-owner . t) (other . t) (broken . t) (unavailable . t))))
+      (let ((diagnostics (string-join warnings "\n")))
+        (dolist (reason '("invalid-max-tokens" "invalid-record" "duplicate-id" "invalid-owner"
+                          "invalid-api" "invalid-provider" "invalid-id" "invalid-modalities"
+                          "invalid-capabilities" "invalid-catalog" "provider-error"))
+          (should (string-search reason diagnostics)))
+        (should-not (string-search "sentinel" diagnostics))))))
+
+(ert-deftest benedict-models-catalog-rejects-nonlist-and-cyclic-collections ()
+  "Invalid collection shapes never enter row iteration."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--clear-providers)
+    (let ((cycle (list nil)))
+      (setcdr cycle cycle)
+      (dolist (rows (list [nil] cycle))
+        (benedict-defprovider fixture :api 'fixture-api :models (lambda (_force) rows))
+        (benedict-test-with-quiet-log
+          (should-not (benedict-models-catalog)))))))
+
+(ert-deftest benedict-models-catalog-propagates-programming-errors-and-quit ()
+  "Only the expected provider condition is recoverable."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--clear-providers)
+    (benedict-defprovider fixture :api 'fixture-api
+      :models (lambda (_force) (signal 'arith-error '("fixture defect"))))
+    (should-error (benedict-models-catalog) :type 'arith-error)
+    (benedict-defprovider fixture :api 'fixture-api
+      :models (lambda (_force) (signal 'quit nil)))
+    (should (eq 'interrupted
+                (condition-case nil (benedict-models-catalog) (quit 'interrupted))))
+    (let ((model (benedict-model-create :id "ok" :provider 'fixture :api 'fixture-api)))
+      (benedict-defprovider fixture :api 'fixture-api :models (lambda (_force) (list model)))
+      (cl-letf (((symbol-function 'benedict-models--model-problem)
+                 (lambda (&rest _) (signal 'benedict-provider-error '("fixture validation defect")))))
+        (should-error (benedict-models-catalog) :type 'benedict-provider-error)))))
+
+(ert-deftest benedict-models-read-reports-distinct-empty-states-before-prompting ()
+  "No configured provider and no usable choices have separate remedies."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--clear-providers)
+    (let ((prompts 0))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _) (cl-incf prompts) "")))
+        (let ((none (should-error (benedict-models-read) :type 'user-error)))
+          (should (string-search "benedict-vercel" (error-message-string none))))
+        (benedict-defprovider fixture :api 'fixture-api :models (lambda (_force) nil))
+        (let ((empty (should-error (benedict-models-read) :type 'user-error)))
+          (should (string-search "No usable" (error-message-string empty)))
+          (should (string-search "refresh" (error-message-string empty)))))
+      (should (zerop prompts)))))
+
+(ert-deftest benedict-models-read-uses-exactly-one-catalog-callback ()
+  "Return the selected table object or a user error without a second lookup."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--clear-providers)
+    (let ((calls 0)
+          (model (benedict-model-create :id "available" :provider 'fixture :api 'fixture-api)))
+      (benedict-defprovider fixture :api 'fixture-api
+        :models (lambda (_force) (cl-incf calls) (list model)))
+      (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "fixture/available")))
+        (should (eq (benedict-models-read) model)))
+      (should (= calls 1))
+      (setq calls 0)
+      (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "fixture/injected")))
+        (should-error (benedict-models-read) :type 'user-error))
+      (should (= calls 1)))))
+
 (ert-deftest benedict-models-switch-is-idle-visible-and-cancels-retry ()
   "A switch is an idle durable transcript operation and invalidates retry."
   (benedict-test-with-clean-registries
@@ -331,6 +448,137 @@
                                               :model)
                                    "dogfood-b"))))))
           (delete-directory root t))))))
+
+(ert-deftest benedict-models-invalid-switch-does-not-mutate-session ()
+  "Invalid direct model objects and spoofed durable names fail before mutation."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((old (benedict-test-model :id "old"))
+             (workspace (benedict-workspace-create :directory store-dir :model old))
+             (session (benedict-workspace-session workspace))
+             (head (benedict-session-head session))
+             (config (copy-tree (benedict-workspace-configuration workspace)))
+             (cancelled 0))
+        (benedict-defprovider fixture :api 'fixture-api
+          :models (lambda (_force)
+                    (list (benedict-model-create :id "spoofed" :provider 'fake :api 'fake))))
+        (cl-letf (((symbol-function 'benedict-retry-cancel)
+                   (lambda (_session) (cl-incf cancelled))))
+          (dolist (choice (list (benedict-model-create :id "sentinel-input" :provider 'fake)
+                                "fixture/spoofed"))
+            (let ((condition (should-error (benedict-models-switch session choice)
+                                          :type 'benedict-models-error)))
+              (should-not (string-search "sentinel-input" (error-message-string condition))))))
+        (should (zerop cancelled))
+        (should (eq old (benedict-session-model session)))
+        (should (eq head (benedict-session-head session)))
+        (should (equal config (benedict-workspace-configuration workspace)))))))
+
+(defmacro benedict-models-test--with-isolated-env (&rest body)
+  "Evaluate BODY with an isolated home, XDG paths, and no gateway key."
+  (declare (indent 0) (debug body))
+  `(benedict-test-with-temp-cache
+     (setenv "HOME" (xdg-cache-home))
+     (setenv "XDG_CONFIG_HOME" (expand-file-name "config" (xdg-cache-home)))
+     (setenv "XDG_DATA_HOME" (expand-file-name "data" (xdg-cache-home)))
+     (setenv "AI_GATEWAY_API_KEY" nil)
+     (let ((default-directory (file-name-as-directory (xdg-cache-home))))
+       ,@body)))
+
+(ert-deftest benedict-models-read-vercel-favorite-without-auth-until-submit ()
+  "Choose the real fixture candidate, then report the missing key on submit."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--with-isolated-env
+      (benedict-test-with-manual-defer
+        (benedict-provider-unregister 'fake)
+        (let* ((auth (symbol-function 'benedict-auth-resolve))
+               (benedict-auth-file (expand-file-name "missing.json" (getenv "XDG_CONFIG_HOME")))
+               (benedict-models-favorites '("vercel-ai-gateway/openai/gpt-5"))
+               (catalog-requests nil) (credential-requests nil) (stream-requests 0)
+               candidate)
+          (benedict-test-with-quiet-log
+            (cl-letf (((symbol-function 'benedict-http-request-sync)
+                       (lambda (url &rest args)
+                         (push (list url (plist-get args :method)) catalog-requests)
+                         '(:status 200 :body
+                           "{\"data\":[{\"type\":\"language\",\"id\":\"bad\",\"max_tokens\":0},
+                                     {\"type\":\"language\",\"id\":\"a\"},
+                                     {\"type\":\"language\",\"id\":\"openai/gpt-5\"}]}")))
+                      ((symbol-function 'benedict-auth-resolve)
+                       (lambda (provider callback)
+                         (push (benedict-provider-id provider) credential-requests)
+                         (funcall auth provider callback)))
+                      ((symbol-function 'benedict-http-stream)
+                       (lambda (&rest _)
+                         (cl-incf stream-requests)
+                         (error "Unexpected completion stream")))
+                      ((symbol-function 'completing-read)
+                       (lambda (_prompt table &rest _)
+                         (should (equal (mapcar #'car table)
+                                        '("vercel-ai-gateway/openai/gpt-5" "vercel-ai-gateway/a")))
+                         (setq candidate (cdar table))
+                         (caar table))))
+              (let ((model (benedict-models-read)))
+                (should (eq model candidate))
+                (should-not credential-requests)
+                (let ((session (benedict-session-create :model model)))
+                  (benedict-session-submit session "Use the chosen model")
+                  (benedict-test-drain)
+                  (let ((reply (car (last (benedict-session-path session)))))
+                    (should (eq (benedict-entry-role reply) 'assistant))
+                    (should (eq (benedict-entry-meta-get reply :stop-reason) 'error))
+                    (should (string-search "Set AI_GATEWAY_API_KEY"
+                                           (benedict-entry-meta-get reply :error-message))))))))
+          (should (equal catalog-requests '(("https://ai-gateway.vercel.sh/v1/models" "GET"))))
+          (should (equal credential-requests '(vercel-ai-gateway)))
+          (should (zerop stream-requests)))))))
+
+(defun benedict-models-test--resume-and-submit (store id)
+  "Resume ID from STORE in a fresh image and verify the dispatched origin."
+  (benedict-test-with-clean-registries
+    (benedict-provider-unregister 'vercel-ai-gateway)
+    (let* ((benedict-store-directory store)
+           (script (benedict-provider-fake-script '(((:text "Fresh resumed reply")))))
+           (model (benedict-provider-fake-model script :id "selected"))
+           (workspace (benedict-workspace-resume id))
+           (session (benedict-workspace-session workspace)))
+      (should-not (benedict-workspace-issues workspace))
+      (should (eq (benedict-session-model session) model))
+      (benedict-test-with-manual-defer
+        (benedict-session-submit session "Continue after restart")
+        (benedict-test-drain))
+      (let ((request (benedict-provider-fake-last-request script))
+            (reply (car (last (benedict-session-path session)))))
+        (should (= (length (benedict-provider-fake-requests script)) 1))
+        (should (equal (benedict-model-triple (plist-get request :model)) '(fake fake "selected")))
+        (should (equal (benedict-entry-origin reply) '(:provider fake :api fake :model "selected")))
+        (should (equal (benedict-entry-text reply) "Fresh resumed reply"))))))
+
+(ert-deftest benedict-models-selected-switch-drives-next-request-in-fresh-emacs ()
+  "The selected idle switch restores the full model identity in a second Emacs."
+  (benedict-test-with-clean-registries
+    (benedict-models-test--with-isolated-env
+      (benedict-provider-unregister 'vercel-ai-gateway)
+      (let* ((store (expand-file-name "store" (xdg-cache-home)))
+             (benedict-store-directory store)
+             (old (benedict-test-model :id "original"))
+             (new (benedict-test-model :id "selected"))
+             (workspace (benedict-workspace-create :directory (xdg-cache-home) :model old))
+             (session (benedict-workspace-session workspace))
+             (id (benedict-session-id session)))
+        (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "fake/selected")))
+          (should (eq new (benedict-models-switch session (benedict-models-read)))))
+        (benedict-store-close (benedict-store-for-session session) (benedict-session-head session))
+        (benedict-store-detach session)
+        (setenv "EMACSLOADPATH" nil)
+        (setenv "EMACSNATIVELOADPATH" nil)
+        (with-temp-buffer
+          (let ((exit (call-process
+                       (expand-file-name invocation-name invocation-directory)
+                       nil t nil "-Q" "--batch" "-L" (expand-file-name "test" benedict-test-root)
+                       "-l" (expand-file-name "test/benedict-models-test.el" benedict-test-root)
+                       "--eval" (prin1-to-string `(benedict-models-test--resume-and-submit ,store ,id)))))
+            (ert-info ((buffer-string)) (should (equal exit 0)))))))))
 
 (provide 'benedict-models-test)
 ;;; benedict-models-test.el ends here

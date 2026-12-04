@@ -17,6 +17,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
+(require 'benedict-log)
 (require 'benedict-message)
 (require 'benedict-provider)
 (require 'benedict-session)
@@ -44,46 +45,75 @@ Missing favorites remain configured but are omitted until available again."
   "Return MODEL's durable provider-prefixed name."
   (format "%s/%s" (benedict-model-provider model) (benedict-model-id model)))
 
-(defun benedict-models--validate-model (model)
-  "Return MODEL after validating selection-relevant catalog metadata."
-  (unless (and (benedict-model-p model)
-               (stringp (benedict-model-id model))
-               (not (string-empty-p (benedict-model-id model)))
-               (symbolp (benedict-model-provider model))
-               (symbolp (benedict-model-api model))
-               (or (null (benedict-model-context-window model))
-                   (and (integerp (benedict-model-context-window model))
-                        (> (benedict-model-context-window model) 0)))
-               (or (null (benedict-model-max-tokens model))
-                   (and (integerp (benedict-model-max-tokens model))
-                        (> (benedict-model-max-tokens model) 0)))
-               (let ((modalities (benedict-model-input-modalities model)))
-                 (and (proper-list-p modalities)
-                      (seq-every-p #'symbolp modalities)))
-               (let ((compat (benedict-model-compat model)))
-                 (and (proper-list-p compat)
-                      (cl-evenp (length compat))
-                      (or (not (plist-member compat :supports-tools))
-                          (memq (plist-get compat :supports-tools) '(nil t)))
-                      (seq-every-p
-                       (lambda (key)
-                         (let ((values (plist-get compat key)))
-                           (or (null values)
-                               (and (proper-list-p values)
-                                    (seq-every-p #'symbolp values)))))
-                       '(:reasoning-controls :output-controls)))))
-    (signal 'benedict-models-error (list "Invalid model catalog record" model)))
-  model)
+(defconst benedict-models--record-size (length (benedict-model-create))
+  "Size of a complete `benedict-model' record in this Emacs image.")
+
+(defun benedict-models--valid-compat-p (compat)
+  "Return non-nil when COMPAT has usable selection flags."
+  (let ((size (proper-list-p compat)))
+    (and size (cl-evenp size)
+         (cl-loop for (key value) on compat by #'cddr
+                  always (and (keywordp key)
+                              (pcase key
+                                (:supports-tools (memq value '(nil t)))
+                                ((or :reasoning-controls :output-controls)
+                                 (and (proper-list-p value)
+                                      (seq-every-p #'symbolp value)))
+                                (_ t)))))))
+
+(cl-defun benedict-models--model-problem (model &optional (expected-provider nil check-owner))
+  "Return a fixed reason for rejecting MODEL, or nil if it is usable.
+When EXPECTED-PROVIDER is supplied, require that MODEL belongs to it."
+  (cond
+   ((not (and (benedict-model-p model)
+              (= (length model) benedict-models--record-size))) 'invalid-record)
+   ((let ((id (benedict-model-id model)))
+      (not (and (stringp id) (not (string-blank-p id))
+                (equal-including-properties id (substring-no-properties id))))) 'invalid-id)
+   ((let ((provider (benedict-model-provider model)))
+      (not (and provider (symbolp provider)
+                (let ((name (symbol-name provider)))
+                  (and (not (string-blank-p name)) (not (string-search "/" name))
+                       (eq provider (intern-soft name)))))))
+    'invalid-provider)
+   ((and check-owner (not (eq expected-provider (benedict-model-provider model))))
+    'invalid-owner)
+   ((let ((api (benedict-model-api model)))
+      (not (and api (symbolp api) (not (string-blank-p (symbol-name api)))))) 'invalid-api)
+   ((let ((window (benedict-model-context-window model)))
+      (not (or (null window) (and (integerp window) (> window 0))))) 'invalid-context)
+   ((let ((limit (benedict-model-max-tokens model)))
+      (not (or (null limit) (and (integerp limit) (> limit 0))))) 'invalid-max-tokens)
+   ((let ((modalities (benedict-model-input-modalities model)))
+      (not (and (proper-list-p modalities) (seq-every-p #'symbolp modalities)))) 'invalid-modalities)
+   ((not (benedict-models--valid-compat-p (benedict-model-compat model))) 'invalid-capabilities)))
 
 (defun benedict-models-catalog (&optional force)
-  "Return every registered provider model, sorted by durable name.
-
-When FORCE is non-nil, ask each provider to refresh its catalog.  Signal
-`benedict-models-error' for malformed capability or context metadata."
-  (let (models)
+  "Return usable registered provider models, sorted by durable name.
+When FORCE is non-nil, ask each provider to refresh.  Skip malformed results,
+keeping the first usable record per provider and model id.  A callback
+signaling `benedict-provider-error' does not discard other providers' models."
+  (let (models rejected)
     (dolist (provider (benedict-provider-list))
-      (dolist (model (benedict-provider-models provider force))
-        (push (benedict-models--validate-model model) models)))
+      (let ((owner (benedict-provider-id provider))
+            (rows (condition-case nil
+                      (benedict-provider-models provider force)
+                    (benedict-provider-error
+                     (cl-incf (alist-get 'provider-error rejected 0))
+                     nil))))
+        (if (not (proper-list-p rows))
+            (cl-incf (alist-get 'invalid-catalog rejected 0))
+          (let ((seen (make-hash-table :test #'equal)))
+            (dolist (model rows)
+              (let ((problem (or (benedict-models--model-problem model owner)
+                                 (and (gethash (benedict-model-id model) seen) 'duplicate-id))))
+                (if problem
+                    (cl-incf (alist-get problem rejected 0))
+                  (puthash (benedict-model-id model) t seen)
+                  (push model models))))))))
+    (dolist (entry rejected)
+      (benedict-log-warn "Benedict model catalog: ignored %d item(s): %s"
+        (cdr entry) (car entry)))
     (sort models (lambda (a b) (string< (benedict-models-spec a)
                                         (benedict-models-spec b))))))
 
@@ -101,12 +131,18 @@ FORCE has the meaning documented by `benedict-models-catalog'."
                     (if (= ar br) (string< (car a) (car b)) (< ar br)))))))
 
 (defun benedict-models-read (&optional prompt initial force)
-  "Read and return a model using catalog completion.
+  "Read and return an offered model using catalog completion.
 PROMPT defaults to \"Model: \".  INITIAL is a provider-prefixed default.
-When FORCE is non-nil, refresh provider catalogs first."
-  (let* ((table (benedict-models-completion-table force))
-         (choice (completing-read (or prompt "Model: ") table nil t nil nil initial)))
-    (or (cdr (assoc choice table)) (benedict-model-resolve choice))))
+When FORCE is non-nil, refresh provider catalogs first.  Signal `user-error'
+if there are no providers, no usable models, or no offered choice was selected."
+  (unless (benedict-provider-list)
+    (user-error "No Benedict provider is registered.  Install and require benedict-vercel, or load another provider"))
+  (let ((table (benedict-models-completion-table force)))
+    (unless table
+      (user-error "No usable Benedict models.  Try a catalog refresh or check your provider configuration"))
+    (let ((choice (completing-read (or prompt "Model: ") table nil t nil nil initial)))
+      (or (cdr (assoc choice table))
+          (user-error "Choose one of the available Benedict models")))))
 
 (defun benedict-models-current (session)
   "Return SESSION's current model and most recent usage as a plist."
@@ -116,9 +152,14 @@ When FORCE is non-nil, refresh provider catalogs first."
     (list :model model :spec (and model (benedict-models-spec model))
           :usage (and entry (benedict-entry-meta-get entry :usage)))))
 
-(defun benedict-models--validate-selection (session model)
-  "Return MODEL when its declared capabilities can serve SESSION."
-  (benedict-models--validate-model model)
+(defun benedict-models--validate-selection (session model spec)
+  "Return MODEL if valid for SESSION and consistent with string SPEC.
+Signal `benedict-models-error' for invalid metadata or identity, or
+`benedict-models-incompatible' for unsupported capabilities."
+  (when-let* ((problem (or (benedict-models--model-problem model)
+                           (and (stringp spec) (not (equal spec (benedict-models-spec model)))
+                                'invalid-owner))))
+    (signal 'benedict-models-error (list (format "Invalid model selection: %s" problem))))
   (when (and (benedict-session-tool-selection session)
              (eq (benedict-model-compat-get model :supports-tools 'unknown) nil))
     (signal 'benedict-models-incompatible
@@ -147,13 +188,14 @@ When FORCE is non-nil, refresh provider catalogs first."
 MODEL is a model record or provider-prefixed name.  Cancels a pending automatic
 retry before changing the selection.  Appends a non-context transcript note so
 the switch remains visible after restart.  Signal `user-error' when SESSION is
-active and `benedict-models-incompatible' for unsupported capabilities."
+active, `benedict-models-error' for invalid metadata or identity, and
+`benedict-models-incompatible' for unsupported capabilities."
   (unless (and (eq (benedict-session-state session) 'idle)
                (null (benedict-session-run session)))
     (user-error "Cannot switch models while the Benedict session is active"))
   (let* ((epoch (benedict-session-terminal-epoch session))
          (resolved (benedict-models--validate-selection
-                    session (benedict-model-resolve model)))
+                    session (benedict-model-resolve model) model))
          (old (benedict-session-model session))
          (config (benedict-models--workspace-config session resolved))
          (switch (list :from (and old (benedict-models-spec old))
