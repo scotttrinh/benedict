@@ -1,6 +1,6 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Proposed. No phase below is signed off.
+**Status:** Phase 0 verified; phases 1–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
@@ -37,8 +37,8 @@ It does not establish the clean `package.el` distro/provider controls or the ins
 coding workflow. The declared Emacs 29.1 floor for the kernel, headless frontend,
 providers, and other packages is unverified. `nix run .#live` and the installed live
 coding run were not performed;
-both require explicit separate permission and may incur provider charges. Phase 0
-remains open.
+both require explicit separate permission and may incur provider charges. Phase 0 was
+verified later, as recorded below.
 
 ### Historical review at `663509f`
 
@@ -96,6 +96,14 @@ installed-workflow test as each step starts passing.
 **Exit:** The installed controls pass from a clean candidate. Record the exact input SHA
 for subsequent phases. Neither a green source suite nor the preparatory commits alone
 close this phase.
+
+**Verified input:** Clean `d560cc27580adc8f43dbb8b5ecabc7a982f8df24`, Nix Emacs 31.1;
+`packages/benedict-packages.el` SHA-256
+`b78677c3ee18592e4b9923e5cfe0be43ecfe1141e7f23581a6e59dfbc81b606f`.
+`nix run --offline .#test -- test/benedict-packaging-test.el` passed 4/4, exit 0;
+`nix run --offline .#lint` passed, exit 0. The tests print installed library paths and
+check a second Emacs can resume the stored chat. The initial live chat still fails to
+show the reply; phase 4 must test and fix that separately.
 
 ### 1. Isolate the catalog and fix model selection (R2)
 
