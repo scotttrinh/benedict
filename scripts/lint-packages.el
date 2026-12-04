@@ -1,11 +1,8 @@
 ;;; lint-packages.el --- Lint Benedict artifacts in package context  -*- lexical-binding: t; -*-
 
-;;; Commentary:
-;; Root Eask covers aggregate checkdoc.  This checks each source file against
-;; the main file and dependency header of the artifact that actually ships it.
-
 ;;; Code:
 
+(require 'checkdoc)
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
@@ -26,7 +23,7 @@
         (error "No main source file for %s" name))))
 
 (defun benedict-package-lint-batch ()
-  "Lint every manifest source file in its package context, then exit."
+  "Run checkdoc and package-lint for manifest sources, then exit."
   (package-initialize)
   (dolist (spec benedict-packages)
     (push (list (car spec)
@@ -70,6 +67,13 @@
                 (insert-file-contents file)
                 (setq buffer-file-name file)
                 (emacs-lisp-mode)
+                (let ((checkdoc-autofix-flag nil)
+                      (checkdoc--batch-flag t)
+                      (checkdoc-diagnostic-buffer "*warn*")
+                      (checkdoc-pending-errors nil))
+                  (checkdoc-current-buffer t)
+                  (when checkdoc-pending-errors
+                    (setq success nil)))
                 (dolist (issue (package-lint-buffer))
                   (setq success nil)
                   (message "%s:%d:%d: %s: %s"

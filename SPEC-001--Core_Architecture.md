@@ -2538,12 +2538,21 @@ Ship as separate packages once the shape settles:
 | `benedict-openai-responses` | reusable OpenAI Responses adapter | `benedict-api` |
 | `benedict-vercel` | Vercel service catalog | `benedict-openai-responses` |
 | `benedict-eval`, `-retry`, `-store`, `-recovery` | one first-party extension each | declared lower packages only |
-| `benedict-ui`, `benedict-headless` | independently installable frontends | `benedict` plus their declared UI/policy dependencies |
-| `benedict-distro` | dependency aggregation for first-party extensions/UI | the packages above |
+| `benedict-ui` | interactive chat frontend | Emacs 31.1, `vui` 1.3.0, declared policy packages |
+| `benedict-headless` | independently installable headless frontend | Emacs 29.1 and declared policy packages |
+| `benedict-distro` | dependency aggregation for first-party extensions/UI | Emacs 31.1 and the packages above |
 
 A user who wants the kernel and nothing else installs `benedict`. The default
 experience is `benedict-distro`. Provider packages are independent, which is the
 whole point of §7.1 — a fifth provider never touches the core.
+
+The chat UI uses Emacs's built-in `markdown-ts-mode`. Highlighting requires the
+`markdown` and `markdown-inline` Tree-sitter grammars. Nix supplies both; outside
+Nix, install them explicitly with `M-x markdown-ts-mode-install-parsers`. Without
+both, chat displays plain text and does not attempt a download. Completed text
+blocks are parsed independently; streaming deltas and transcript chrome are not
+passed to the parser. Fenced code retains Markdown styling but not embedded
+language syntax highlighting: model output must not invoke an Emacs mode.
 
 `curl` is a *system* dependency, not a `Package-Requires` entry — package.el has
 no vocabulary for one. `benedict-http` must therefore fail with a message naming

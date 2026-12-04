@@ -4,6 +4,7 @@
 
 (require 'ert)
 (require 'test-helper)
+(require 'treesit)
 (require 'benedict-packages)
 (load (expand-file-name "scripts/build-packages.el" benedict-test-root) nil t)
 
@@ -74,6 +75,26 @@
       (delete-directory output t)
       (delete-directory user-dir t))))
 
+(defun benedict-packaging-test--artifact-check (spec)
+  "Return the form a clean child Emacs evaluates for artifact SPEC."
+  (let ((load-feature `(require ',(plist-get (cdr spec) :feature))))
+    (if (not (eq (car spec) 'benedict-ui))
+        load-feature
+      `(progn
+         ,load-feature
+         (setq treesit-extra-load-path ',treesit-extra-load-path)
+         (let ((session (benedict-session-create)))
+           (benedict-session-append
+            session (benedict-entry-create :role 'assistant :content "**styled**"))
+           (with-current-buffer (benedict-chat-for-session session)
+             (goto-char (point-min))
+             (unless (and (search-forward "styled" nil t)
+                          (memq 'markdown-ts-bold
+                                (ensure-list
+                                 (get-text-property (match-beginning 0) 'face)))
+                          (not (featurep 'markdown-mode)))
+               (error "Installed UI did not render Markdown"))))))))
+
 (ert-deftest benedict-packaging-artifacts-load-from-declared-files ()
   "Every first-party feature loads from staged artifact contents only."
   (let ((output (make-temp-file "benedict-artifacts-" t))
@@ -96,24 +117,18 @@
                 (setq arguments
                       (append arguments
                               (list "-L" (cdr (assq (car dependency) directories))))))
-              ;; Add external libraries only when they occur in the declared
-              ;; transitive dependency closure.
-              (dolist (library '(vui markdown-mode))
-                (when (seq-some
-                       (lambda (dependency)
-                         (assq library (plist-get (cdr dependency) :requires)))
-                       closure)
-                  (when-let ((file (locate-library (symbol-name library))))
-                    (setq arguments
-                          (append arguments
-                                  (list "-L" (file-name-directory file)))))))
-              (setq arguments
-                    (append arguments
-                            (list "--eval"
-                                  (format "(require '%s)"
-                                          (plist-get (cdr spec) :feature)))))
+              (when (seq-some (lambda (dependency)
+                                (assq 'vui (plist-get (cdr dependency) :requires)))
+                              closure)
+                (when-let* ((file (locate-library "vui")))
+                  (setq arguments
+                        (append arguments (list "-L" (file-name-directory file))))))
               (benedict-packaging-test--should-succeed
-               (apply #'benedict-packaging-test--emacs arguments)))))
+               (apply #'benedict-packaging-test--emacs
+                      (append arguments
+                              (list "--eval" (prin1-to-string
+                                              (benedict-packaging-test--artifact-check
+                                               spec)))))))))
       (delete-directory output t)
       (delete-directory unpacked t))))
 

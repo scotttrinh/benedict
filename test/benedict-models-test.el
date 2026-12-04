@@ -8,8 +8,9 @@
 (require 'benedict-distro)
 
 (ert-deftest benedict-models-completion-orders-available-favorites-first ()
-  "Completion uses all catalogs and promotes only available favorites."
+  "Completion promotes only available favorites across registered catalogs."
   (benedict-test-with-clean-registries
+    (benedict-provider-unregister 'vercel-ai-gateway)
     (let* ((a (benedict-provider-fake-model
                (benedict-provider-fake-script nil) :id "a"))
            (b (benedict-provider-fake-model

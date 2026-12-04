@@ -22,9 +22,11 @@
 
 ;;; Code:
 
+(require 'autorevert)
 (require 'ert)
 (require 'test-helper)
 (require 'vui)
+(require 'treesit)
 
 (defmacro benedict-chat-test--installed (&rest body)
   "Run BODY with the chat renderer subscribed, unsubscribing afterwards."
@@ -57,19 +59,6 @@
     :handler (lambda (invocation)
                (benedict-tool-result
                 :content (benedict-tool-arg invocation :text))))))
-
-(defun benedict-chat-test--fontify (buffer)
-  "Fontify BUFFER the way redisplay would.  Return BUFFER.
-
-`font-lock-mode' turns itself straight back off when `noninteractive',
-which is every run of this suite, so it is forced on here.  Nothing else
-is batch-specific: `jit-lock-fontify-now' is exactly what redisplay calls
-on meeting text whose `fontified' property is nil, and calling it over
-the whole buffer is the same one-chunk request a first display makes."
-  (with-current-buffer buffer
-    (let ((noninteractive nil)) (font-lock-mode 1))
-    (jit-lock-fontify-now (point-min) (point-max)))
-  buffer)
 
 (defun benedict-chat-test--faces-on (buffer string)
   "Return the `face' property where STRING first occurs in BUFFER, or nil."
@@ -310,23 +299,19 @@ this asserts on a row's content specifically."
 ;;;; Markdown fontification
 
 (ert-deftest benedict-chat-fontifies-markdown-and-leaves-the-chrome-alone ()
-  "Markdown reaches the prose and stops at the role header.
-
-Both halves are the regression.  A transcript BEGINS with chrome, so a
-gate that can only keep the one run containing the start of font-lock's
-region throws the whole chunk away and the buffer comes out entirely
-unstyled -- which is what a `font-lock-extend-region-functions' member
-can express and why the gate is a region function instead."
+  "Markdown reaches distinct prose blocks and stops at the role header."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
         (benedict-chat-test--with-buffer
-            (benedict-test-session '(((:text "a **bold** word"))))
+            (benedict-test-session '(((:text "a **bold** word")
+                                      (:text "a [link](https://example.org)"))))
           (benedict-session-submit session "Hi")
           (benedict-test-drain)
-          (benedict-chat-test--fontify buffer)
-          (should (equal '(markdown-bold-face)
-                         (benedict-chat-test--faces-on buffer "bold")))
+          (should (memq 'markdown-ts-bold
+                        (ensure-list (benedict-chat-test--faces-on buffer "bold"))))
+          (should (memq 'markdown-ts-link
+                        (ensure-list (benedict-chat-test--faces-on buffer "link"))))
           (should (eq 'benedict-chat-assistant
                       (benedict-chat-test--faces-on buffer "assistant"))))))))
 
@@ -354,22 +339,13 @@ style the rest of the message as code until its partner turned up."
                      (let ((text (benedict-chat-test--text buffer)))
                        (and (string-match-p "\\*\\*bo" text)
                             (not (string-match-p "bold" text)))))))
-          (benedict-chat-test--fontify buffer)
           (should-not (benedict-chat-test--faces-on buffer "**bo"))
           (benedict-test-drain)
-          (benedict-chat-test--fontify buffer)
-          (should (equal '(markdown-bold-face)
-                         (benedict-chat-test--faces-on buffer "bold"))))))))
+          (should (memq 'markdown-ts-bold
+                        (ensure-list (benedict-chat-test--faces-on buffer "bold")))))))))
 
 (ert-deftest benedict-chat-fontifies-a-fence-reassembled-from-deltas ()
-  "A fenced block whose delimiters arrived in pieces is still code.
-
-`vui' writes with `inhibit-modification-hooks' bound, so nothing tells
-`syntax-propertize' that the text is new and its high-water mark can
-already sit past it.  Without the flush in
-`benedict-chat--fontify-region' the closed block keeps the syntax
-properties of the half-written text it replaced, and the fence is never
-recognized."
+  "A fenced block whose delimiters arrived in pieces is still code."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
@@ -378,24 +354,74 @@ recognized."
              '(((:type :start)
                 (:type :block-start :index 0 :block-type text)
                 (:type :block-delta :index 0 :delta "```eli")
-                (:type :block-delta :index 0 :delta "sp\n(+ 1 2)\n``")
+                (:type :block-delta :index 0 :delta "sp\n(message \"fenced\")\n``")
                 (:type :block-delta :index 0 :delta "`\n")
                 (:type :block-end :index 0)
                 (:type :done :reason stop))))
           (benedict-session-submit session "Hi")
-          ;; Fontify as the deltas land, so the pass at the end is working
-          ;; against stale syntax properties rather than a clean buffer.
           (should (benedict-test-run-until
                    (lambda ()
-                     (benedict-chat-test--fontify buffer)
-                     (string-match-p "(\\+ 1 2)"
+                     (string-match-p "(message"
                                      (benedict-chat-test--text buffer)))))
           (benedict-test-drain)
-          (benedict-chat-test--fontify buffer)
-          (should (memq 'markdown-code-face
-                        (benedict-chat-test--faces-on buffer "(+ 1 2)")))
-          (should (memq 'markdown-language-keyword-face
-                        (benedict-chat-test--faces-on buffer "elisp"))))))))
+          (should (memq 'markdown-ts-delimiter
+                        (ensure-list (benedict-chat-test--faces-on buffer "```elisp"))))
+          (should (memq 'markdown-ts-code-block
+                        (ensure-list (benedict-chat-test--faces-on buffer "(message"))))
+          (should-not (memq 'font-lock-string-face
+                            (ensure-list (benedict-chat-test--faces-on buffer "fenced"))))
+          (should (memq 'markdown-ts-language-keyword
+                        (ensure-list (benedict-chat-test--faces-on buffer "elisp")))))))))
+
+(ert-deftest benedict-chat-does-not-invoke-modes-named-by-fences ()
+  "Fenced model output cannot run an Emacs mode or change global mode state."
+  (let ((markdown-ts-fontify-code-blocks-natively t)
+        (auto-save-visited-mode nil)
+        (global-auto-revert-mode t)
+        calls)
+    (cl-letf (((symbol-function 'auto-save-visited-mode)
+               (lambda (&rest _) (push 'auto-save-visited-mode calls)))
+              ((symbol-function 'global-auto-revert-mode)
+               (lambda (&rest _) (push 'global-auto-revert-mode calls)))
+              ((symbol-function 'emacs-lisp-mode)
+               (lambda (&rest _) (push 'emacs-lisp-mode calls))))
+      (benedict-test-with-clean-registries
+        (benedict-chat-test--installed
+          (benedict-test-with-manual-defer
+            (benedict-chat-test--with-buffer
+                (benedict-test-session
+                 `(((:text ,(concat "```auto-save-visited\nfirst fence\n```\n\n"
+                                    "```global-auto-revert\nsecond fence\n```\n\n"
+                                    "```elisp\nthird fence\n```\n")))))
+              (benedict-session-submit session "Hi")
+              (benedict-test-drain)
+              (dolist (body '("first fence" "second fence" "third fence"))
+                (should (memq 'markdown-ts-code-block
+                              (ensure-list (benedict-chat-test--faces-on buffer body)))))
+              (should-not calls)
+              (should-not auto-save-visited-mode)
+              (should global-auto-revert-mode))))))))
+
+(ert-deftest benedict-chat-keeps-markdown-readable-without-the-inline-parser ()
+  "Missing grammars leave plain text and never launch a grammar installer."
+  (let ((original (symbol-function 'treesit-language-available-p))
+        (treesit-auto-install-grammar 'always))
+    (cl-letf (((symbol-function 'treesit-language-available-p)
+               (lambda (language &optional detail)
+                 (unless (eq language 'markdown-inline)
+                   (funcall original language detail))))
+              ((symbol-function 'treesit-install-language-grammar)
+               (lambda (&rest _) (ert-fail "Chat tried to install a parser"))))
+      (benedict-test-with-clean-registries
+        (benedict-chat-test--installed
+          (benedict-test-with-manual-defer
+            (benedict-chat-test--with-buffer
+                (benedict-test-session '(((:text "a **plain** word"))))
+              (benedict-session-submit session "Hi")
+              (benedict-test-drain)
+              (should (string-search "a **plain** word"
+                                     (benedict-chat-test--text buffer)))
+              (should-not (benedict-chat-test--faces-on buffer "plain")))))))))
 
 ;;;; Installation is idempotent
 

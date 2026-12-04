@@ -9,94 +9,74 @@
   outputs = { self, nixpkgs, flake-utils }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        easkOverlay = (final: prev: {
-          eask-cli = prev.eask-cli.overrideAttrs (old:
-            let
-              src' = prev.fetchFromGitHub {
-                owner = "scotttrinh";
-                repo = "eask-cli";
-                rev = "14d9da6d7751dd605f0d31e26e224fe0ef58c537";
-                hash = "sha256-ZA20pNiyw8hyGtYCUIRq2JmHMlnqAnhzzP3jPdALz8M=";
-              };
-              depsHash = "sha256-IIAG1ITEJ5Q0Ox0tZp6dM5DvahtB1qUFH54UUyOzjg4=";
-            in {
-            version = "0.11.8-fix-elsa-format-string";
-            src = src';
-            npmDepsHash = depsHash;
-            npmDeps = prev.fetchNpmDeps {
-              src = src';
-              hash = depsHash;
-            };
-          });
-        });
-
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ easkOverlay ];
+        pkgs = import nixpkgs { inherit system; };
+        grammars = epkgs: epkgs.treesit-grammars.with-grammars (p: [
+          p.tree-sitter-markdown
+          p.tree-sitter-markdown-inline
+        ]);
+        vui = epkgs: epkgs.trivialBuild {
+          pname = "vui";
+          version = "1.3.0";
+          src = pkgs.fetchFromGitHub {
+            owner = "d12frosted";
+            repo = "vui.el";
+            rev = "9101db52a29c4276b45f85e63924008f0e41c39c"; # v1.3.0
+            hash = "sha256-SyCE3Bo0TC6aU2NxUzl9DmpA+QQXnRwpSJdw6Wu6lvY=";
+          };
         };
+        emacs = (pkgs.emacsPackagesFor pkgs.emacs).emacsWithPackages (p: [
+          (vui p)
+          (grammars p)
+          p.package-lint
+        ]);
 
-        emacs = pkgs.emacs;
-        eask = pkgs.eask-cli;
-
-        envExports = ''
-          export EASK_EMACS=${emacs}/bin/emacs
-          export EASK_NONINTERACTIVE=1
-        '';
-
-        runWithEask = name: script:
+        runBatch = name: script:
           pkgs.writeShellScript name ''
             set -euo pipefail
-            ${envExports}
+            unset EMACSLOADPATH EMACSNATIVELOADPATH
             ${script}
           '';
 
       in
       {
         devShells.default = pkgs.mkShell {
-          buildInputs = [
-            emacs
-            eask
-            pkgs.git
-          ];
-          shellHook = ''
-            export EASK_EMACS=${emacs}/bin/emacs
-            export EASK_NONINTERACTIVE=1
-          '';
+          packages = [ emacs pkgs.eask-cli pkgs.git ];
+          EASK_EMACS = "${emacs}/bin/emacs";
+          EASK_NONINTERACTIVE = "1";
         };
 
         apps.test = {
           type = "app";
-          program = toString (runWithEask "run-tests" ''
-            exec ${eask}/bin/eask test ert-runner "$@"
+          program = toString (runBatch "run-tests" ''
+            if (( $# == 0 )); then
+              set -- test/*-test.el
+            fi
+            args=()
+            for file in "$@"; do args+=(-l "$file"); done
+            exec ${emacs}/bin/emacs --batch -q -L test -L packages \
+              -l test/test-helper.el "''${args[@]}" -f ert-run-tests-batch-and-exit
           '');
         };
 
-        # Exercises a REAL provider, with real credentials, and spends real
-        # money.  Deliberately not a test: `nix run .#test' is offline and
-        # credential-free and stays that way (SPEC-001 12.5, D21).
+        # Exercises a real provider, with credentials and real costs. Not a test.
         apps.live = {
           type = "app";
-          program = toString (runWithEask "run-live" ''
-            exec ${eask}/bin/eask exec ${emacs}/bin/emacs --batch \
+          program = toString (runBatch "run-live" ''
+            exec ${emacs}/bin/emacs --batch -q \
+              -L core -L support -L api -L providers -L ext \
               -l scripts/live-smoke.el -f benedict-live-smoke "$@"
           '');
         };
 
         apps.lint = {
           type = "app";
-          program = toString (runWithEask "run-lint" ''
-            # Run both linters and report a combined status.  `set -e' would
-            # short-circuit on the first failure, and `exec' would replace the
-            # shell so the second never ran at all.
-            status=0
-            ${eask}/bin/eask lint checkdoc "$@" || status=1
-            ${eask}/bin/eask exec ${emacs}/bin/emacs --batch -L packages \
-              -l scripts/lint-packages.el -f benedict-package-lint-batch || status=1
-            exit $status
+          program = toString (runBatch "run-lint" ''
+            exec ${emacs}/bin/emacs --batch -q -L packages \
+              -l scripts/lint-packages.el -f benedict-package-lint-batch "$@"
           '');
         };
 
-        defaultApp = self.apps.${system}.test;
+        apps.default = self.apps.${system}.test;
       }
     );
 }

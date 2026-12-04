@@ -20,7 +20,7 @@
 ;;   entry-start   the streaming entry -> append its header, open no blocks yet
 ;;   entry-update  block INDEX -> `vui-stream-append-to' (O(delta)) for text,
 ;;                 `vui-stream-update' (O(block)) for a component row
-;;   entry-end     retag the text blocks as markdown body -- they are whole
+;;   entry-end     render the text blocks as Markdown -- they are whole
 ;;                 now, and only now -- then finalize every node of that
 ;;                 entry, releasing its markers
 ;;   head-change   a fork moved head -> rebuild the transcript wholesale
@@ -372,17 +372,10 @@ exactly the text to append and appending it costs O(DELTA)."
   nil)
 
 (defun benedict-chat--settle-text-blocks (entry table)
-  "Rewrite ENTRY's streamed text nodes in TABLE as finished markdown body.
+  "Replace ENTRY's streamed text nodes in TABLE with formatted Markdown.
 
-MUTATES the buffer.  Text arrives untagged so that markdown fontification
-never sees half a construct; this is the pass that tags each closed block
-and hands it to font-lock, and there is exactly one of them per block.
-
-Rewriting through `vui-stream-update' rather than retagging the text in
-place keeps this on `vui-stream''s published API -- a node's bounds are
-its own business -- and gets the invalidation for free: freshly inserted
-text carries no `fontified' property, which is precisely the state that
-asks jit-lock for a pass."
+Mutate the chat buffer through `vui-stream-update'.  Text is inserted
+plain while streaming, then fontified once when the entry ends."
   (let ((blocks (benedict-entry-content entry)))
     (maphash
      (lambda (index node)
@@ -526,8 +519,7 @@ kernel queues it as steering -- so one binding covers both cases."
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
   (setq-local benedict-chat--approval-prompts (make-hash-table :test #'equal))
-  (add-hook 'kill-buffer-hook #'benedict-chat--on-kill nil t)
-  (benedict-chat-setup-markdown-fontification))
+  (add-hook 'kill-buffer-hook #'benedict-chat--on-kill nil t))
 
 (defun benedict-chat--on-kill ()
   "Detach this chat's session before its buffer becomes invisible."

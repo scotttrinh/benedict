@@ -19,17 +19,15 @@
 ;;
 ;; Usage:
 ;;
-;;   emacs -Q -l scripts/dev-init.el -f benedict-demo    ; offline, spends nothing
-;;   emacs -Q -l scripts/dev-init.el -f benedict         ; live, spends money
+;;   nix develop -c emacs -q -l scripts/dev-init.el -f benedict-demo    ; offline, spends nothing
+;;   nix develop -c emacs -q -l scripts/dev-init.el -f benedict         ; live, spends money
 ;;
-;; `-Q' is deliberate.  The eval-elisp tool evaluates arbitrary forms in the
-;; running image, so the agent can redefine anything the image has loaded.  A
-;; throwaway image bounds that to this file; a personal configuration does not.
+;; `-q' skips the personal init but keeps Nix's site setup for grammars.
+;; The eval-elisp tool evaluates arbitrary forms in the running image, so a
+;; throwaway image avoids exposing definitions from a personal configuration.
 ;;
-;; Nothing is copied and nothing is compiled.  The two frontend dependencies
-;; come from wherever they already are: vui from the Eask sandbox, which is
-;; pinned to the v1.3.0 the Eask file requires, and markdown-mode from any
-;; package directory the machine already has one in.
+;; Outside Nix, use Emacs 31.1 or later, install vui 1.3.0, and use
+;; `markdown-ts-mode-install-parsers' to enable Markdown highlighting.
 
 ;;; Code:
 
@@ -79,11 +77,8 @@ with the Emacs version, so they are globbed rather than spelled out."
 (dolist (dir '("core" "support" "api" "providers" "ext" "ui"))
   (benedict-dev--add-load-path (expand-file-name dir benedict-dev-root)))
 
-(dolist (package '("vui" "markdown-mode"))
-  (unless (or (benedict-dev--find-package package)
-              (locate-library package))
-    (error "Cannot find %s.  Run `eask install-deps' in %s"
-           package benedict-dev-root)))
+(unless (or (locate-library "vui") (benedict-dev--find-package "vui"))
+  (error "Cannot find vui.  Run `eask install-deps' in %s" benedict-dev-root))
 
 (require 'benedict)
 (require 'benedict-session)

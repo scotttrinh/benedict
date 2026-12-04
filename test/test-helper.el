@@ -2,9 +2,6 @@
 
 ;;; Commentary:
 
-;; ert-runner loads this file before any test file, so it is the one place
-;; load-path and shared fixtures need to be set up.
-;;
 ;; The load-path setup duplicates Eask's `load-paths' directive on purpose: it
 ;; keeps
 ;;

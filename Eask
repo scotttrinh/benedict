@@ -15,7 +15,7 @@
 
 (load-paths "./core" "./support" "./api" "./providers" "./ext" "./ui" "./distro" "./packages")
 
-(depends-on "emacs" "29.1")
+(depends-on "emacs" "31.1")
 
 ;; vui is pinned to a tag rather than tracked on MELPA.  The pre-reset frontend
 ;; carried `fboundp' cascades against a moving vui API, and 1.3.0 itself renamed
@@ -26,8 +26,6 @@
 ;; Runtime dependencies of separately built artifacts are declared in
 ;; `packages/benedict-packages.el'.  This root Eask is the aggregate development
 ;; environment, so frontend libraries are development dependencies here.
-;; `eask test ert-runner' installs ert-runner itself, so it is not listed.
 (development
  (depends-on "package-lint")
- (depends-on "markdown-mode")
  (depends-on "vui" :vc '(vui :url "https://github.com/d12frosted/vui.el") "v1.3.0"))

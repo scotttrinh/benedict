@@ -237,9 +237,10 @@ after restart. No budget or summary policy lives in `core/`.
 - From a clean candidate run `nix run .#test` and `nix run .#lint`. Build the tarballs
   with
   `emacs -Q --batch -L packages -l scripts/build-packages.el -f benedict-package-build-all dist`.
-  Exercise the documented install with the claimed Emacs 29.1 floor as well as the
-  pinned development Emacs. If the floor cannot be verified, resolve the support claim
-  before publishing.
+  Exercise the documented chat and distro install on the pinned Emacs 31.1, and
+  verify the kernel and headless artifacts separately on their claimed Emacs 29.1
+  floor. If either floor cannot be verified, resolve the support claim before
+  publishing.
 - With explicit permission and a disposable project, run `nix run .#live` as the wire
   smoke check. Separately follow the README in an interactive Emacs with a real gateway
   model. Reproduce the failing-test edit, inspect the approval, run the test, and

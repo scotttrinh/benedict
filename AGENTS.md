@@ -77,8 +77,9 @@ that leaves one dirty changes what the next test means.
   - Public functions: `module-name-...`; internal helpers: `module-name--...`.
   - Group functionality that changes together into logical modules with loose
     coupling between modules.
-- Target Emacs 29.1+. Note `nix run` uses a newer Emacs, so the 29.1 floor is
-  not actually exercised — check `Package-Requires` claims by hand.
+- Keep the kernel and headless packages compatible with Emacs 29.1+. The chat
+  UI, distro, and development shell require Emacs 31.1+ for `markdown-ts-mode`.
+  The Nix suite uses Emacs 31.1 and does not exercise the 29.1 floor.
 - Autoloads & load order
   - Interactive commands that live outside `core/benedict.el` must be
     autoloaded from it.
