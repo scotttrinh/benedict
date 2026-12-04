@@ -8,18 +8,29 @@
 (require 'benedict-distro)
 
 (ert-deftest benedict-models-completion-orders-available-favorites-first ()
-  "Completion promotes only available favorites across registered catalogs."
+  "Completion promotes available favorites without transport or credentials."
   (benedict-test-with-clean-registries
-    (benedict-provider-unregister 'vercel-ai-gateway)
-    (let* ((a (benedict-provider-fake-model
-               (benedict-provider-fake-script nil) :id "a"))
-           (b (benedict-provider-fake-model
-               (benedict-provider-fake-script nil) :id "b"))
-           (benedict-models-favorites '("fake/b" "missing/nope")))
-      (should (equal (seq-take (mapcar #'car (benedict-models-completion-table)) 2)
-                     '("fake/b" "fake/a")))
-      (should (eq (cdr (car (benedict-models-completion-table))) b))
-      (should (memq a (benedict-models-catalog))))))
+    (benedict-test-with-temp-cache
+      (benedict-provider-unregister 'vercel-ai-gateway)
+      (let* ((catalog-requests 0)
+             (credential-requests 0)
+             (a (benedict-test-model :id "a"))
+             (b (benedict-test-model :id "b"))
+             (benedict-models-favorites '("fake/b" "missing/nope"))
+             (choices
+              (cl-letf (((symbol-function 'benedict-http-request-sync)
+                         (lambda (&rest _)
+                           (cl-incf catalog-requests)
+                           (list :error "fixture transport failed" :reason 'process)))
+                        ((symbol-function 'benedict-auth-resolve)
+                         (lambda (_provider callback)
+                           (cl-incf credential-requests)
+                           (funcall callback nil (list :error "fixture credential unavailable"
+                                                       :reason 'missing)))))
+                (benedict-models-completion-table))))
+        (should (zerop catalog-requests))
+        (should (zerop credential-requests))
+        (should (equal choices (list (cons "fake/b" b) (cons "fake/a" a))))))))
 
 (ert-deftest benedict-models-switch-is-idle-visible-and-cancels-retry ()
   "A switch is an idle durable transcript operation and invalidates retry."

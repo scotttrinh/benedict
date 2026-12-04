@@ -37,29 +37,32 @@
        ,@body)))
 
 (defmacro benedict-provider-vercel-test--with-failed-fetch (&rest body)
-  "Evaluate BODY with the catalog fetch always failing."
+  "Evaluate BODY expecting one catalog request with a failed fixture response."
   (declare (indent 0) (debug body))
-  `(benedict-test-with-quiet-log
-     (cl-letf (((symbol-function 'benedict-http-request-sync)
-                (lambda (&rest _) (list :error "network down" :reason 'process))))
-       ,@body)))
-
-(defmacro benedict-provider-vercel-test--with-temp-cache (&rest body)
-  "Evaluate BODY with the catalog cache redirected to a temp directory."
-  (declare (indent 0))
-  `(let ((dir (make-temp-file "benedict-vercel-cache-" t)))
-     (unwind-protect
-         (cl-letf (((symbol-function 'xdg-cache-home)
-                    (lambda () dir)))
-           ,@body)
-       (delete-directory dir t))))
+  (let ((catalog-requests (make-symbol "catalog-requests"))
+        (credential-requests (make-symbol "credential-requests")))
+    `(let ((,catalog-requests nil)
+           (,credential-requests 0))
+       (benedict-test-with-quiet-log
+         (cl-letf (((symbol-function 'benedict-http-request-sync)
+                    (lambda (url &rest options)
+                      (push (list url (plist-get options :method)) ,catalog-requests)
+                      (list :error "fixture transport failed" :reason 'process)))
+                   ((symbol-function 'benedict-auth-resolve)
+                    (lambda (_provider callback)
+                      (cl-incf ,credential-requests)
+                      (funcall callback nil (list :error "fixture credential unavailable"
+                                                  :reason 'missing)))))
+           ,@body))
+       (should (zerop ,credential-requests))
+       (should (equal ,catalog-requests '(("https://ai-gateway.vercel.sh/v1/models" "GET")))))))
 
 ;;;; Parsing the catalog
 
 (ert-deftest benedict-provider-vercel-parses-language-models-from-the-catalog ()
   "The catalog parser returns language models with their metadata."
   (benedict-provider-vercel-test--with-fixture-catalog
-    (benedict-provider-vercel-test--with-temp-cache
+    (benedict-test-with-temp-cache
       (let ((models (benedict-provider-vercel--catalog t)))
         (should (>= (length models) 4))
         (dolist (model models)
@@ -69,7 +72,7 @@
 (ert-deftest benedict-provider-vercel-filters-out-non-language-models ()
   "An embedding model in the catalog is not returned (SPEC-001 7.6)."
   (benedict-provider-vercel-test--with-fixture-catalog
-    (benedict-provider-vercel-test--with-temp-cache
+    (benedict-test-with-temp-cache
       (let ((models (benedict-provider-vercel--catalog t)))
         (should-not (seq-find
                      (lambda (m)
@@ -79,7 +82,7 @@
 (ert-deftest benedict-provider-vercel-sets-reasoning-p-from-tags ()
   "The `reasoning' tag sets `reasoning-p'."
   (benedict-provider-vercel-test--with-fixture-catalog
-    (benedict-provider-vercel-test--with-temp-cache
+    (benedict-test-with-temp-cache
       (let ((deepseek (seq-find
                        (lambda (m)
                          (equal (benedict-model-id m)
@@ -91,7 +94,7 @@
 (ert-deftest benedict-provider-vercel-sets-input-modalities-from-catalog ()
   "The catalog's `modalities.input' becomes the model's `input-modalities'."
   (benedict-provider-vercel-test--with-fixture-catalog
-    (benedict-provider-vercel-test--with-temp-cache
+    (benedict-test-with-temp-cache
       (let ((gpt5 (seq-find
                     (lambda (m) (equal (benedict-model-id m) "openai/gpt-5"))
                     (benedict-provider-vercel--catalog t))))
@@ -104,7 +107,7 @@
   "Pricing strings are multiplied by 1e6 at parse time (SPEC-001 7.6).
 DeepSeek reports input \"0.00000013\" per token → 0.13 per million."
   (benedict-provider-vercel-test--with-fixture-catalog
-    (benedict-provider-vercel-test--with-temp-cache
+    (benedict-test-with-temp-cache
       (let ((deepseek (seq-find
                        (lambda (m)
                          (equal (benedict-model-id m)
@@ -123,7 +126,7 @@ DeepSeek reports input \"0.00000013\" per token → 0.13 per million."
 (ert-deftest benedict-provider-vercel-falls-back-when-fetch-fails ()
   "When the fetch fails, the hardcoded fallback list is returned."
   (benedict-provider-vercel-test--with-failed-fetch
-    (benedict-provider-vercel-test--with-temp-cache
+    (benedict-test-with-temp-cache
       (let ((models (benedict-provider-vercel--catalog t)))
         (should (equal models benedict-provider-vercel--fallback-models))))))
 
@@ -137,7 +140,7 @@ DeepSeek reports input \"0.00000013\" per token → 0.13 per million."
 
 (ert-deftest benedict-provider-vercel-caches-a-fetched-catalog ()
   "A fetched catalog is written to disk and read on the next call without fetching."
-  (benedict-provider-vercel-test--with-temp-cache
+  (benedict-test-with-temp-cache
     (let ((fetches 0))
       (cl-letf (((symbol-function 'benedict-http-request-sync)
                  (lambda (&rest _)
@@ -154,7 +157,7 @@ DeepSeek reports input \"0.00000013\" per token → 0.13 per million."
 
 (ert-deftest benedict-provider-vercel-does-not-fetch-when-cache-is-fresh ()
   "A fresh cache means no fetch on a normal (non-force) call."
-  (benedict-provider-vercel-test--with-temp-cache
+  (benedict-test-with-temp-cache
     (let ((fetches 0))
       (cl-letf (((symbol-function 'benedict-http-request-sync)
                  (lambda (&rest _)
@@ -173,11 +176,15 @@ DeepSeek reports input \"0.00000013\" per token → 0.13 per million."
   (should (benedict-provider-get 'vercel-ai-gateway)))
 
 (ert-deftest benedict-provider-vercel-resolves-a-model-from-the-fallback ()
-  "A fallback model resolves through `benedict-model-resolve'."
-  (let ((model (benedict-model-resolve
-                "vercel-ai-gateway/deepseek/deepseek-v4-flash-0731")))
-    (should (equal (benedict-model-id model)
-                   "deepseek/deepseek-v4-flash-0731"))))
+  "A failed catalog request on a cold cache still resolves a built-in model."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-temp-cache
+      (benedict-provider-vercel-test--with-failed-fetch
+        (let ((model (benedict-model-resolve
+                      "vercel-ai-gateway/deepseek/deepseek-v4-flash-0731")))
+          (should (equal (benedict-model-id model) "deepseek/deepseek-v4-flash-0731"))
+          (should (eq (benedict-model-provider model) 'vercel-ai-gateway))
+          (should (eq (benedict-model-api model) 'openai-responses)))))))
 
 (provide 'benedict-provider-vercel-test)
 

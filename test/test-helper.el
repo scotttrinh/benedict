@@ -101,6 +101,18 @@ See its README for what produced each file and how to re-capture it.")
 
 ;;;; Models without a session
 
+(defmacro benedict-test-with-temp-cache (&rest body)
+  "Evaluate BODY with an empty XDG cache, removed afterwards even on failure."
+  (declare (indent 0) (debug body))
+  (let ((cache (make-symbol "cache")))
+    `(let ((,cache (make-temp-file "benedict-test-cache-" t))
+           (process-environment (copy-sequence process-environment)))
+       (unwind-protect
+           (progn
+             (setenv "XDG_CACHE_HOME" ,cache)
+             ,@body)
+         (delete-directory ,cache t)))))
+
 ;; Lowering is pure data transformation, so its tests want a model record and
 ;; never a transport.  The fake provider is still the way to get one: it is the
 ;; only thing that can claim an arbitrary provider/api/model triple, which is
