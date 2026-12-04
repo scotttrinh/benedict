@@ -237,7 +237,8 @@ A function may:
   suspend           hold NEXT and call it later, from a callback
 
 A function suspends the run by retaining NEXT and calling it later.  NEXT must
-be called exactly once; until then, the run remains suspended.
+be called exactly once; until then, the run remains suspended.  An error in
+the chain stops the owning run, including when a retained NEXT resumes it.
 
 Return values are ignored -- the chain advances through NEXT.  The
 `benedict-current-session' binding identifies the session at every resumed
@@ -700,7 +701,7 @@ must return its input; there is no \"no opinion\" return here."
       (setq value (apply function value args))))
   value)
 
-(defun benedict-hook-dispatch (session invocation done &optional valid-p)
+(defun benedict-hook-dispatch (session invocation done &optional valid-p fail)
   "Run INVOCATION through SESSION's dispatch chain, then call DONE with it.
 
 Each `benedict-tool-dispatch-functions' member receives the current invocation
@@ -710,24 +711,35 @@ to another tool.  When VALID-P is non-nil, it is checked before every filter
 and continuation step; an invalidated operation makes all captured continuations
 no-ops, including those resumed after a replacement run.
 
+If a step signals an `error', call FAIL with the condition data, even after
+asynchronous resume.  FAIL must recheck ownership before acting, because a
+hook may invalidate its run before signaling.  With no FAIL, signal the
+original condition.
+
 This function rebinds `benedict-current-session' at each step so an asynchronous
 continuation receives the correct session.  Continuations remain valid only
 while VALID-P returns non-nil (or, when omitted, for the lifetime of the chain)."
   (let ((functions (benedict-session-hook-functions
                     session 'benedict-tool-dispatch-functions)))
-    (letrec ((step (lambda (remaining current)
-                     (when (or (null valid-p) (funcall valid-p))
-                       (let ((benedict-current-session session))
-                         (if (null remaining)
-                             (funcall done current)
-                           (let ((consumed nil))
-                             (funcall (car remaining) current
-                                      (lambda (next)
-                                        (when (and (not consumed)
-                                                   (or (null valid-p)
-                                                       (funcall valid-p)))
-                                          (setq consumed t)
-                                          (funcall step (cdr remaining) next)))))))))))
+    (letrec
+        ((step
+          (lambda (remaining current)
+            (when (or (null valid-p) (funcall valid-p))
+              (let ((benedict-current-session session))
+                (condition-case condition
+                    (if (null remaining)
+                        (funcall done current)
+                      (let ((consumed nil))
+                        (funcall (car remaining) current
+                                 (lambda (next)
+                                   (when (and (not consumed)
+                                              (or (null valid-p) (funcall valid-p)))
+                                     (setq consumed t)
+                                     (funcall step (cdr remaining) next))))))
+                  (error
+                   (if fail
+                       (funcall fail condition)
+                     (signal (car condition) (cdr condition))))))))))
       (funcall step functions invocation))))
 
 (defun benedict-hook-prepare (session request done fail &optional valid-p)

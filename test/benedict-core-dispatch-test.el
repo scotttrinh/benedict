@@ -450,6 +450,66 @@
           (should (equal (benedict-session-last-error session)
                          '(error "before NEXT"))))))))
 
+(ert-deftest benedict-core-dispatch-later-hook-error-ends-the-owning-run ()
+  "A later hook failure has the same terminal outcome with synchronous or held NEXT."
+  (dolist (suspend '(nil t))
+    (ert-info ((if suspend "resumed NEXT" "synchronous NEXT"))
+      (benedict-test-with-clean-registries
+        (benedict-test-with-manual-defer
+          (let (resume notifications (handler-runs 0) (later-hook-runs 0))
+            (benedict-deftool benedict-test-dispatch-error
+              :description "Must not execute after a failed dispatch." :parameters nil :sync t
+              :handler (lambda (_invocation)
+                         (cl-incf handler-runs)
+                         (benedict-tool-result :content "unexpected")))
+            (let ((session (benedict-test-session
+                            '(((:tool-call benedict-test-dispatch-error nil))
+                              ((:text "recovered")))
+                            :tools '(benedict-test-dispatch-error))))
+              (benedict-session-add-hook
+               session 'benedict-run-end-functions
+               (lambda (ended)
+                 (push (list (benedict-session-stop-reason ended)
+                             (benedict-session-last-error ended)) notifications)))
+              (benedict-session-add-hook
+               session 'benedict-tool-dispatch-functions
+               (lambda (invocation next)
+                 (if suspend
+                     (setq resume (lambda () (funcall next invocation)))
+                   (funcall next invocation)))
+               0)
+              (benedict-session-add-hook
+               session 'benedict-tool-dispatch-functions
+               (lambda (_invocation _next)
+                 (cl-incf later-hook-runs)
+                 (should (eq benedict-current-session session))
+                 (error "later dispatch hook failed"))
+               10)
+              (benedict-session-submit session "Call the tool")
+              (benedict-test-drain)
+              (when suspend
+                (should (eq (benedict-session-state session) 'tool-wait))
+                (should (zerop later-hook-runs))
+                (should-not notifications)
+                (funcall resume)
+                (funcall resume)
+                (benedict-test-drain))
+              (should (eq (benedict-session-state session) 'idle))
+              (should (eq (benedict-session-stop-reason session) 'error))
+              (should (equal (benedict-session-last-error session)
+                             '(error "later dispatch hook failed")))
+              (should (equal notifications '((error (error "later dispatch hook failed")))))
+              (should (= later-hook-runs 1))
+              (should (zerop handler-runs))
+              (should (equal (benedict-test-entry-roles session) '(user assistant)))
+              (benedict-session-submit session "Try again")
+              (benedict-test-drain)
+              (should (eq (benedict-session-state session) 'idle))
+              (should-not (benedict-session-last-error session))
+              (should (= (length notifications) 2))
+              (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
+                             "recovered")))))))))
+
 (ert-deftest benedict-core-dispatch-error-after-next-does-not-duplicate-result ()
   "A dispatch error after synchronous NEXT cannot complete the tool twice."
   (benedict-test-with-clean-registries

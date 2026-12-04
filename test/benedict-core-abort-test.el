@@ -259,6 +259,56 @@ the stream between them.")
                     (should (= ends ended))))))
           (benedict-provider-unregister 'contract-held))))))
 
+(ert-deftest benedict-core-abort-during-resumed-dispatch-preserves-replacement ()
+  "A resumed hook cannot fail run B after aborting and replacing run A."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let (resume notifications (later-hook-runs 0) (handler-runs 0))
+        (benedict-deftool benedict-test-resumed-abort
+          :description "Must not execute for the aborted run." :parameters nil :sync t
+          :handler (lambda (_invocation)
+                     (cl-incf handler-runs)
+                     (benedict-tool-result :content "unexpected")))
+        (let ((session (benedict-test-session
+                        '(((:tool-call benedict-test-resumed-abort nil))
+                          ((:text "replacement reply")))
+                        :tools '(benedict-test-resumed-abort))))
+          (benedict-session-add-hook
+           session 'benedict-run-end-functions
+           (lambda (ended) (push (benedict-session-stop-reason ended) notifications)))
+          (benedict-session-add-hook
+           session 'benedict-tool-dispatch-functions
+           (lambda (invocation next)
+             (setq resume (lambda () (funcall next invocation))))
+           0)
+          (benedict-session-add-hook
+           session 'benedict-tool-dispatch-functions
+           (lambda (_invocation _next)
+             (cl-incf later-hook-runs)
+             (benedict-session-abort session)
+             (benedict-test-drain)
+             (benedict-session-submit session "B")
+             (error "obsolete dispatch error"))
+           10)
+          (benedict-session-submit session "A")
+          (benedict-test-drain)
+          (should (eq (benedict-session-state session) 'tool-wait))
+          (should-not notifications)
+          (funcall resume)
+          (should (eq (benedict-session-state session) 'provider-wait))
+          (should-not (benedict-session-last-error session))
+          (should (equal notifications '(aborted)))
+          (funcall resume)
+          (benedict-test-drain)
+          (should (eq (benedict-session-state session) 'idle))
+          (should-not (benedict-session-last-error session))
+          (should (= (length notifications) 2))
+          (should (= later-hook-runs 1))
+          (should (zerop handler-runs))
+          (should (equal (benedict-test-entry-roles session) '(user assistant user assistant)))
+          (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
+                         "replacement reply")))))))
+
 (ert-deftest benedict-core-abort-during-provider-start-cancels-immediately ()
   "A provider invalidated synchronously during startup is cancelled at once."
   (benedict-test-with-clean-registries

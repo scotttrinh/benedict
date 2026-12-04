@@ -943,20 +943,19 @@ signalled."
       (if invocation
           (let* ((generation (benedict-run-generation run))
                  (operation (benedict-core--tool-operation--create
-                             :run run :generation generation)))
+                             :run run :generation generation))
+                 (valid-p (lambda ()
+                            (and (benedict-core--tool-operation-valid-p session operation)
+                                 (not (eq (benedict-session-state session) 'stopping))))))
             (benedict-core--set-state session 'tool-wait)
-            (when (and (benedict-core--tool-operation-valid-p session operation)
-                       (not (eq (benedict-session-state session) 'stopping)))
+            (when (funcall valid-p)
               (benedict-hook-run session 'benedict-tool-start-functions invocation)
-              (when (and (benedict-core--tool-operation-valid-p session operation)
-                         (not (eq (benedict-session-state session) 'stopping)))
+              (when (funcall valid-p)
                 (benedict-hook-dispatch
                  session invocation
                  (lambda (dispatched)
-                   (when (and (benedict-core--tool-operation-valid-p session operation)
-                              (not (benedict-core--tool-operation-dispatch-consumed
-                                    operation))
-                              (not (eq (benedict-session-state session) 'stopping)))
+                   (when (and (funcall valid-p)
+                              (not (benedict-core--tool-operation-dispatch-consumed operation)))
                      (setf (benedict-core--tool-operation-dispatch-consumed operation) t)
                      (benedict-tool-execute
                       dispatched
@@ -964,9 +963,10 @@ signalled."
                         (condition-case error
                             (benedict-core--tool-done session operation dispatched result)
                           (error (benedict-core--fail-run session error)))))))
-                 (lambda ()
-                   (and (benedict-core--tool-operation-valid-p session operation)
-                        (not (eq (benedict-session-state session) 'stopping))))))))
+                 valid-p
+                 (lambda (condition)
+                   (when (funcall valid-p)
+                     (benedict-core--fail-run session condition)))))))
         (benedict-core--end-turn session)
         (benedict-core--continue-or-stop session))))
   (benedict-session-state session))
