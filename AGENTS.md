@@ -13,10 +13,12 @@ D21 say why.
 
 ## Source of truth
 
-`SPEC-001--Core_Architecture.md` is the single specification for this project.
-It describes the system to be built, not the system that exists. When the code
-and the spec disagree, one of them is wrong — say which, and fix it rather than
-working around it.
+[SPEC-001](SPEC-001--Core_Architecture.md) defines the architecture.
+[SPEC-002](SPEC-002--First_Release_Acceptance.md) defines first-release
+acceptance. Both describe requirements, not a claim about what already works.
+[PLAN-002](PLAN-002--First_Release.md) records the candidate baseline, work
+sequence, and checks. When code and spec disagree, identify which is wrong
+and fix it rather than working around it.
 
 New specs and plans are written as additional numbered documents. Do not
 resurrect the older planning docs; they were deliberately removed and remain in

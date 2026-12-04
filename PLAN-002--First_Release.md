@@ -1,0 +1,253 @@
+# PLAN-002: Ship the first coding release
+
+**Status:** Proposed. No phase below is signed off.
+[SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
+[SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
+
+## Start from the candidate, not the feature list on main
+
+The December 4, 2026 review compared `main` at `ffebb4c` with the committed
+`daily-driver` tree at `663509f`. `git rev-list --left-right --count ffebb4c...663509f`
+returns `0 38`. The candidate already has guarded file tools, process jobs and
+artifacts, project workspaces, approval presenters, skills, and model selection. Only
+`core/benedict.el` and `core/benedict-session.el` changed under `core/` between those
+commits. Do not rebuild those extensions on `main`.
+
+These observations are a starting point, not release evidence:
+
+| Probe at `663509f` | Observed result |
+|---|---|
+| Fresh distro, then project chat with an explicitly registered fake model | No provider registered by the distro alone. After submit, the session had the reply but the chat buffer did not. Eval was offered without an execution context. The default system prompt was nil. |
+| Delayed tool dispatch followed by a signaling hook | The error escaped the callback. The session remained in `tool-wait` without `last-error`. |
+| Open and resume the same session, then append one note from each | Both writers assigned the same entry ID. Only the first note appeared on reload. |
+| Direct ERT on Emacs 31.1 | 632 of 633 results were as expected. `benedict-models-completion-orders-available-favorites-first` failed on a `scaledown/toolcall` catalog row with `max-tokens=0`. With a cold cache and a mock transport, the same test attempted three catalog requests. |
+| Prior Milestone A checkpoint | The fake provider requested a real write and a second Emacs resumed the session. The driver started the test processes itself. Its recorded 622 tests and successful lint apply to that checkpoint, not this candidate. |
+
+The pinned Nix suite was not verified in the review. Its offline build scheduled 1,405
+uncached derivations and was stopped before ERT. The staged changes to
+`SPEC-001--Core_Architecture.md`, `ext/benedict-skills.el`, and
+`test/benedict-skills-test.el` in the sibling worktree were not part of `663509f`.
+
+## Work sequence
+
+Paths below refer to the candidate tree. Keep each change with its regression test. Run
+the focused tests with `nix run .#test -- FILE...` before moving on. Do not add a
+skipped acceptance suite while its implementation is pending. Expand the
+installed-workflow test as each step starts passing.
+
+### 0. Identify the exact release input
+
+- Record the candidate SHA, worktree status, Emacs version, and package manifest. If the
+  candidate has moved, compare it with `663509f` and recheck the failures above. Treat
+  new commits and staged work separately. Do not depend on a sibling worktree's
+  uncommitted files.
+- Bring the numbered documents and the agreed candidate together on the implementation
+  line before changing code. Preserve the candidate's detailed approval contract in
+  SPEC-001 §11.4 alongside the new local preview rule. Do not replace the candidate spec
+  with the older `main` copy.
+- Use the package builder in `scripts/build-packages.el` and the fresh-process helpers
+  in `test/benedict-packaging-test.el`. Give the child Emacs a temporary package
+  directory, project, store, and XDG directories. Make the declared frontend
+  dependencies available offline. Install the Benedict tarballs with `package.el`; do
+  not give the child checkout directories on `load-path`.
+- Establish two controls: the kernel artifact works without UI or transport; the distro
+  and fake-provider artifacts load in a separate image with no provider registered until
+  selected. Record `locate-library` paths to distinguish installed files from checkout
+  files.
+
+**Exit:** The controls pass from a clean candidate. Record the exact input SHA for
+subsequent phases. If staged work is to ship, include it only after its owner has
+finished it and repeat the checks on that SHA.
+
+### 1. Isolate the catalog and fix model selection (R2)
+
+- In `test/benedict-models-test.el`, supply fixture catalogs rather than the global
+  Vercel catalog. Start with a cold cache. Fail the test if it tries to open the real
+  transport. Tests of the HTTP layer can still use explicit fixture transports.
+- Add one unusable model beside a valid favorite in the same Vercel response. Normalize
+  unknown optional metadata if the provider defines it as unknown; otherwise omit the
+  bad row with a useful diagnostic. Keep valid models selectable. Test empty and failed
+  responses independently of a populated user cache.
+- Cover no registered provider, missing key, and an idle model switch through the
+  selection path. Name the package or credential setting that the user needs. Do not
+  fetch a credential to enumerate models.
+
+**Exit:** Run `test/benedict-models-test.el` and
+`test/benedict-provider-vercel-test.el`. A bad row does not hide the favorite. The
+favorites test makes zero unmocked catalog calls. The switched model and its origin
+agree on the following turn.
+
+### 2. Contain errors after asynchronous dispatch resumes (R3)
+
+- In `test/benedict-core-dispatch-test.el`, submit a fake tool call. Have one session
+  hook retain `NEXT`. After the reducer yields, resume `NEXT` into a second hook that
+  signals. Use `benedict-test-with-manual-defer` rather than a sleep.
+- Route that condition to the owning run's existing failure cleanup in
+  `core/benedict-core.el` and `core/benedict-session.el`. Keep the dispatch hook calling
+  convention. Check run identity and generation so an old callback cannot fail a new
+  run.
+- Count terminal notifications and tool invocations. Try the same continuation twice,
+  and again after abort and replacement. Submit a fresh user message after the failure.
+
+**Exit:** Run `test/benedict-core-dispatch-test.el` and
+`test/benedict-core-abort-test.el`. The owned failure records one condition and one run
+end, executes no tool, and returns to idle. A stale callback changes nothing. The next
+run completes.
+
+### 3. Give the transcript log one writer (R4)
+
+- In `ext/benedict-store.el`, acquire exclusive ownership of the canonical log before
+  loading a writable snapshot or creating its first record. Keep it for the writer's
+  lifetime. Locking individual appends is insufficient: two readers can already hold the
+  same next entry ID.
+- In `ext/benedict-workspace.el`, reuse the live workspace for the same store and ID.
+  Reject a second writable open from another Emacs with instructions for inspecting the
+  log or closing the owner. Keep read-only history loading independent of the writer.
+  Make the close path explicit and idempotent; closing a chat buffer is not proof that
+  its workspace stopped.
+- Release ownership on close and failed construction. Define how a new process
+  establishes that the old owner is dead. Do not take ownership on age alone. When
+  ownership is uncertain, refuse to write. Ensure cleanup from the old owner cannot
+  release a replacement owner's lock.
+- Add a same-image duplicate resume test and a two-process test with an explicit ready
+  signal. Stop the owner, reacquire, append, and reload in strict mode. Exercise failed
+  acquisition, crashed-owner recovery, and two independent sessions. Update tests that
+  previously used simultaneous writable handles as a shortcut for restart.
+
+**Exit:** Run `test/benedict-store-test.el`, `test/benedict-store-session-test.el`,
+`test/benedict-workspace-test.el`, and `test/benedict-recovery-test.el`. Every
+acknowledged note is present once with a unique ID and the expected head. Unknown
+operations stay unknown and execute zero times during recovery.
+
+### 4. Assemble the documented project chat (R1, R2)
+
+- Use `benedict-chat-new-project-session` and `benedict-chat-resume-project-session` as
+  the UI entry points. Have opening the UI subscribe its renderer idempotently. Keep
+  package load free of UI subscriptions for headless consumers.
+- Complete the shared create/resume assembly in `distro/benedict-distro.el`. Capture an
+  eval context at the workspace root when the selected tool profile offers eval. Supply
+  the small default prompt on create without overwriting an explicit user prompt or a
+  restored one. Install the HTTP retry classifier in the gateway setup, not in the
+  reducer.
+- In the installed test from phase 0, submit through the mounted chat. Assert on buffer
+  text during and after streaming, not just `benedict-session-path`. Exercise approved
+  eval on create and resume. In a second session, use a local profile without eval and
+  inspect the outgoing request's tool list. Simulate a 429 followed by success, a 401
+  with no retry, and cancellation while a retry is pending.
+
+**Exit:** Run `test/benedict-chat-test.el`, `test/benedict-eval-session-test.el`,
+`test/benedict-retry-test.el`, and `test/benedict-packaging-test.el`. The installed user
+path shows the reply without a redraw, executes only the offered tools, and reports
+retry state without developer setup.
+
+### 5. Deliver nested rules before file mutation (R5)
+
+- Use `ext/benedict-project.el` for canonical path resolution and instruction
+  identities. Connect structured reads, searches, writes, and edits to it through
+  first-party packages. Scope a directory search to its requested directory; do not load
+  the rules of every matching sibling. Do not read outside-root instructions during
+  discovery.
+- Compare the rules applicable to the final target with the rules sent on the request
+  that produced the tool call. When they differ, refresh context and return a structured
+  result asking the model to reconsider the mutation on its next turn. Do not write and
+  then announce the new rules. Recheck identity when an approval returns after a delay.
+- Test a root, a nested directory, and a sibling with different instructions. Let the
+  **model's tools**, not the test, select the scope. Inspect the next provider request.
+  Cover a direct write with no prior read, two target scopes in one response, an
+  instruction changed during approval, and an outside-root symlink.
+
+**Exit:** Run `test/benedict-project-context-test.el` and `test/benedict-files-test.el`.
+The first stale-scope write leaves disk unchanged. The reconsidered edit succeeds under
+the right rules. Existing dirty-buffer, stale-identity, and ambiguous-anchor checks
+still reject unsafe edits.
+
+### 6. Show exactly what approval authorizes (R6)
+
+- In `ext/benedict-approvals.el`, build the review from the private invocation held by
+  the terminal dispatch gate. Add on-demand inspection for the trusted presenter, keyed
+  to the pending request. Keep raw content out of the public request record and audit;
+  invalidate inspection on decision, detach, abort, and close.
+- In `ui/benedict-chat.el`, show the effective tool and canonical target. Show the
+  proposed edit against the checked file version, process working directory and
+  arguments or shell text, or the Elisp form. Identify the scope of a session grant. Let
+  the user open long details before deciding. Do not treat a preview as approval.
+- Route a harmless-looking call to a different final action in a test. Inspect the
+  preview, deny it, and check disk and process state. Then approve a fresh call once. In
+  separate cases, retarget a link, change the file bytes, and dirty a visiting buffer
+  after preview. Confirm that none of the old approvals writes anything. Put a unique
+  marker in the private arguments and assert it is absent from approval records and
+  diagnostics, not from the original model tool call.
+
+**Exit:** Run `test/benedict-approvals-test.el`, `test/benedict-chat-test.el`, and
+`test/benedict-headless-test.el`. The displayed action matches what executes. Denied and
+stale requests have no side effects. Headless operation with no decision terminates with
+a denial.
+
+### 7. Bound tool loops and add manual compaction (R7)
+
+1. Ship the budget first. Count consecutive tool-bearing turns. Reset the counter when
+   new user input enters the conversation, including queued steering, but not on a tool
+   result or automatic retry. Give the distro a finite default and explain how to
+   continue. Estimate the final request size including prompt, tool schemas, and
+   retained entries. Reserve output room. Use SPEC-001's 70% soft threshold as the
+   starting warning; document the hard threshold, output reserve, fallback for unknown
+   windows, and local overrides. Test with small injected limits, not a large paid
+   request.
+2. Enforce the hard context check at request preparation. A turn-boundary veto alone
+   cannot protect the first request or a queued steering message. Do not issue an
+   automatic retry for a local budget stop. Display the estimate and the next action in
+   chat; expose the reason to headless callers.
+3. Implement `benedict-compact` as a first-party extension. Start with an explicit
+   command in an idle session. Select a prefix without splitting a tool call from its
+   results. Prepare the summary with bounded input and no tools. Check the original head
+   before publishing the summary branch. On failure, cancellation, or a changed head,
+   discard the pending summary, not history. Reconstruct the suffix and active
+   instructions on the next request and after restart.
+4. Start from `benedict-extension-contract-compaction-preserves-suffix-and-branches`.
+   Add tests of the **installed policy**: hit the limit on a tool loop, attempt an
+   oversized first request, switch to a smaller model, abort compaction, compact
+   successfully, reload, and inspect the fake provider's next request. Use a fixture
+   summary and verify the IDs and contents of the old branch.
+
+**Exit:** Run `test/benedict-extension-contract-test.el` and the **new**
+`test/benedict-compact-test.el`. A stopped loop makes no extra request. The summarized
+conversation fits, preserves instruction and tool history as specified, and can continue
+after restart. No budget or summary policy lives in `core/`.
+
+### 8. Run the installed coding task and qualify the artifacts (R1–R8)
+
+- Give a disposable fixture project a nested `AGENTS.md`, a buggy source file, and a
+  small executable test with a known nonzero exit before the edit. Script the fake
+  provider to use `search`, `read-file`, `edit-file`, `process-start`, and
+  `process-wait`. Drive the ordinary chat approval controls. Deny one proposed action,
+  then approve a corrected one. Observe the diff, actual bytes on disk, both exit
+  statuses, and the reply in the buffer. The script must not patch the file or launch
+  the commands directly.
+- Interrupt a pending operation. Confirm that late callbacks do not write or launch
+  anything. Close the owner and continue in a second clean Emacs using the same package
+  artifacts and store. Assert that the earlier calls were not replayed. Keep this test
+  offline and unconditional under `nix run .#test`; do not launch Nix recursively from
+  ERT.
+- Write the root README against this exact workflow. Document the artifact install order
+  or package archive, external UI dependencies, system `curl`, `AI_GATEWAY_API_KEY`, the
+  separate provider package, start/resume commands, and a local restricted-profile
+  example. Link the [extension guide](docs/extending-benedict.org) rather than copying
+  its API reference. Label `scripts/dev-init.el` as a developer launcher, not the
+  install recipe.
+- From a clean candidate run `nix run .#test` and `nix run .#lint`. Build the tarballs
+  with
+  `emacs -Q --batch -L packages -l scripts/build-packages.el -f benedict-package-build-all dist`.
+  Exercise the documented install with the claimed Emacs 29.1 floor as well as the
+  pinned development Emacs. If the floor cannot be verified, resolve the support claim
+  before publishing.
+- With explicit permission and a disposable project, run `nix run .#live` as the wire
+  smoke check. Separately follow the README in an interactive Emacs with a real gateway
+  model. Reproduce the failing-test edit, inspect the approval, run the test, and
+  continue after restart. Do not substitute the arithmetic smoke result for the coding
+  task.
+
+**Exit:** Record the SHA, package versions and checksums, Emacs versions, commands and
+exit codes, selected model, and observed workflow outcomes. Keep only sanitized
+evidence. Mark any unrun gate as unverified. The candidate is ready to publish only when
+all eight requirements pass on its artifacts. Choosing the release version, tagging, and
+publishing are separate maintainer actions.

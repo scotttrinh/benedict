@@ -766,8 +766,15 @@ Compaction uses both hooks for different purposes:
 
 The preparation chain lets the run continue after adding a visible compaction
 marker. The continuation predicate stops the run with a reason when compaction
-cannot make the next request fit. Thresholds are configurable; the two distinct
-paths are required.
+cannot make the next request fit. Request preparation must also check the hard
+limit before dispatch: the first request has no preceding turn boundary, and
+queued input can override a continuation veto (§4.2).
+
+The table describes the automatic policy. For the first release,
+[SPEC-002 R7](SPEC-002--First_Release_Acceptance.md#r7-stop-a-runaway-run-and-continue-a-long-conversation)
+requires a warning at the soft threshold and a manual compaction command, not
+an automatic model call. Both policies preserve the original branch and enforce the hard
+limit. Thresholds belong to the extension.
 
 ---
 
@@ -2486,6 +2493,10 @@ This is mediation for cooperating tools, not confinement. A grant for
 including access to hooks and policy state. A shell grant similarly trusts a
 program whose filesystem effects cannot be constrained by structured file-tool
 ownership. The kernel is not involved in presentation or decision making.
+Chat can inspect the final pending operation locally before the user decides.
+The approval record remains sanitized. The kernel owns neither the preview nor
+the policy. [SPEC-002 R6](SPEC-002--First_Release_Acceptance.md#r6-review-the-operation-that-will-run)
+defines the first-release behavior.
 
 ---
 
@@ -2813,12 +2824,12 @@ Then the packages — `benedict-files`, `benedict-introspect`, `benedict-approva
 guide at `docs/extending-benedict.org`. The guide leads with §9.6's scope table,
 states the never-`add-hook`-a-lambda rule in bold (§9.2), gives §9.5's depth
 convention, and then hands off to `describe-function` and `apropos` (§10.2).
-The current base does not promise native OAuth in the shared resolver (the
-descriptor and headless interfaces exist, but resolution reports unsupported),
-real skill discovery, automatic session assembly, UI model selection,
-first-party coding tools, or a compaction policy.  The package split and generic
-asynchronous same-run request-preparation seam are complete; summary selection
-and generation remain extension work.
+The package split and asynchronous request preparation belong to the kernel
+baseline. Session assembly, skills, coding tools, model selection, and a
+compaction policy belong to packages above it. This phase describes their
+design, not their implementation status. [SPEC-002](SPEC-002--First_Release_Acceptance.md)
+selects the first-release requirements. [PLAN-002](PLAN-002--First_Release.md)
+tracks the candidate and the remaining work. Phase 7 is not a first-release gate.
 
 *Exit:* the self-extension loop of §10.1 completes end to end — ask the agent for
 a capability, and it reads the guide, introspects the API, writes the tool,
@@ -2885,11 +2896,12 @@ invocation so global functions can discriminate. Buffer-local hooks were rejecte
 asynchronous dispatch is fragile. This is a Phase 2 concern, not Phase 5, because
 it shapes the hook-running helpers themselves.
 
-**D6. Compaction uses both trigger points.** *(§5.6)*
-Not either/or. `benedict-context-filter-functions` compacts in place at a soft
-threshold and the run continues; `benedict-continue-predicate-functions` stops
-the run cleanly at a hard limit or when compaction cannot free enough. The two
-serve different failure modes. Only the thresholds are tuning.
+**D6. Separate compaction from the hard stop.** *(§5.6)*
+Summary generation may suspend and must preserve history. Use request
+preparation for asynchronous work and the context filter to reconstruct a
+summary branch, not to rewrite entries in place. Stop automatic continuation
+when the next request cannot fit, and check the budget before dispatch. Whether
+the user or the soft threshold requests a summary is extension policy.
 
 **D7. Schema pass-through is per key, not per parameter.** *(§6.1)*
 "Anything more exotic is passed through as a literal schema fragment" reads two
