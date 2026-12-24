@@ -1,70 +1,20 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phases 0–2 verified; phase 3 is being redesigned; phases 3–8 remain open.
+**Status:** Phases 0–2 verified; phase 3 awaits design approval; phases 3–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
-## Handoff: page-based storage under discussion
+## Handoff: phase 3 awaits approval
 
-Continue in the `first-release` branch and worktree at
-`../.workspaces/first-release` relative to the `main` worktree. The last phase 2
-implementation commit is `8b45d73`. The `main` and `daily-driver` worktrees contain
-separate user changes; do not overwrite them or depend on their uncommitted files.
+Work on `first-release` in `../.workspaces/first-release` relative to `main`.
+Leave the separate `main` and `daily-driver` changes alone. Phase 2 ended at
+`8b45d73`. The page contract in SPEC-001 §§5.4, 5.5 and 9.3.1, SPEC-002 R4
+and phase 3 below is proposed, not implemented. Get approval before coding.
 
-**Phase 3 below and SPEC-002 R4 still describe the earlier exclusive-writer,
-one-log design.** They do not yet describe the direction discussed with the user
-below. No page-based storage has been implemented or verified. Before implementing
-phase 3, finish the design and reconcile SPEC-001 §§5.4–5.5 and §9.3.1,
-SPEC-002 R4, and this plan. Obtain approval for the revised spec and plan before
-building it.
-
-### Direction discussed
-
-- The user accepted one logical conversation identity across restarts, with each
-  independent writable resume creating its own log rather than sharing a writer. Reopening
-  a live workspace in the same Emacs should reuse its session and buffer; identify it by
-  store location as well as session ID. Concurrent continuations can become branches
-  without silently discarding either one.
-- The user suggested making pages first-class storage objects. A proposed continuation
-  records its exact starting point; entries retain their identities and ancestry. The
-  precise page format, entry ID scheme, and public API are not yet settled. A new page
-  would need exclusive creation, not a check-then-create sequence.
-- The user wants divergent or interrupted histories presented like Emacs auto-save
-  recovery. The proposed interaction offers inspection and comparison, then lets the user
-  choose a continuation. Inspection uses a separate read-only preview. Preserve other
-  histories; do not silently merge them, rerun unanswered tool calls, or restore grants.
-  One clean continuation should not prompt.
-- The user also suggested a lossless defragmentation helper for non-divergent page chains.
-  It would preserve entry IDs, parent links, head changes, and branches. Do not rewrite or
-  delete pages that another reader or writer may need. Physical cleanup is not yet designed.
-  This is separate from phase 7 model-context compaction, which creates a summary branch.
-
-### Open work and constraints
-
-- Define safe page creation, publication, sealing, and snapshots while another writer is
-  active. A readable record is not proof that its writer acknowledged or durably synced
-  it. Define how a page refers to a stable starting record and handles partial writes,
-  collisions, and crashes. Network and synced filesystems have not been qualified.
-- Design legacy single-log migration and recovery without losing acknowledged entries.
-  The earlier approved policy, drafted in SPEC-001 §5.4 and SPEC-002 R4, backs up the
-  original before removing a provably isolated torn tail and refuses ambiguous damage.
-  Whether new pages make that repair unnecessary, and how the policy applies to legacy
-  logs, remain open. Do not silently discard or rewrite original data.
-- Preserve unknown outcomes for in-flight tools, processes, and approvals. Page isolation
-  protects transcript writes, not concurrent changes to project files. Decide how to list
-  and select branch tips without a shared mutable `latest` pointer.
-- Neither an external writer helper nor an in-Emacs SQLite lock is an accepted design.
-  Disposable probes found that opening and closing another descriptor to the SQLite
-  sidecar within the owning Emacs process could release its lock. The helper and filesystem
-  checks were prototypes, not an implemented solution. Temporary probe files were not
-  committed and may be gone.
-
-The existing store still opens a single log without exclusive creation, and independent
-resumes can mint duplicate entry IDs. Appending after a torn record can hide a later
-entry on replay. Despite the existing `benedict-store--write-form` docstring, printed
-symbols can contain literal newlines, so physical lines are not reliable record
-boundaries. The current session-ID generator also uses only four hex characters after
-its timestamp; a page design must not rely on that alone to avoid collisions.
+The current store still shares one file and resumes the same counter twice.
+The earlier exclusive-writer proposal is superseded. An external writer was
+not accepted. A disposable SQLite probe lost its sidecar lock after another
+descriptor closed in the same Emacs. Neither approach is a fallback.
 
 Phase 4 still needs to fix the installed chat's missing live reply. Emacs 29.1 package
 floors and both separately authorized live checks remain unverified. The most recent full
@@ -225,36 +175,87 @@ approval suites passed 95/95, exit 0. All seven suites passed with runtime netwo
 access denied; `nix run --offline .#lint` passed, exit 0. The tests cover synchronous
 and resumed failure, duplicate continuations, replacement runs, and a fresh submission.
 
-### 3. Give the transcript log one writer (R4)
+### 3. Continue a conversation on independent pages (R4)
 
-- In `ext/benedict-store.el`, acquire exclusive ownership of the canonical log before
-  loading a writable snapshot or creating its first record. Keep it for the writer's
-  lifetime. Locking individual appends is insufficient: two readers can already hold the
-  same next entry ID.
-- In `ext/benedict-workspace.el`, reuse the live workspace for the same store and ID.
-  Reject a second writable open from another Emacs with instructions for inspecting the
-  log or closing the owner. Keep read-only history loading independent of the writer.
-  Make the close path explicit and idempotent; closing a chat buffer is not proof that
-  its workspace stopped.
-- Release ownership on close and failed construction. Define how a new process
-  establishes that the old owner is dead. Do not take ownership on age alone. When
-  ownership is uncertain, refuse to write. Ensure cleanup from the old owner cannot
-  release a replacement owner's lock.
-- For a provably isolated incomplete tail, hold ownership while creating and syncing a
-  mode-`600`, byte-for-byte backup of the original, then remove only that tail and verify
-  the log before appending. Refuse writable recovery without changing ambiguous damage
-  or when a durable backup cannot be made. Test an incomplete record followed by a
-  complete later record: recovery must refuse without altering the original.
-- Add a same-image duplicate resume test and a two-process test with an explicit ready
-  signal. Stop the owner, reacquire, append, and reload in strict mode. Exercise failed
-  acquisition, crashed-owner recovery, torn-tail repair and refusal, and two independent
-  sessions. Update tests that previously used simultaneous writable handles as a
-  shortcut for restart.
+#### Caller sketch
 
-**Exit:** Run `test/benedict-store-test.el`, `test/benedict-store-session-test.el`,
-`test/benedict-workspace-test.el`, and `test/benedict-recovery-test.el`. Every
-acknowledged note is present once with a unique ID and the expected head. Unknown
-operations stay unknown and execute zero times during recovery.
+```elisp
+(benedict-workspace-resume id :directory dir)
+(benedict-store-snapshot id :directory dir)
+(benedict-store-load id :directory dir :tip tip)
+(benedict-workspace-resume id :directory dir :tip tip)
+(benedict-workspace-close workspace)
+```
+
+The first call returns the live workspace or resumes one clean tip. On
+`benedict-workspace-choice-required`, chat can refresh the snapshot, load two
+transcripts for comparison and pass the chosen tip back. Cancel writes nothing.
+Headless callers can handle the same condition without a minibuffer.
+
+`ext/benedict-store.el` owns snapshot discovery and validation. A snapshot
+contains immutable tips and diagnostics. A tip carries store identity, session
+ID, opaque cursor, head, display metadata and recovery reasons. Load is read-only.
+Load without a tip requires one unambiguous history.
+`benedict-store-open` creates only. `benedict-store-continue TIP` returns a new
+store and its matching transcript together, never a writer for a separately
+loaded tree. Both paths supply the reserved namespace to core before any note.
+`ext/benedict-workspace.el` owns the live registry and assembly. The distro
+forwards the selection. `ui/benedict-chat.el` owns buffers and comparison.
+
+#### Synthesis decision
+
+The independent review and design pass picked candidate 4, immutable numbered
+records with explicit operation tracking. Use candidate 1's core namespace
+and dependency walk, candidate 2's distinction between publication and caller
+acknowledgment, and candidate 3's intent-before-effect rule. Use existing call
+records where possible. Extra files cost directory scans but avoid a mutable
+byte-offset manifest and copying the entire transcript on each append.
+
+A local Emacs 31.1 probe linked a temporary file with `add-name-to-file` and
+nil overwrite. Repeating it signaled `file-already-exists`. Neither `fsync` nor
+`file-sync` was bound as a function. This checks collision behavior only.
+Approval means accepting local process-crash recovery, no power-loss guarantee,
+and inspection rather than automatic repair for even apparently torn legacy logs.
+
+#### Commits after approval
+
+Run these in order. Each commit starts with a failing public behavior test and
+includes its callers, docstrings and regression tests. Done means the stated
+outcome passes with the focused suites and `nix run .#lint`.
+
+1. **Round-trip a new conversation through immutable records.** Create, append,
+   rewind, close, strictly reload and continue a single sealed tip. Migrate store
+   callers and close simulated restarts in this commit. Exercise generated and supplied collisions,
+   namespace parsing, permissions, embedded symbol newlines, bad links and gaps.
+   Update the installed artifact fixture to check actual storage under XDG.
+2. **Continue two snapshots independently.** Use two batch Emacsen with explicit
+   ready and release signals. Fork at identical counters, advance the source,
+   move only the head and race a seal. Check the exact union of IDs, parent paths
+   and selected heads. Kill before and after linking and before acknowledgment.
+   Verify staging stays invisible and uncertain writers cannot append again.
+3. **Import a stopped legacy session without editing it.** Race two importers,
+   interrupt and repeat, change the source and test unknown formats, partial EOF
+   and a later valid form after damage. Compare original bytes in every case.
+4. **Reuse and close a live workspace.** Exercise directory aliases, equal IDs
+   in distinct stores, failed construction, busy close, double close and buffer
+   death. Check direct and distro resume.
+5. **Recover without repeating effects.** Interrupt calls, approvals and jobs at
+   dispatch and completion. Check blocked dispatch on persistence failure, unknown
+   status, zero retries and no restored grants. Verify headless choice and repair.
+6. **Choose a continuation in chat.** Test silent clean resume, same-buffer reuse,
+   refresh, read-only comparison, cancel, explicit choice and preserved siblings.
+   Exercise installed restart as well as source tests. Leave live rendering to phase 4.
+
+**Exit:** Run the message, store, store-session, extension-contract, workspace,
+recovery and chat suites, then `nix run .#test` and `nix run .#lint`. Record
+versions, results and remaining filesystem limits. Do not infer Emacs 29.1
+support from the Nix run.
+
+**Deferred:** A lossless defragmenter may export a sealed linear chain as a
+verified optional replay cache keyed by original cursors. Compare every ID,
+parent, head move and branch before use. Fall back to originals on mismatch.
+Never replace or delete sources. Physical reclamation needs a separate design.
+Phase 7 summary branches cannot substitute for this helper.
 
 ### 4. Assemble the documented project chat (R1, R2)
 
@@ -361,7 +362,7 @@ after restart. No budget or summary policy lives in `core/`.
   statuses, and the reply in the buffer. The script must not patch the file or launch
   the commands directly.
 - Interrupt a pending operation. Confirm that late callbacks do not write or launch
-  anything. Close the owner and continue in a second clean Emacs using the same package
+  anything. Close the workspace and continue in a second clean Emacs using the same package
   artifacts and store. Assert that the earlier calls were not replayed. Keep this test
   offline and unconditional under `nix run .#test`; do not launch Nix recursively from
   ERT.

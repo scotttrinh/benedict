@@ -73,24 +73,27 @@ accepts another submission. Duplicate callbacks and callbacks from a stopped or 
 run have no effect. A tool whose dispatch failed does not run. This is the same
 guarantee for a timer or approval callback as for a synchronous hook.
 
-### R4. Keep one writable owner for a stored session
+### R4. Resume one conversation without losing concurrent work
 
-A store directory and session ID identify one log. Within an Emacs image, reopening a
-live workspace reuses its owner. A second image cannot write to the log while the first
-owns it. The second user can inspect history or receives an actionable refusal. Distinct
-sessions remain independent.
+A canonical store directory and session ID identify a conversation. Reopening it
+in one Emacs returns the live workspace and chat buffer. An independent Emacs
+can continue from the same published point on a fresh page. After both append
+and fork, strict replay of each choice shows its own head and ancestry. Across
+both histories every acknowledged entry has one identity and appears exactly
+once in the union. Neither writer can overwrite the other's work.
 
-After a clean close or recovery of a dead owner, the next writer resumes from the last
-durable head. No two acknowledged entries share an ID. A lost process handle, unanswered
-tool call, or pending approval is not a request to repeat the operation. Recovery
-reports unknown outcomes for inspection and restores no grants. A transcript fork moves
-the conversation head; it does not undo filesystem changes.
+Resume a single clean tip without prompting. For competing tips or an interrupted
+writer, offer read-only previews, comparison, explicit continuation and cancel.
+Headless callers get the same choices as data. Never infer a winner from dates,
+merge histories, repeat unanswered calls, restart processes or restore grants.
+Show unresolved operations and approvals as unknown. Choosing a history neither
+isolates project writes nor rolls them back.
 
-If a crash leaves a provably isolated incomplete tail, recovery removes only that tail
-after making a durable, byte-for-byte backup of the original log with mode `600`. If
-isolation or backup durability cannot be established, writable recovery refuses without
-changing the original; read-only inspection remains available. No acknowledged entry may
-be lost.
+On supported local storage, killing Emacs at any publication step must leave all
+acknowledged records recoverable. An interrupted call may have published once.
+Never append to damaged data. Preserve legacy logs byte for byte. Import only
+validated history under SPEC-001 §5.4. Refuse ambiguous recovery with a reason
+and retain read-only inspection. This covers process failure, not power loss.
 
 ### R5. Apply project instructions to the paths the agent uses
 
@@ -179,7 +182,7 @@ The release requires both proofs below on the same candidate:
 ## Outside this release
 
 A standalone AI gateway, another provider or wire protocol, subscription OAuth, subagent
-orchestration, a prompt marketplace, and multi-writer collaboration are not release
+orchestration, a prompt marketplace, and real-time collaboration on one shared head are not release
 gates. Neither are automatic compaction, OS-level confinement, or undoing project
 changes by rewinding chat. They require separate proposals if a concrete workflow needs
 them.

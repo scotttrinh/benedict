@@ -241,8 +241,8 @@ authoritative and is validated at the kernel/provider boundary.
 
 `:transcript` adopts an existing tree rather than creating one, which is how a
 session is resumed from a log: `benedict-store-load` returns a transcript and
-the session takes it, keeping its session id so that entry ids continue the same
-sequence.
+the session keeps its conversation ID. Writable continuation supplies a fresh
+entry namespace (§5.5).
 
 `benedict-session-note` is the only public function that both appends and
 announces an entry (D24). By contrast, `benedict-session-append` only changes the
@@ -657,36 +657,61 @@ every extension that walks the transcript. Supporting it from the start adds an
 to the model.  It does not reverse buffer edits, files, definitions, subprocess
 effects, network calls, or any other tool side effect.
 
-### 5.4 Log format
+### 5.4 Page format and replay
 
-A log contains a sequence of `read`-able s-expressions, each followed by a
-newline. A printed symbol may itself contain a newline, so physical lines are
-not record boundaries. The log has three record types, distinguished by a
-top-level `:type`. Entry records omit this field; only their content blocks have
-a `:type`, so the reader can identify entries without version-specific parsing.
+A conversation has one root and one page per independent writer. Resolve
+`benedict/sessions` under `xdg-data-home` at call time unless overridden.
+Within `<session-id>.pages/`, `root` names the initial page via its header.
+Continuation headers use `<page>.0`, events use `<page>.<n>` with consecutive
+decimal ordinals starting at 1. Reserve `root` as the initial page ID. Each
+file holds exactly one `prin1` plist in `utf-8-emacs-unix`. File boundaries
+frame records, even when symbols contain newlines. Reject trailing data.
 
 ```elisp
-(:type header :format 1 :session-id "20260806T142530-a3f9" :created 1785...)
-
-(:id "20260806T142530-a3f9-e0002" :parent "20260806T142530-a3f9-e0001"
- :role assistant :timestamp 1785...
- :content ((:type text :text "..."))
- :meta (:model "openai/gpt-5" :usage (:input 1204 :output 88)))
-
-(:type head :id "20260806T142530-a3f9-e0001" :timestamp 1785...)
+(:format 2 :session-id S :page P :n 0 :base CURSOR :head H)
+(:prev CURSOR :type entry :entry ENTRY)
+(:prev CURSOR :type head :id H)
+(:prev CURSOR :type seal)
 ```
 
-The writer uses `prin1` and the reader uses `read`, preserving Emacs Lisp types
-without a schema translation or JSON conversion. Each entry is appended with
-one call to `write-region`.
+A cursor is `(page ordinal sha256-of-exact-file-bytes)` within one conversation.
+Only the root has nil base. A header pins the exact last event consumed and its
+resulting head. A successor names the immediately preceding cursor on its page.
+Replay the base prefix, then local events in numeric order. An entry carries
+its original ID, parent, role, timestamp, content and metadata. Validate its
+parent against the current head, index it once and advance. A head move selects
+an existing entry or nil without deleting siblings. A seal ends the page.
+Reject unknown versions or events, missing dependencies, cycles, gaps, digest
+mismatches, duplicate IDs, impossible moves and records after seal. Strict load
+signals on damage. Inspection may show validated prefixes with diagnostics,
+never pass them off as clean. Never evaluate forms. An incomplete root without
+a workspace configuration is inspectable but cannot start a project session.
 
-**Replay is last-write-wins.** Process records in order. An entry record inserts
-the entry and moves `head` to it. A head record moves `head` to its `:id`.
-Readers ignore unrecognized record types so a newer writer can add records
-without breaking an older reader. For example, a session that appends A and B,
-forks to A, and quits writes `A, B, (head A)`. Replay finishes at A. The writer
-omits a head record when it would repeat the current position, so only a fork
-adds one.
+#### Publication
+
+Require a private local directory, exclusive creation and atomic no-replace hard
+links. Reject unsafe path components, symlink escapes, remote handlers and
+unsupported operations. Network and synced directories are unsupported, even
+when mounted locally. Create directories as 0700 and files as 0600 from birth.
+Reserve a new conversation by exclusive directory creation, refusing an existing
+legacy name. Publish the root header before any entries. An empty reservation
+is incomplete, never a reusable ID. Claim each subsequent page by publishing
+its header exclusively. Never reopen a page for writing.
+
+For each record, write a private sibling temporary file exclusively, close it,
+verify the bytes and decoded record, then call `add-name-to-file` with overwrite
+nil. The link is publication. Unlink only the writer's own temporary name.
+Ignore staging names on replay. Never modify a linked inode. Acknowledge only
+after successful publication. A crash after linking can leave an unacknowledged
+but authoritative event. Never retry it blindly. A write error or uncertain
+publication retires the handle, reports failure and blocks further dispatch
+until reload. A cleanup error cannot undo publication. Serialize callbacks
+within a writer and reject reentrant writes. Close once after pending writes,
+seal and retire. A crash needs no takeover, truncation or lock recovery.
+
+P3 covers Emacs process failure. Request file sync on every write. Neither
+readability nor successful publication proves a caller saw success or that
+file and directory changes will survive power loss.
 
 The following print bindings are part of the file format. Their default values
 can produce a truncated, unreadable, or non-durable log:
@@ -697,27 +722,40 @@ can produce a truncated, unreadable, or non-durable log:
 | `print-circle t` | Prevents `prin1` from looping on a cyclic value and emits labels that `read` understands. |
 | `print-escape-newlines`, `print-escape-control-characters` | Escapes newlines and control characters in strings. Symbols can still contain literal newlines. |
 | `coding-system-for-write 'utf-8-emacs-unix` | Preserves Emacs's internal representation and uses LF on every platform. Pair it with an explicit `coding-system-for-read`. |
-| `write-region-inhibit-fsync` nil | Preserves per-entry durability in batch and `--script` runs, where this variable defaults to non-nil. |
+| `write-region-inhibit-fsync` nil | Requests file sync in batch and `--script` runs, where this variable defaults to non-nil. |
 
-Session files live under `xdg-data-home`, normally
-`~/.local/share/benedict/sessions/<session-id>.eld`, resolved through `xdg.el`
-at call time rather than at load time, since `XDG_DATA_HOME` can change after
-Emacs starts. Files use mode `600` because a log may contain sensitive text
-echoed by the model.
+#### Snapshots and recovery
 
-A crash can leave a partial final record. By default, the reader warns and
-returns every complete record before it. Callers may request strict parsing when
-they need to reject any malformed log. An unknown `:format` always signals an
-error because the reader cannot safely infer a future record format.
+Capture published names once, resolve dependencies directly even if omitted
+by a racing listing, and validate immutable prefixes. Retry an inconsistent
+scan or report damage, never skip a gap. This is a dependency-closed view,
+not a global instant. Refresh to see later publication. Compute maximal event
+cursors by ancestry, not entry leaves, timestamps or a shared latest pointer.
+Treat a seal as status on the preceding cursor, not a competing continuation.
+A continuation always pins the pre-seal cursor. A header counts as a position, even before the first entry. If B continues
+A:4 and A publishes A:5, both tips survive. If A merely seals at 4, only B
+remains maximal. Recheck a selected cursor and head before continuing. Never
+silently advance a selection. A concurrent advance creates another branch.
 
-A writer repairs a provably isolated partial tail after acquiring exclusive
-ownership and preserving a durable, byte-for-byte backup of the entire original
-log, protected with mode `600`. It removes only the incomplete tail, preserves
-every acknowledged record, and verifies the result before appending. If the tail
-or its boundary is ambiguous, or the backup cannot be made durable, writable
-recovery refuses and leaves the original available for inspection. This is an
-exception to the normal append-only rule, not permission to rewrite history
-during ordinary operation.
+#### Legacy import
+
+Treat `<id>.eld` as read-only format 1. Require the operator to stop old
+writers before import. No file observation proves quiescence. Parse complete
+forms, not lines, including the header and final record delimiter. Validate
+all IDs, parent links and head moves. On malformed input, even apparent torn
+EOF, refuse writable import. An unfinished form could hide a later successful
+append. Offer raw inspection and the validated prefix with byte offsets.
+Never truncate, repair or append to the original.
+
+For a clean source publish one immutable `root` file containing a format 2
+import header with source digest, byte count and ordered legacy events. Treat
+it as a sealed root at ordinal zero with the replayed head. Preserve all IDs
+and branches. Compare original bytes before and after publication and on
+subsequent opens. Importers may share the private destination directory but
+must race on the fixed no-replace root name. Reuse only an identical verified
+import. Retry an interrupted prepublication import with the source intact.
+A missing or changed source, incompatible root or mixed histories requires
+inspection, never automatic reimport or replacement.
 
 Persistence records data, not executable session state.  An extension that
 supports resume writes namespaced, persistence-safe configuration in a note
@@ -731,19 +769,17 @@ other executable state, and recorded forms are never auto-evaluated.
 
 ### 5.5 Identity
 
-Entry ids must be stable across restarts and unique within a session. A counter
-plus the session id is sufficient and keeps logs readable; do not use random
-UUIDs, which make manual log inspection painful for no benefit at this scale.
+The canonical store directory and validated session ID identify the conversation.
+Generate new session IDs with a UTC timestamp and 128-bit random hex suffix.
+Generate continuation page names as 32 lowercase hex digits. On definite
+reservation collision retry generated names, never silently change a supplied
+session ID. Exclusive publication, not randomness, establishes ownership.
 
-The format is `<session-id>-e<NNNN>`, as in `20260806T142530-a3f9-e0007`. It is
-filename-safe, sorts lexically through counter 9999, and can be searched easily.
-The reader recovers the counter from the id, so resuming a session needs no
-sidecar record. Session ids contain a UTC timestamp and four random characters
-to distinguish sessions started in the same second.
-
-Ids come from one transcript-wide counter, so after forking to an early entry the
-next id continues from the highest minted so far rather than from the fork point.
-This keeps ids unique, but means they need not be contiguous along a branch.
+`core/benedict-message.el` accepts an opaque namespace on the transcript before
+minting. Stored IDs use `<session-id>-e<decimal>@<page>`. The local counter
+starts at one per page and never rewinds on fork. Parse legacy and unstored
+`<session-id>-e<decimal>` separately. Keep imported IDs unchanged and reject
+namespace conflicts before writing. Core knows nothing about files or scans.
 
 ### 5.6 Compaction as a fork
 
@@ -1873,8 +1909,9 @@ provider-prefixed model name, a tool-profile name, named extension settings,
 the system prompt, and reserved parent/child identity fields.  It records no
 closures, credentials, buffers, processes, or forms.  Tool profiles and named
 extension assemblers are registries in the current image. Resume reuses an open
-workspace for the same log in this image. Otherwise it acquires ownership,
-resolves the model and each name afresh, creates a new executable session around
+workspace keyed by canonical store and session ID, including its live chat
+buffer. Recreate a killed buffer around the same session. Otherwise resume
+selects a snapshot (§5.4), resolves the model and each name afresh, creates a new executable session around
 the loaded transcript, and never evaluates transcript data.
 Extension name resolution is a side-effect-free preflight across the complete
 configuration.  Assembly begins only when root, model, tools, and every
@@ -1891,8 +1928,8 @@ markers, processes, windows, overlays, and hash tables are invalid and never
 reach an assembler.  Strings carrying text properties are likewise rejected;
 their visible text cannot conceal image-local property values in the log.
 
-`benedict-workspace-list` reads logs as history metadata and sorts them by log
-recency, optionally filtering by the exact recorded project root.  Resume keeps
+`benedict-workspace-list` groups tips by conversation, filters by recorded
+project root per tip and sorts by recency for display only. Resume keeps
 the transcript browsable when a recorded root, model, tool profile, or extension
 is unavailable and returns structured issues whose actions include choosing a
 replacement or browsing history.  Such a session cannot submit until its
@@ -1903,18 +1940,33 @@ root/model/tool-profile/extension data, validates and resolves the whole
 candidate, runs named assemblers only after successful resolution, and then
 persists a new configuration note on the active branch before lifting the gate.
 Candidate model, tools, prompt, root, hooks, and properties form one
-transaction.  Assembly or persistence failure cleans candidate attachments,
+transaction. Before publication, assembly or persistence failure cleans candidate attachments,
 restores the old runtime and active head, and leaves recovery gating unchanged.
+If publication is uncertain, retire the writer and reload before further work.
 The previous gate remains installed during candidate assembly and note writing;
 it is cleared only after persistence succeeds.  Root-boundary hooks are then
 reinserted after candidate extension hooks at the final session-local depth.
 The chat recovery command exposes that operation for the current workspace,
 including replacement values and disabling only the extension names reported
 unavailable while retaining valid configured extensions.
-Unanswered tool calls are displayed as unknown
-outcomes and are never implicitly dispatched.  The store reader's existing
-partial-final-record rule applies unchanged: every complete record remains
-available and the truncation is reported.
+A single sealed tip with no unresolved work resumes silently. Otherwise
+`benedict-workspace-resume` signals `benedict-workspace-choice-required` with
+structured tips unless given `:tip`. Chat shows page, head, time, last message
+and reason, including "possibly still active" for unsealed pages. Offer refresh,
+inspect in separate read-only buffers, compare from the common cursor, continue
+and cancel. Preview never attaches a writer, runs assemblers or dispatches.
+Selection creates a child, not a merge. Other maximal tips remain choices on
+future opens. A live workspace wins over a new selection until explicitly closed.
+`benedict-workspace-close` refuses busy sessions, seals idle ones, detaches and
+unregisters by object identity. Repeat close is harmless. Buffer death is not
+close. Failed construction unwinds attachments and retires any claimed writer.
+
+Use the assistant entry ID and call ID together as intent before dispatch, and matching tool
+results as outcomes. Require a published intent before effects. Include pending
+approval and process identities in inert notes when their lifetime extends past
+the call, with terminal notes on resolution. Missing outcomes remain unknown,
+including after selection. Never reconstruct grants, retry calls or restart
+processes. Show the uncertainty and warn that project changes are shared.
 
 Workspace request preparation, provider dispatch, tool handler entry, and
 extension assembly dynamically bind the captured absolute root as
@@ -2942,22 +2994,12 @@ A typeless property is unusable by a provider's strict-tool mode, so a missing
 `describe-function` is the DSL's documentation (§10.2), and a documented set that
 is also the real set is worth more than a convenience that only some authors find.
 
-**D9. Entry ids are `<session-id>-e<NNNN>`.** *(§5.5)*
-§5.5 fixes the ingredients but not the format. This one is filename-safe, sorts,
-greps, and lets the counter be recovered by regexp — so a reload restores it from
-the ids themselves rather than from a sidecar record that could disagree with
-them. Ids come from one transcript-wide counter, so they are unique but not
-contiguous along a branch.
+**D9. Namespace entries by writer page.** (§5.5)
+Two resumes can inherit the same counter. Exclusive page names separate them.
 
-**D10. Malformed session logs load; unreadable formats do not.** *(§5.4, P3)*
-A crash can truncate the final record. Warning and returning everything that
-parsed is strictly better than refusing the session, since recoverability is the
-entire justification for write-through in the first place;
-`benedict-store-strict-load` exists for callers that need to know a log was
-clean. The exception is a `:format` the reader does not know, which always
-signals — mis-parsing a future format silently is worse than declining to read
-it. `write-region-inhibit-fsync` defaults to `t` in batch and must be bound back
-to nil, or P3 holds only in interactive sessions.
+**D10. Continue from published records only.** (§5.4, P3)
+A complete staged form is not a commit. Keep damaged data for inspection and
+refuse ambiguous recovery rather than silently losing a later record.
 
 **D11. The transcript tree is session-independent.** *(§3.2, §4.1)*
 §3.2 assigns tree accessors to `benedict-message.el` and §4.1 lists them on the
