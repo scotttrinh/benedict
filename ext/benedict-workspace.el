@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-project "0.1.0") (benedict-recovery "0.1.0") (benedict-store "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-project "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-store "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -21,6 +21,7 @@
 (require 'benedict-tool)
 (require 'benedict-project)
 (require 'benedict-recovery)
+(require 'benedict-retry)
 (require 'benedict-store)
 
 (define-error 'benedict-workspace-error "Benedict workspace error" 'benedict-error)
@@ -108,6 +109,7 @@ Each function receives no arguments and returns tool ids or tool objects.")
 
 (defun benedict-workspace-close (workspace)
   "Seal and detach idle WORKSPACE, mutating it and returning WORKSPACE.
+A pending automatic retry is cancelled before sealing, even if sealing fails.
 A retired session cannot dispatch again.  A stale or already closed workspace
 is unchanged.  Signal
 `benedict-workspace-error' if its session is busy; propagate store errors if
@@ -118,6 +120,7 @@ sealing fails.  Buffer death does not close a workspace."
       (unless (and (eq (benedict-session-state session) 'idle)
                    (null (benedict-session-run session)))
         (signal 'benedict-workspace-error (list "Workspace is busy" workspace)))
+      (benedict-retry-cancel session)
       (let ((store (benedict-store-for-session session)))
         (unwind-protect
             (benedict-store-close store (benedict-session-head session))

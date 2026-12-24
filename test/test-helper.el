@@ -285,7 +285,8 @@ so that concurrent sessions in one test do not pollute each other."
     benedict-request-prepare-functions
     benedict-tool-result-filter-functions
     benedict-tool-dispatch-functions
-    benedict-http-result-filter-functions)
+    benedict-http-result-filter-functions
+    benedict-retry-pending-change-functions)
   "Global hook variables the test helpers restore.
 
 Restored by setting the default value, so a buffer-local value a test

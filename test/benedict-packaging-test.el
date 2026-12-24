@@ -98,7 +98,8 @@
          (vui-source (expand-file-name "vui" root))
          (output (expand-file-name "tarballs" root))
          (distro (benedict-packaging-test--spec 'benedict-distro))
-         (fake (benedict-packaging-test--spec 'benedict-fake)))
+         (fake (benedict-packaging-test--spec 'benedict-fake))
+         (vercel (benedict-packaging-test--spec 'benedict-vercel)))
     (unwind-protect
         (progn
           (make-directory vui-source)
@@ -109,10 +110,15 @@
               (copy-file file (expand-file-name library vui-source))))
           (let ((artifacts
                  (mapcar (lambda (spec) (benedict-package-build spec output))
-                         (append (benedict-packaging-test--dependency-closure distro)
-                                 (list fake)))))
+                         (seq-filter
+                          (lambda (spec)
+                            (or (memq spec (benedict-packaging-test--dependency-closure distro))
+                                (memq spec (benedict-packaging-test--dependency-closure vercel))
+                                (eq spec fake)))
+                          benedict-packages))))
             (benedict-packaging-test--installed-child
              root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
+          (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-http-retry))
           (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-start))
           (benedict-packaging-test--installed-child
            root `(benedict-installed-artifacts-resume ',treesit-extra-load-path))

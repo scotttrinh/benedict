@@ -69,6 +69,11 @@ or nil."
   :type 'function
   :group 'benedict-retry)
 
+(defvar benedict-retry-pending-change-functions nil
+  "Functions called when an automatic retry becomes pending or stops pending.
+Each function receives (SESSION PENDING), where PENDING is t or nil.  Return
+values are ignored.")
+
 (defvar benedict-retry--states (make-hash-table :test 'eq :weakness 'key)
   "Weak map from sessions to retry bookkeeping plists.")
 
@@ -107,13 +112,16 @@ Return non-nil when a retry was pending."
 
 (defun benedict-retry--cancel (session &optional forget)
   "Cancel SESSION's pending timer; when FORGET, discard its budget too."
-  (when-let* ((state (gethash session benedict-retry--states))
-              (timer (plist-get state :timer)))
-    (cancel-timer timer)
-    (setq state (plist-put state :timer nil))
-    (puthash session state benedict-retry--states))
-  (when forget
-    (remhash session benedict-retry--states)))
+  (let* ((state (gethash session benedict-retry--states))
+         (timer (plist-get state :timer)))
+    (when timer
+      (cancel-timer timer)
+      (setq state (plist-put state :timer nil))
+      (puthash session state benedict-retry--states))
+    (when forget
+      (remhash session benedict-retry--states))
+    (when timer
+      (run-hook-with-args 'benedict-retry-pending-change-functions session nil))))
 
 (defun benedict-retry--timer-fired (session timer entry-id model)
   "Retry SESSION if TIMER still belongs to ENTRY-ID under MODEL."
@@ -121,7 +129,9 @@ Return non-nil when a retry was pending."
     (when (eq timer (plist-get state :timer))
       (setq state (plist-put state :timer nil))
       (puthash session state benedict-retry--states)
-      (when (and (eq (benedict-session-state session) 'idle)
+      (run-hook-with-args 'benedict-retry-pending-change-functions session nil)
+      (when (and (eq state (gethash session benedict-retry--states))
+                 (eq (benedict-session-state session) 'idle)
                  (equal (benedict-session-head session) entry-id)
                  (equal (benedict-session-model session) model)
                  (benedict-retry-eligible-p session))
@@ -146,7 +156,8 @@ Return non-nil when a retry was pending."
     (setq state (plist-put state :timer timer))
     (setq state (plist-put state :entry-id entry-id))
     (setq state (plist-put state :model model))
-    (puthash session state benedict-retry--states)))
+    (puthash session state benedict-retry--states)
+    (run-hook-with-args 'benedict-retry-pending-change-functions session t)))
 
 (defun benedict-retry--on-run-start (session)
   "Cancel stale retry state before a non-retry run for SESSION."

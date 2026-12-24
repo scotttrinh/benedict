@@ -476,7 +476,9 @@ style the rest of the message as code until its partner turned up."
     (benedict-chat-test--installed
       (benedict-chat-install)
       (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-entry-update))
-                              benedict-entry-update-functions))))))
+                              benedict-entry-update-functions)))
+      (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-retry-pending-change))
+                              benedict-retry-pending-change-functions))))))
 
 (provide 'benedict-chat-test)
 ;;; benedict-chat-test.el ends here

@@ -19,7 +19,7 @@
 (require 'benedict-models)
 (require 'benedict-process)
 (require 'benedict-recovery)
-(require 'benedict-retry)
+(require 'benedict-retry-http)
 (require 'benedict-skills)
 (require 'benedict-store)
 (require 'benedict-workspace)
@@ -67,7 +67,7 @@ replaces it.  The selected tools determine whether a project-root eval context
 is attached.  The default visibly assembles project/store recovery, retry,
 structured files and introspection, processes, approvals, model controls, and
 Agent Skills from milestones A1--B1."
-  (benedict-retry-install)
+  (benedict-retry-http-install)
   (benedict-distro--assemble
    (benedict-workspace-create
     :directory directory :model model :tool-profile tool-profile
@@ -80,7 +80,7 @@ DIRECTORY selects the store and TIP selects a snapshot position.  Live
 workspaces take precedence over TIP.  Restore the recorded prompt and attach
 project-root eval context when eval is selected.  Preserve an existing context
 on a live workspace.  Propagate workspace and store conditions."
-  (benedict-retry-install)
+  (benedict-retry-http-install)
   (benedict-distro--assemble
    (benedict-workspace-resume session-id :directory directory :tip tip)))
 (provide 'benedict-distro)

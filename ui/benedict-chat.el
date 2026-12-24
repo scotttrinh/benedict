@@ -443,6 +443,14 @@ is (SESSION OLD NEW) and whose return value is ignored."
     (benedict-chat--refresh-header session))
   nil)
 
+(defun benedict-chat-on-retry-pending-change (session _pending)
+  "Redraw SESSION's header when its automatic retry changes.  Return nil.
+For `benedict-retry-pending-change-functions', called with (SESSION PENDING);
+return values are ignored."
+  (benedict-chat--in-buffer session
+    (benedict-chat--refresh-header session))
+  nil)
+
 (defun benedict-chat-on-tool-start (session invocation)
   "Note that INVOCATION is running, for SESSION's header line.  Return nil.
 
@@ -467,6 +475,7 @@ Intended for `benedict-tool-end-functions', whose calling convention is
   "Recompute the header line for SESSION in the current buffer."
   (setq header-line-format
         (concat (benedict-chat-header-line session)
+                (when (benedict-retry-pending-p session) "  (retry pending)")
                 (when benedict-chat--active-tool
                   (format "  running %s" benedict-chat--active-tool))))
   (force-mode-line-update))
@@ -488,6 +497,7 @@ no attached buffer."
   (add-hook 'benedict-entry-end-functions #'benedict-chat-on-entry-end)
   (add-hook 'benedict-head-change-functions #'benedict-chat-on-head-change)
   (add-hook 'benedict-state-change-functions #'benedict-chat-on-state-change)
+  (add-hook 'benedict-retry-pending-change-functions #'benedict-chat-on-retry-pending-change)
   (add-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (add-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
   t)
@@ -500,6 +510,7 @@ Does not detach any session or kill any buffer."
   (remove-hook 'benedict-entry-end-functions #'benedict-chat-on-entry-end)
   (remove-hook 'benedict-head-change-functions #'benedict-chat-on-head-change)
   (remove-hook 'benedict-state-change-functions #'benedict-chat-on-state-change)
+  (remove-hook 'benedict-retry-pending-change-functions #'benedict-chat-on-retry-pending-change)
   (remove-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (remove-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
   t)
@@ -922,9 +933,12 @@ Interactively, prompt only for recovery categories currently present.  Signal
 
 ;;;###autoload
 (defun benedict-chat-abort ()
-  "Abort this buffer's session.  Idempotent when it is already idle."
+  "Abort this buffer's session and cancel any pending automatic retry.
+Idempotent when the session is idle without a pending retry."
   (interactive)
-  (benedict-session-abort (benedict-chat--session-or-error)))
+  (let ((session (benedict-chat--session-or-error)))
+    (benedict-retry-cancel session)
+    (benedict-session-abort session)))
 
 ;;;###autoload
 (defun benedict-chat-retry ()

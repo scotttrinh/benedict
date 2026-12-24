@@ -64,6 +64,7 @@
                   (benedict-entry-end-functions . benedict-chat-on-entry-end)
                   (benedict-head-change-functions . benedict-chat-on-head-change)
                   (benedict-state-change-functions . benedict-chat-on-state-change)
+                  (benedict-retry-pending-change-functions . benedict-chat-on-retry-pending-change)
                   (benedict-tool-start-functions . benedict-chat-on-tool-start)
                   (benedict-tool-end-functions . benedict-chat-on-tool-end)))
     (should-not (memq (cdr pair) (symbol-value (car pair)))))
@@ -215,6 +216,188 @@
           (should-not (memq 'eval-elisp tool-ids))
           (should (equal (plist-get request :system-prompt) prompt)))
         (benedict-workspace-close resumed)))))
+
+(defvar benedict-installed-artifacts--queue nil
+  "Deferred work for the installed HTTP retry test.")
+
+(defun benedict-installed-artifacts--drain ()
+  "Run deferred thunks to quiescence."
+  (let ((steps 0))
+    (while (and benedict-installed-artifacts--queue (< steps 200))
+      (funcall (pop benedict-installed-artifacts--queue))
+      (cl-incf steps))
+    (should-not benedict-installed-artifacts--queue)))
+
+(defun benedict-installed-artifacts--http-result (call status body)
+  "Deliver STATUS and BODY through the captured HTTP process CALL."
+  (let ((config (with-temp-buffer
+                  (insert-file-contents (nth 2 (plist-get call :command)))
+                  (buffer-string))))
+    (should (string-match "--dump-header \"\\([^\"]+\\)\"" config))
+    (with-temp-file (match-string 1 config)
+      (insert (format "HTTP/1.1 %d test\r\nRetry-After: 7\r\n\r\n" status))))
+  (funcall (plist-get call :filter) 'installed-process body)
+  (funcall (plist-get call :sentinel) 'installed-process "finished"))
+
+(defvar benedict-installed-artifacts--calls nil
+  "Captured HTTP process calls for retry scenarios.")
+(defvar benedict-installed-artifacts--timers nil
+  "Captured timers for retry scenarios.")
+(defvar benedict-installed-artifacts--cancelled nil
+  "Cancelled timers for retry scenarios.")
+
+(defun benedict-installed-artifacts--retry-header (buffer)
+  "Return BUFFER's displayed header text."
+  (with-current-buffer buffer header-line-format))
+
+(defun benedict-installed-artifacts--retry-failure (session buffer status)
+  "Submit through BUFFER and deliver STATUS to SESSION."
+  (with-current-buffer buffer (benedict-chat-send "Try the gateway"))
+  (benedict-installed-artifacts--drain)
+  (should (= (length benedict-installed-artifacts--calls) 1))
+  (benedict-installed-artifacts--http-result
+   (car benedict-installed-artifacts--calls) status
+   "{\"error\":{\"message\":\"gateway failure\"}}")
+  (benedict-installed-artifacts--drain)
+  (should (eq (benedict-session-state session) 'idle))
+  (should (eq (benedict-entry-meta-get
+               (car (last (benedict-session-path session))) :stop-reason) 'error))
+  (with-current-buffer buffer
+    (should (string-search "gateway failure" (buffer-string)))))
+
+(defun benedict-installed-artifacts--retry-success (workspace)
+  "Check that a retry in WORKSPACE is visible and then completes."
+  (let* ((session (benedict-workspace-session workspace))
+         (buffer (benedict-chat-buffer-for-session session)))
+    (benedict-installed-artifacts--retry-failure session buffer 429)
+    (should (benedict-retry-pending-p session))
+    (should (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+    (should (= (length benedict-installed-artifacts--timers) 1))
+    (should (= (plist-get (car benedict-installed-artifacts--timers) :delay) 7))
+    (funcall (plist-get (car benedict-installed-artifacts--timers) :callback))
+    (benedict-installed-artifacts--drain)
+    (should (= (length benedict-installed-artifacts--calls) 2))
+    (benedict-installed-artifacts--http-result
+     (car benedict-installed-artifacts--calls) 200
+     (concat "event: response.output_item.added\ndata: {\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n"
+             "event: response.output_text.delta\ndata: {\"output_index\":0,\"delta\":\"retry succeeded\"}\n\n"
+             "event: response.output_item.done\ndata: {\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n"
+             "event: response.completed\ndata: {\"response\":{}}\n\n"))
+    (benedict-installed-artifacts--drain)
+    (let ((assistants (seq-filter #'benedict-entry-assistant-p
+                                  (benedict-session-path session))))
+      (should (= (length assistants) 2))
+      (should (eq (benedict-entry-meta-get (car assistants) :stop-reason) 'error))
+      (should (equal (benedict-entry-text (cadr assistants)) "retry succeeded")))
+    (with-current-buffer buffer
+      (should (string-search "gateway failure" (buffer-string)))
+      (should (string-search "retry succeeded" (buffer-string))))
+    (should-not (benedict-retry-pending-p session))
+    (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))))
+
+(defun benedict-installed-artifacts--retry-unauthorized (workspace)
+  "Check WORKSPACE does not retry an authentication failure."
+  (let ((session (benedict-workspace-session workspace))
+        (buffer (benedict-chat-buffer-for-session (benedict-workspace-session workspace))))
+    (benedict-installed-artifacts--retry-failure session buffer 401)
+    (should-not (benedict-retry-pending-p session))
+    (should-not benedict-installed-artifacts--timers)
+    (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+    (should (= (length benedict-installed-artifacts--calls) 1))))
+
+(defun benedict-installed-artifacts--retry-abort (workspace)
+  "Check chat abort cancels WORKSPACE's pending retry."
+  (let ((session (benedict-workspace-session workspace))
+        (buffer (benedict-chat-buffer-for-session (benedict-workspace-session workspace))))
+    (benedict-installed-artifacts--retry-failure session buffer 429)
+    (should (benedict-retry-pending-p session))
+    (let ((timer (car benedict-installed-artifacts--timers))
+          (pending-header (benedict-installed-artifacts--retry-header buffer)))
+      (with-current-buffer buffer (call-interactively #'benedict-chat-abort))
+      (should-not (benedict-retry-pending-p session))
+      (should (memq timer benedict-installed-artifacts--cancelled))
+      (should (string-search "retry pending" pending-header))
+      (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+      (funcall (plist-get timer :callback))
+      (benedict-installed-artifacts--drain)
+      (should (= (length benedict-installed-artifacts--calls) 1)))))
+
+(defun benedict-installed-artifacts--retry-close (workspace)
+  "Check closing WORKSPACE cancels its pending retry."
+  (let ((session (benedict-workspace-session workspace))
+        (buffer (benedict-chat-buffer-for-session (benedict-workspace-session workspace))))
+    (benedict-installed-artifacts--retry-failure session buffer 429)
+    (should (benedict-retry-pending-p session))
+    (let ((timer (car benedict-installed-artifacts--timers)))
+      (benedict-workspace-close workspace)
+      (should-not (benedict-retry-pending-p session))
+      (should (memq timer benedict-installed-artifacts--cancelled))
+      (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+      (funcall (plist-get timer :callback))
+      (benedict-installed-artifacts--drain)
+      (should (= (length benedict-installed-artifacts--calls) 1)))))
+
+(defun benedict-installed-artifacts--retry-case (scenario)
+  "Run installed SCENARIO after both create and resume, without network access."
+  (let* ((process-environment (copy-sequence process-environment))
+         (model (benedict-model-create :id "offline/model" :name "Offline"
+                                       :provider 'vercel-ai-gateway
+                                       :api 'openai-responses))
+         (benedict-http-timeout nil))
+    (setenv "AI_GATEWAY_API_KEY" "offline-test-key")
+    (cl-letf (((symbol-function 'benedict-provider-vercel--catalog)
+               (lambda (&optional _) (list model)))
+              ((symbol-function 'benedict-http-request-sync)
+               (lambda (&rest _) (error "Unexpected network request"))))
+      (dolist (mode '(create resume))
+        (benedict-retry-http-uninstall)
+        (let* ((workspace (benedict-chat-new-project-session default-directory model))
+               (session (benedict-workspace-session workspace)))
+          (when (eq mode 'resume)
+            (benedict-workspace-close workspace)
+            (benedict-retry-http-uninstall)
+            (setq workspace (benedict-chat-resume-project-session
+                             (benedict-session-id session))))
+          (let ((benedict-installed-artifacts--queue nil)
+                (benedict-core-defer-function
+                 (lambda (thunk)
+                   (setq benedict-installed-artifacts--queue
+                         (append benedict-installed-artifacts--queue (list thunk)))))
+                (benedict-installed-artifacts--calls nil)
+                (benedict-installed-artifacts--timers nil)
+                (benedict-installed-artifacts--cancelled nil))
+            (cl-letf (((symbol-function 'benedict-http-available-p) (lambda () t))
+                      ((symbol-function 'make-process)
+                       (lambda (&rest args) (push args benedict-installed-artifacts--calls)
+                         'installed-process))
+                      ((symbol-function 'process-send-string) #'ignore)
+                      ((symbol-function 'process-live-p) (lambda (_) nil))
+                      ((symbol-function 'process-status) (lambda (_) 'exit))
+                      ((symbol-function 'process-exit-status) (lambda (_) 0))
+                      ((symbol-function 'run-at-time)
+                       (lambda (delay _repeat callback &rest _)
+                         (let ((timer (list :delay delay :callback callback)))
+                           (push timer benedict-installed-artifacts--timers) timer)))
+                      ((symbol-function 'cancel-timer)
+                       (lambda (timer) (push timer benedict-installed-artifacts--cancelled))))
+              (unwind-protect (funcall scenario workspace)
+                (benedict-workspace-close workspace)
+                (benedict-retry-http-uninstall)))))))))
+
+(ert-deftest benedict-installed-artifacts-http-retry-success ()
+  (benedict-installed-artifacts--retry-case #'benedict-installed-artifacts--retry-success))
+(ert-deftest benedict-installed-artifacts-http-retry-unauthorized ()
+  (benedict-installed-artifacts--retry-case #'benedict-installed-artifacts--retry-unauthorized))
+(ert-deftest benedict-installed-artifacts-http-retry-abort ()
+  (benedict-installed-artifacts--retry-case #'benedict-installed-artifacts--retry-abort))
+(ert-deftest benedict-installed-artifacts-http-retry-close ()
+  (benedict-installed-artifacts--retry-case #'benedict-installed-artifacts--retry-close))
+
+(defun benedict-installed-artifacts-http-retry ()
+  "Run installed gateway retry scenarios as isolated ERT tests."
+  (require 'benedict-distro)
+  (require 'benedict-vercel)
+  (ert-run-tests-batch-and-exit "^benedict-installed-artifacts-http-retry-"))
 
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
