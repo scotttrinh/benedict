@@ -1,12 +1,79 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phases 0–2 verified; phases 3–8 remain open.
+**Status:** Phases 0–2 verified; phase 3 is being redesigned; phases 3–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
+## Handoff: page-based storage under discussion
+
+Continue in the `first-release` branch and worktree at
+`../.workspaces/first-release` relative to the `main` worktree. The last phase 2
+implementation commit is `8b45d73`. The `main` and `daily-driver` worktrees contain
+separate user changes; do not overwrite them or depend on their uncommitted files.
+
+**Phase 3 below and SPEC-002 R4 still describe the earlier exclusive-writer,
+one-log design.** They do not yet describe the direction discussed with the user
+below. No page-based storage has been implemented or verified. Before implementing
+phase 3, finish the design and reconcile SPEC-001 §§5.4–5.5 and §9.3.1,
+SPEC-002 R4, and this plan. Obtain approval for the revised spec and plan before
+building it.
+
+### Direction discussed
+
+- The user accepted one logical conversation identity across restarts, with each
+  independent writable resume creating its own log rather than sharing a writer. Reopening
+  a live workspace in the same Emacs should reuse its session and buffer; identify it by
+  store location as well as session ID. Concurrent continuations can become branches
+  without silently discarding either one.
+- The user suggested making pages first-class storage objects. A proposed continuation
+  records its exact starting point; entries retain their identities and ancestry. The
+  precise page format, entry ID scheme, and public API are not yet settled. A new page
+  would need exclusive creation, not a check-then-create sequence.
+- The user wants divergent or interrupted histories presented like Emacs auto-save
+  recovery. The proposed interaction offers inspection and comparison, then lets the user
+  choose a continuation. Inspection uses a separate read-only preview. Preserve other
+  histories; do not silently merge them, rerun unanswered tool calls, or restore grants.
+  One clean continuation should not prompt.
+- The user also suggested a lossless defragmentation helper for non-divergent page chains.
+  It would preserve entry IDs, parent links, head changes, and branches. Do not rewrite or
+  delete pages that another reader or writer may need. Physical cleanup is not yet designed.
+  This is separate from phase 7 model-context compaction, which creates a summary branch.
+
+### Open work and constraints
+
+- Define safe page creation, publication, sealing, and snapshots while another writer is
+  active. A readable record is not proof that its writer acknowledged or durably synced
+  it. Define how a page refers to a stable starting record and handles partial writes,
+  collisions, and crashes. Network and synced filesystems have not been qualified.
+- Design legacy single-log migration and recovery without losing acknowledged entries.
+  The earlier approved policy, drafted in SPEC-001 §5.4 and SPEC-002 R4, backs up the
+  original before removing a provably isolated torn tail and refuses ambiguous damage.
+  Whether new pages make that repair unnecessary, and how the policy applies to legacy
+  logs, remain open. Do not silently discard or rewrite original data.
+- Preserve unknown outcomes for in-flight tools, processes, and approvals. Page isolation
+  protects transcript writes, not concurrent changes to project files. Decide how to list
+  and select branch tips without a shared mutable `latest` pointer.
+- Neither an external writer helper nor an in-Emacs SQLite lock is an accepted design.
+  Disposable probes found that opening and closing another descriptor to the SQLite
+  sidecar within the owning Emacs process could release its lock. The helper and filesystem
+  checks were prototypes, not an implemented solution. Temporary probe files were not
+  committed and may be gone.
+
+The existing store still opens a single log without exclusive creation, and independent
+resumes can mint duplicate entry IDs. Appending after a torn record can hide a later
+entry on replay. Despite the existing `benedict-store--write-form` docstring, printed
+symbols can contain literal newlines, so physical lines are not reliable record
+boundaries. The current session-ID generator also uses only four hex characters after
+its timestamp; a page design must not rely on that alone to avoid collisions.
+
+Phase 4 still needs to fix the installed chat's missing live reply. Emacs 29.1 package
+floors and both separately authorized live checks remain unverified. The most recent full
+suite recorded below is the 638-test run on `4e1a08f`, not a full run on the latest code;
+focused phase 0–2 verification is recorded with each phase.
+
 ## Candidate baseline
 
-The current implementation baseline is the clean `first-release` tree at `4e1a08f`.
+The initial implementation baseline was the clean `first-release` tree at `4e1a08f`.
 `9825fb1` put the release documents on top of `663509f`. `418ebc3` integrated the
 previously staged `daily-driver` skill fix and its review corrections: the loaded
 instruction text and its literal-byte identity come from one snapshot, property-free
@@ -20,8 +87,9 @@ and `vui` 1.3.0 for UI. The UI uses built-in `markdown-ts-mode`, with no
 installation is explicit; without both grammars, chat stays readable as plain text
 with no download. A fence label never invokes a native major mode (SPEC-001 §12.2).
 Nix supplies the dependencies for tests and lint without an Eask or package-archive
-bootstrap. The favorites completion test no longer includes the registered Vercel
-catalog; malformed Vercel row handling still needs its own acceptance coverage.
+bootstrap. At this baseline the favorites completion test no longer included the
+registered Vercel catalog, but malformed Vercel rows still needed coverage. Phase 1
+addressed that separately, as recorded below.
 
 On clean `4e1a08f`, using the Nix-pinned Emacs 31.1:
 
@@ -172,10 +240,16 @@ and resumed failure, duplicate continuations, replacement runs, and a fresh subm
   establishes that the old owner is dead. Do not take ownership on age alone. When
   ownership is uncertain, refuse to write. Ensure cleanup from the old owner cannot
   release a replacement owner's lock.
+- For a provably isolated incomplete tail, hold ownership while creating and syncing a
+  mode-`600`, byte-for-byte backup of the original, then remove only that tail and verify
+  the log before appending. Refuse writable recovery without changing ambiguous damage
+  or when a durable backup cannot be made. Test an incomplete record followed by a
+  complete later record: recovery must refuse without altering the original.
 - Add a same-image duplicate resume test and a two-process test with an explicit ready
   signal. Stop the owner, reacquire, append, and reload in strict mode. Exercise failed
-  acquisition, crashed-owner recovery, and two independent sessions. Update tests that
-  previously used simultaneous writable handles as a shortcut for restart.
+  acquisition, crashed-owner recovery, torn-tail repair and refusal, and two independent
+  sessions. Update tests that previously used simultaneous writable handles as a
+  shortcut for restart.
 
 **Exit:** Run `test/benedict-store-test.el`, `test/benedict-store-session-test.el`,
 `test/benedict-workspace-test.el`, and `test/benedict-recovery-test.el`. Every

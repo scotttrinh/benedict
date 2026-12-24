@@ -86,6 +86,12 @@ tool call, or pending approval is not a request to repeat the operation. Recover
 reports unknown outcomes for inspection and restores no grants. A transcript fork moves
 the conversation head; it does not undo filesystem changes.
 
+If a crash leaves a provably isolated incomplete tail, recovery removes only that tail
+after making a durable, byte-for-byte backup of the original log with mode `600`. If
+isolation or backup durability cannot be established, writable recovery refuses without
+changing the original; read-only inspection remains available. No acknowledged entry may
+be lost.
+
 ### R5. Apply project instructions to the paths the agent uses
 
 The root `AGENTS.md` applies throughout the captured project. A structured file access

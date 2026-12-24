@@ -659,10 +659,11 @@ effects, network calls, or any other tool side effect.
 
 ### 5.4 Log format
 
-A log contains one `read`-able s-expression per line. It has three record types,
-distinguished by a top-level `:type`. Entry records omit this field; only their
-content blocks have a `:type`, so the reader can identify entries without
-version-specific parsing.
+A log contains a sequence of `read`-able s-expressions, each followed by a
+newline. A printed symbol may itself contain a newline, so physical lines are
+not record boundaries. The log has three record types, distinguished by a
+top-level `:type`. Entry records omit this field; only their content blocks have
+a `:type`, so the reader can identify entries without version-specific parsing.
 
 ```elisp
 (:type header :format 1 :session-id "20260806T142530-a3f9" :created 1785...)
@@ -694,7 +695,7 @@ can produce a truncated, unreadable, or non-durable log:
 |---|---|
 | `print-length`, `print-level` nil | Prevents interactive print settings from truncating long content to `...`. |
 | `print-circle t` | Prevents `prin1` from looping on a cyclic value and emits labels that `read` understands. |
-| `print-escape-newlines`, `print-escape-control-characters` | Keeps each record on one physical line. |
+| `print-escape-newlines`, `print-escape-control-characters` | Escapes newlines and control characters in strings. Symbols can still contain literal newlines. |
 | `coding-system-for-write 'utf-8-emacs-unix` | Preserves Emacs's internal representation and uses LF on every platform. Pair it with an explicit `coding-system-for-read`. |
 | `write-region-inhibit-fsync` nil | Preserves per-entry durability in batch and `--script` runs, where this variable defaults to non-nil. |
 
@@ -708,6 +709,15 @@ A crash can leave a partial final record. By default, the reader warns and
 returns every complete record before it. Callers may request strict parsing when
 they need to reject any malformed log. An unknown `:format` always signals an
 error because the reader cannot safely infer a future record format.
+
+A writer repairs a provably isolated partial tail after acquiring exclusive
+ownership and preserving a durable, byte-for-byte backup of the entire original
+log, protected with mode `600`. It removes only the incomplete tail, preserves
+every acknowledged record, and verifies the result before appending. If the tail
+or its boundary is ambiguous, or the backup cannot be made durable, writable
+recovery refuses and leaves the original available for inspection. This is an
+exception to the normal append-only rule, not permission to rewrite history
+during ordinary operation.
 
 Persistence records data, not executable session state.  An extension that
 supports resume writes namespaced, persistence-safe configuration in a note
@@ -1862,9 +1872,10 @@ versioned, persistence-safe plist.  Version 1 records the absolute root, the
 provider-prefixed model name, a tool-profile name, named extension settings,
 the system prompt, and reserved parent/child identity fields.  It records no
 closures, credentials, buffers, processes, or forms.  Tool profiles and named
-extension assemblers are registries in the current image.  Resume resolves the
-model and each name afresh, creates a new executable session around the loaded
-transcript, reattaches the existing store, and never evaluates transcript data.
+extension assemblers are registries in the current image. Resume reuses an open
+workspace for the same log in this image. Otherwise it acquires ownership,
+resolves the model and each name afresh, creates a new executable session around
+the loaded transcript, and never evaluates transcript data.
 Extension name resolution is a side-effect-free preflight across the complete
 configuration.  Assembly begins only when root, model, tools, and every
 extension resolve.  If an assembler fails, the workspace restores session
@@ -2726,8 +2737,8 @@ pi generates catalogs at build time. Benedict resolves them at runtime with an
 on-disk cache and an offline fallback, preserving P8 (§7.6).
 
 **S-expression session logs.**
-pi uses JSONL. Benedict uses one `read`-able form per line — native types, no
-schema translation, and `read` reconstructs the entry directly (§5.4).
+pi uses JSONL. Benedict appends `read`-able forms with native types and no
+schema translation; `read` reconstructs each entry directly (§5.4).
 
 ### 13.3 One risk pi does not have
 
