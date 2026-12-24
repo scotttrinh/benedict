@@ -1,10 +1,10 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phases 0–2 verified; phase 3 design approved; phases 3–8 remain open.
+**Status:** Phases 0–3 verified; phases 4–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
-## Handoff: phase 3 implementation
+## Handoff: phase 4 installed chat
 
 Work on `first-release` in `../.workspaces/first-release` relative to `main`.
 Leave the separate `main` and `daily-driver` changes alone. Phase 2 ended at
@@ -14,15 +14,12 @@ not writer lifetimes. A fork starts a successor page even in the same Emacs.
 Phase 7 will publish a summary and its branch choice in one header so a crash
 cannot strand the user at a rewind. Ordinary turns share a page.
 
-The current store still shares one file and resumes the same counter twice.
-The earlier exclusive-writer proposal is superseded. An external writer was
-not accepted. A disposable SQLite probe lost its sidecar lock after another
-descriptor closed in the same Emacs. Neither approach is a fallback.
+Phase 3 uses pages only. Reopening a live workspace reuses its session and
+buffer. For competing or interrupted histories, inspect or compare the tips
+before continuing. Cancel leaves the store unchanged.
 
-Phase 4 still needs to fix the installed chat's missing live reply. Emacs 29.1 package
-floors and both separately authorized live checks remain unverified. The most recent full
-suite recorded below is the 638-test run on `4e1a08f`, not a full run on the latest code;
-focused phase 0–2 verification is recorded with each phase.
+Phase 4 still needs to fix the installed chat's missing live reply. Emacs 29.1
+package floors and both separately authorized live checks remain unverified.
 
 ## Candidate baseline
 
@@ -250,6 +247,13 @@ outcome passes with the focused suites and `nix run .#lint`.
 recovery and chat suites, then `nix run .#test` and `nix run .#lint`. Record
 versions, results and remaining filesystem limits. Do not infer Emacs 29.1
 support from the Nix run.
+
+**Verified:** On Nix Emacs 31.1, `nix run .#test` passed 736/736 and
+`nix run .#lint` exited 0 on the final phase 3 code. Coverage includes concurrent
+writers, process death around publication, installed restart, and scrolling the
+chooser from a real terminal minibuffer. Only local filesystems supporting
+atomic no-replace hard links are in scope. Network and synced stores and
+power-loss durability remain unsupported.
 
 **Deferred:** A lossless defragmenter may export a sealed linear chain as a
 verified optional replay cache keyed by original cursors. Compare every ID,
