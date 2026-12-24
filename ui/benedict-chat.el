@@ -711,13 +711,140 @@ a provider-prefixed model name.  Return the created workspace."
     (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
     workspace))
 
+(defun benedict-chat--choice-transcript (tip)
+  "Load TIP without attaching a writer or assembling extensions."
+  (benedict-store-load (benedict-store-tip-session-id tip)
+                       :directory (benedict-store-tip-directory tip) :tip tip))
+
+(defun benedict-chat--choice-details (tip transcript &optional competing)
+  "Return display metadata for TIP and its TRANSCRIPT.
+COMPETING means another maximal tip is present."
+  (let* ((session (benedict-session-create :transcript transcript))
+         (last-message (car (last (seq-filter
+                                   (lambda (entry) (memq (benedict-entry-role entry)
+                                                         '(user assistant)))
+                                   (benedict-session-path session)))))
+         (calls (benedict-recovery-unknown-tool-calls session))
+         (operations (benedict-recovery-unknown-operations session)))
+    (format "Page: %s  Head: %s\nTime: %s\nLast message: %s\nReason: %s%s%s\n"
+            (car (benedict-store-tip-cursor tip)) (or (benedict-store-tip-head tip) "(empty)")
+            (format-time-string "%Y-%m-%d %H:%M:%S %Z" (benedict-store-tip-time tip))
+            (if last-message (benedict-entry-text last-message) "(none)")
+            (if (benedict-store-tip-sealed tip) "sealed" "possibly still active (unsealed)")
+            (if competing "; competing histories" "")
+            (if (or calls operations)
+                (format "; unknown calls: %S; unknown operations/approvals: %S" calls operations)
+              ""))))
+
+(defun benedict-chat--choice-insert-history (transcript &optional base)
+  "Insert TRANSCRIPT entries not present in BASE, including their parent IDs."
+  (dolist (entry (benedict-transcript-entries transcript))
+    (unless (and base (benedict-transcript-entry base (benedict-entry-id entry)))
+      (insert (format "\n%s  %s  parent: %s\n%s\n"
+                      (benedict-entry-id entry) (benedict-entry-role entry)
+                      (or (benedict-entry-parent entry) "(root)")
+                      (benedict-entry-text entry))))))
+
+(defun benedict-chat--choice-view (name text)
+  "Display TEXT in a new read-only buffer named from NAME; return its window."
+  (let ((buffer (generate-new-buffer name)))
+    (with-current-buffer buffer
+      (insert text)
+      (goto-char (point-min))
+      (special-mode))
+    (display-buffer buffer)))
+
+(defun benedict-chat--choice-read (prompt choices window)
+  "Read PROMPT from CHOICES, making WINDOW scrollable from the minibuffer."
+  (minibuffer-with-setup-hook
+      (lambda () (setq minibuffer-scroll-window (and (window-live-p window) window)))
+    (completing-read prompt choices nil t)))
+
+(defun benedict-chat--choice-read-tip (tips prompt window)
+  "Read one of TIPS with PROMPT, showing its page and head.
+WINDOW is the view scrolled by `scroll-other-window' in the minibuffer."
+  (let ((choices (mapcar (lambda (tip)
+                           (cons (format "%s  head %s" (car (benedict-store-tip-cursor tip))
+                                         (or (benedict-store-tip-head tip) "(empty)")) tip))
+                         tips)))
+    (cdr (assoc (benedict-chat--choice-read prompt choices window) choices))))
+
+(defun benedict-chat--choose-continuation (id tips)
+  "Interactively choose a continuation of ID from TIPS, or return nil on cancel."
+  (let ((directory (benedict-store-tip-directory (car tips)))
+        (overview (generate-new-buffer "*Benedict continuation choices*"))
+        (view-window nil)
+        (show-overview t)
+        selected done)
+    (unwind-protect
+        (while (not done)
+          (with-current-buffer overview
+            (let ((inhibit-read-only t))
+              (erase-buffer)
+              (insert "Choose a continuation. Project changes are shared, not rolled back or isolated.\n"
+                      "Unknown calls, approvals and processes are not retried or restored.\n"
+                      "Use C-M-v to scroll the displayed view; choose Overview to return here.\n\n")
+              (dolist (tip tips)
+                (insert (benedict-chat--choice-details tip (benedict-chat--choice-transcript tip)
+                                                       (> (length tips) 1)) "\n"))
+              (goto-char (point-min))
+              (special-mode)))
+          (when show-overview
+            (setq view-window (display-buffer overview)
+                  show-overview nil))
+          (pcase (benedict-chat--choice-read
+                  "Continuation (C-M-v scrolls view): "
+                  '("Continue" "Inspect" "Compare" "Overview" "Refresh" "Cancel") view-window)
+            ("Overview" (setq show-overview t))
+            ("Refresh" (setq tips (benedict-store-snapshot-tips
+                                    (benedict-store-snapshot id :directory directory))
+                             show-overview t))
+            ("Cancel" (setq done t))
+            ("Continue" (setq selected (benedict-chat--choice-read-tip tips "Continue tip: " view-window)
+                              done t))
+            ("Inspect"
+             (when-let* ((tip (benedict-chat--choice-read-tip tips "Inspect tip: " view-window))
+                         (transcript (benedict-chat--choice-transcript tip)))
+               (setq view-window
+                     (benedict-chat--choice-view
+                      "*Benedict continuation preview*"
+                      (with-temp-buffer
+                        (insert (benedict-chat--choice-details tip transcript))
+                        (benedict-chat--choice-insert-history transcript)
+                        (buffer-string))))))
+            ("Compare"
+             (when-let* ((first (benedict-chat--choice-read-tip tips "First tip: " view-window))
+                         (second (benedict-chat--choice-read-tip tips "Second tip: " view-window))
+                         (common (benedict-store-common-history first second))
+                         (left (benedict-chat--choice-transcript first))
+                         (right (benedict-chat--choice-transcript second)))
+               (setq view-window
+                     (benedict-chat--choice-view
+                      "*Benedict continuation comparison*"
+                      (with-temp-buffer
+                        (insert (format "Common cursor: %S  head: %s\n\nFirst:\n"
+                                        (car common) (or (benedict-transcript-head (cdr common)) "(empty)")))
+                        (insert (benedict-chat--choice-details first left))
+                        (benedict-chat--choice-insert-history left (cdr common))
+                        (insert "\nSecond:\n")
+                        (insert (benedict-chat--choice-details second right))
+                        (benedict-chat--choice-insert-history right (cdr common))
+                        (buffer-string))))))))
+      (when (buffer-live-p overview) (kill-buffer overview)))
+    selected))
+
 ;;;###autoload
 (defun benedict-chat-resume-project-session (session-id)
   "Resume and display stored SESSION-ID without replaying side effects.
 
 Interactively, offer sessions for the current project by recency.  If no
-current project sessions exist, offer every stored workspace.  Return the
-reconstructed workspace."
+current project sessions exist, offer every stored workspace.  A single clean
+tip resumes without a continuation prompt; otherwise offer read-only inspection,
+comparison, overview, refresh, explicit continuation, and cancel, returning nil
+on cancel.  Use \\[scroll-other-window] in the minibuffer to scroll the current
+view.  Return the reconstructed or live workspace.  A noninteractive ambiguous
+resume signals `benedict-workspace-choice-required' with the tips as condition
+data."
   (interactive
    (let* ((root (ignore-errors (benedict-project-root default-directory)))
           (summaries (or (and root (benedict-workspace-list root))
@@ -725,10 +852,19 @@ reconstructed workspace."
           (ids (mapcar #'benedict-workspace-summary-session-id summaries)))
      (unless ids (user-error "No stored Benedict project sessions"))
      (list (completing-read "Resume session: " ids nil t nil nil (car ids)))))
-  (let* ((workspace (benedict-distro-resume-project-session session-id))
-         (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
-    (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
-    workspace))
+  (let* ((interactivep (called-interactively-p 'any))
+         (workspace
+          (condition-case condition
+              (benedict-distro-resume-project-session session-id)
+            (benedict-workspace-choice-required
+             (if (not interactivep)
+                 (signal (car condition) (cdr condition))
+               (when-let* ((tip (benedict-chat--choose-continuation session-id (cadr condition))))
+                 (benedict-distro-resume-project-session session-id :tip tip)))))))
+    (when workspace
+      (let ((buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
+        (when interactivep (pop-to-buffer buffer)))
+      workspace)))
 
 ;;;###autoload
 (defun benedict-chat-repair-workspace (root model tool-profile disable-extensions)

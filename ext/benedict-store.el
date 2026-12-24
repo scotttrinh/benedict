@@ -607,6 +607,36 @@ ancestry, with a seal marking its preceding position.  Signal
         (signal 'benedict-store-error (list "Selected tip changed" tip)))
       transcript)))
 
+(defun benedict-store-tip-time (tip)
+  "Return TIP's published cursor modification time for display only.
+Signal `benedict-store-error' for an invalid or damaged TIP."
+  (benedict-store--tip-transcript tip)
+  (let* ((page-dir (benedict-store--page-directory
+                    (benedict-store-tip-session-id tip) (benedict-store-tip-directory tip)))
+         (cursor (benedict-store-tip-cursor tip)))
+    (file-attribute-modification-time
+     (file-attributes (benedict-store--record-path page-dir (car cursor) (cadr cursor))))))
+
+(defun benedict-store-common-history (first second)
+  "Return (CURSOR . TRANSCRIPT) at the common published ancestor of FIRST and SECOND.
+Both tips must belong to the same conversation.  The transcript is read-only;
+no writer is attached.  Signal `benedict-store-error' for invalid tips or
+histories."
+  (benedict-store--tip-transcript first)
+  (benedict-store--tip-transcript second)
+  (unless (and (equal (benedict-store-tip-directory first) (benedict-store-tip-directory second))
+               (equal (benedict-store-tip-session-id first) (benedict-store-tip-session-id second)))
+    (signal 'benedict-store-error (list "Tips belong to different conversations")))
+  (let* ((id (benedict-store-tip-session-id first))
+         (page-dir (benedict-store--page-directory id (benedict-store-tip-directory first)))
+         (left (benedict-store--walk page-dir id (benedict-store-tip-cursor first)))
+         (right (benedict-store--walk page-dir id (benedict-store-tip-cursor second)))
+         cursor)
+    (while (and left right (equal (caar left) (caar right)))
+      (setq cursor (caar left) left (cdr left) right (cdr right)))
+    (unless cursor (signal 'benedict-store-error (list "Tips have no common cursor")))
+    (cons cursor (benedict-store--replay page-dir id cursor))))
+
 (cl-defun benedict-store-load (session-id &key directory tip)
   "Return SESSION-ID's read-only transcript under DIRECTORY.
 TIP selects an exact position; otherwise require one unambiguous tip.  Signal

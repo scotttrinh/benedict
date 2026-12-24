@@ -115,7 +115,8 @@
              root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
           (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-start))
           (benedict-packaging-test--installed-child
-           root `(benedict-installed-artifacts-resume ',treesit-extra-load-path)))
+           root `(benedict-installed-artifacts-resume ',treesit-extra-load-path))
+          (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-choice)))
       (delete-directory root t))))
 
 (defun benedict-packaging-test--artifact-check (spec)

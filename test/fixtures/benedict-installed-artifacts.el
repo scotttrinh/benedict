@@ -113,10 +113,48 @@
       (should (search-forward "installed-bold" nil t))
       (should (memq 'markdown-ts-bold
                     (ensure-list (get-text-property (match-beginning 0) 'face)))))
-    (benedict-workspace-close workspace))
+    (benedict-workspace-close workspace)
+    (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
+           (left (benedict-store-continue tip))
+           (right (benedict-store-continue tip)))
+      (dolist (case `((,left . "installed left") (,right . "installed right")))
+        (let ((store (car case)))
+          (benedict-store-append
+           store (benedict-transcript-append
+                  (benedict-store-transcript store)
+                  (benedict-entry-create :role 'user :content (cdr case))))
+          (benedict-store-close store)))))
   (should-not (featurep 'markdown-mode))
   (mapc #'benedict-installed-artifacts--path
         '(benedict-distro benedict-ui benedict-chat benedict-fake benedict-provider-fake vui)))
+
+(defun benedict-installed-artifacts-choice ()
+  "Choose a divergent installed conversation after a separate process restarts."
+  (benedict-installed-artifacts--select-model)
+  (let* ((id (with-temp-buffer
+               (insert-file-contents (expand-file-name "session-id" user-emacs-directory))
+               (buffer-string)))
+         (tips (benedict-store-snapshot-tips (benedict-store-snapshot id)))
+         (page-dir (benedict-store--page-directory id (benedict-store--directory)))
+         (before (directory-files page-dir nil "\\`[^.]"))
+         (answers (list id "Cancel")) workspace)
+    (should (= (length tips) 2))
+    (should (= (length (benedict-workspace-summary-tips
+                        (car (benedict-workspace-list default-directory)))) 2))
+    (cl-letf (((symbol-function 'display-buffer) (lambda (&rest _) nil))
+              ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt collection &rest _)
+                 (let ((answer (pop answers)))
+                   (if (eq answer 'tip) (caar collection) answer)))))
+      (should-not (call-interactively #'benedict-chat-resume-project-session))
+      (should (equal before (directory-files page-dir nil "\\`[^.]")))
+      (setq answers (list id "Continue" 'tip))
+      (setq workspace (call-interactively #'benedict-chat-resume-project-session)))
+    (should (benedict-workspace-p workspace))
+    (benedict-workspace-close workspace)
+    (should (= (length (benedict-store-snapshot-tips (benedict-store-snapshot id))) 2))
+    (mapc #'benedict-installed-artifacts--path '(benedict-workspace benedict-store benedict-chat))))
 
 (provide 'benedict-installed-artifacts)
 ;;; benedict-installed-artifacts.el ends here

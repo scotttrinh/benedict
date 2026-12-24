@@ -141,7 +141,8 @@ sealing fails.  Buffer death does not close a workspace."
   (root nil :documentation "Configured project root.")
   (modified nil :documentation "Log modification time as an Emacs time value.")
   (head nil :documentation "Active transcript head id.")
-  (configuration nil :documentation "Latest active workspace configuration."))
+  (configuration nil :documentation "Latest active workspace configuration.")
+  (tips nil :documentation "Matching maximal `benedict-store-tip' choices for this conversation."))
 
 (defun benedict-workspace--all-tools ()
   "Return the current live tool registry selection."
@@ -688,32 +689,40 @@ A failed or uncertain writer is not ready; reopen from a snapshot to continue."
        (benedict-session-model (benedict-workspace-session workspace)) t))
 
 (defun benedict-workspace-list (&optional root directory)
-  "Return stored workspace summaries, newest first.
+  "Return one summary per stored conversation, newest first.
 
-When ROOT is non-nil, include only sessions configured for that canonical
-project root.  DIRECTORY selects the store directory.  Malformed and unrelated
-logs are skipped so one damaged history does not hide the rest."
+Each summary contains matching maximal tips in its `tips' slot.  ROOT filters
+by the configuration on each tip, not the conversation as a whole.  The other
+summary fields describe its most recently modified matching tip; recency never
+selects a continuation.  DIRECTORY selects the store directory.  Malformed and
+unrelated logs are skipped so one damaged history does not hide the rest."
   (let ((wanted (and root (file-name-as-directory (expand-file-name root))))
         summaries)
     (dolist (file (when (file-directory-p (or directory (benedict-store--directory)))
                     (directory-files (or directory (benedict-store--directory))
                                      t "\\.pages\\'" t)))
       (condition-case nil
-          (let* ((transcript (benedict-store-load (file-name-base file)
-                                                  :directory directory))
-                 (session (benedict-session-create :transcript transcript))
-                 (config (when-let* ((candidate
-                                      (benedict-workspace-configuration-for-session
-                                       session)))
-                           (benedict-workspace--validate-config candidate)))
-                 (configured-root (and config (plist-get config :root))))
-            (when (and config (or (null wanted) (equal wanted configured-root)))
-              (push (benedict-workspace-summary--make
-                     :session-id (benedict-session-id session)
-                     :root configured-root :modified (file-attribute-modification-time
-                                                       (file-attributes file))
-                     :head (benedict-session-head session) :configuration config)
-                    summaries)))
+          (let ((id (file-name-base file)) matches)
+            (dolist (tip (benedict-store-snapshot-tips
+                          (benedict-store-snapshot id :directory directory)))
+              (condition-case nil
+                  (let* ((session (benedict-session-create
+                                   :transcript (benedict-store-load id :directory directory :tip tip)))
+                         (config (when-let* ((candidate (benedict-workspace-configuration-for-session
+                                                        session)))
+                                   (benedict-workspace--validate-config candidate)))
+                         (root (plist-get config :root)))
+                    (when (and config (or (null wanted) (equal wanted root)))
+                      (push (list tip config (benedict-store-tip-time tip)) matches)))
+                (error nil)))
+            (when matches
+              (setq matches (sort matches (lambda (a b) (time-less-p (nth 2 b) (nth 2 a)))))
+              (let* ((first (car matches)) (tip (car first)) (config (cadr first)))
+                (push (benedict-workspace-summary--make
+                       :session-id id :root (plist-get config :root)
+                       :modified (nth 2 first) :head (benedict-store-tip-head tip)
+                       :configuration config :tips (mapcar #'car matches))
+                      summaries))))
         (error nil)))
     (sort summaries (lambda (a b) (time-less-p (benedict-workspace-summary-modified b)
                                                (benedict-workspace-summary-modified a))))))
