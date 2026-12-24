@@ -313,7 +313,19 @@ and a full rebuild is both correct and, being user-initiated, rare."
                  (format "  • %s (%s): %s"
                          (plist-get call :name) (plist-get call :id)
                          (plist-get call :reason)))
-               calls "\n") "\n")
+               calls "\n") "\nProject changes are shared across histories.\n")
+      :face 'warning)))
+  (when-let* ((operations (benedict-session-get session :benedict-unknown-operations)))
+    (vui-stream-append
+     benedict-chat--handle
+     (vui-text
+      (concat "Unknown approvals and processes (not restored):\n"
+              (mapconcat (lambda (operation)
+                           (format "  • %s (%s): %s"
+                                   (plist-get operation :kind) (plist-get operation :id)
+                                   (plist-get operation :reason)))
+                         operations "\n")
+              "\nProject changes are shared across histories.\n")
       :face 'warning)))
   (benedict-chat--render-approval-prompts))
 

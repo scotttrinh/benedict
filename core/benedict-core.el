@@ -153,6 +153,9 @@ session model after dispatch.")
 active request, normalized first-wins by id.")
   (pending-calls nil
                  :documentation "Invocations from this turn not yet dispatched, in order.")
+  (tool-intent nil
+               :documentation "Original active call identity plist: `:entry-id', `:id', and `:name'.
+This read-only snapshot is independent of dispatch rewrites.")
   (results nil
            :documentation "Results collected this turn, in reverse call order.")
   (turn-started nil
@@ -169,6 +172,7 @@ active request, normalized first-wins by id.")
   "Private identity and consumption state for one outstanding tool call."
   run
   generation
+  intent
   dispatch-consumed
   result-consumed)
 
@@ -942,11 +946,17 @@ signalled."
     (let ((invocation (pop (benedict-run-pending-calls run))))
       (if invocation
           (let* ((generation (benedict-run-generation run))
+                 (id (benedict-invocation-id invocation))
+                 (intent (list :entry-id (copy-sequence
+                                          (benedict-entry-id (benedict-run-assistant-entry run)))
+                               :id (if (stringp id) (copy-sequence id) id)
+                               :name (benedict-invocation-name invocation)))
                  (operation (benedict-core--tool-operation--create
-                             :run run :generation generation))
+                             :run run :generation generation :intent intent))
                  (valid-p (lambda ()
                             (and (benedict-core--tool-operation-valid-p session operation)
                                  (not (eq (benedict-session-state session) 'stopping))))))
+            (setf (benedict-run-tool-intent run) (copy-tree intent))
             (benedict-core--set-state session 'tool-wait)
             (when (funcall valid-p)
               (benedict-hook-run session 'benedict-tool-start-functions invocation)
@@ -957,12 +967,15 @@ signalled."
                    (when (and (funcall valid-p)
                               (not (benedict-core--tool-operation-dispatch-consumed operation)))
                      (setf (benedict-core--tool-operation-dispatch-consumed operation) t)
-                     (benedict-tool-execute
-                      dispatched
-                      (lambda (result)
-                        (condition-case error
-                            (benedict-core--tool-done session operation dispatched result)
-                          (error (benedict-core--fail-run session error)))))))
+                     (benedict-hook-run session 'benedict-tool-execution-guard-functions
+                                        dispatched)
+                     (when (funcall valid-p)
+                       (benedict-tool-execute
+                        dispatched
+                        (lambda (result)
+                          (condition-case error
+                              (benedict-core--tool-done session operation dispatched result)
+                            (error (benedict-core--fail-run session error))))))))
                  valid-p
                  (lambda (condition)
                    (when (funcall valid-p)
@@ -994,7 +1007,14 @@ no-op, including callbacks that arrive after an aborted run has been replaced."
              session
              (benedict-entry-create
               :role 'tool-result
-              :content (list (benedict-tool-result-block invocation result))))
+              :meta (list :benedict-call-entry
+                          (plist-get (benedict-core--tool-operation-intent operation) :entry-id))
+              :content (list (benedict-tool-result-block
+                              (benedict-invocation-with
+                               invocation
+                               :id (plist-get (benedict-core--tool-operation-intent operation) :id)
+                               :name (plist-get (benedict-core--tool-operation-intent operation) :name))
+                              result))))
             (when (and (benedict-core--tool-operation-valid-p session operation)
                        (not (eq (benedict-session-state session) 'stopping)))
               (benedict-core--set-state session 'tool-dispatch)

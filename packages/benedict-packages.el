@@ -49,9 +49,12 @@
     (benedict-eval
      :feature benedict-eval :files ("ext/benedict-eval.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-recovery
+     :feature benedict-recovery :files ("ext/benedict-recovery.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")))
     (benedict-approvals
      :feature benedict-approvals :files ("ext/benedict-approvals.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")))
+     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-recovery "0.1.0")))
     (benedict-files
      :feature benedict-files :files ("ext/benedict-files.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
@@ -73,10 +76,7 @@
     (benedict-process
      :feature benedict-process :files ("ext/benedict-process.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
-                (benedict-artifacts "0.1.0")))
-    (benedict-recovery
-     :feature benedict-recovery :files ("ext/benedict-recovery.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")))
+                (benedict-artifacts "0.1.0") (benedict-recovery "0.1.0")))
     (benedict-project
      :feature benedict-project :files ("ext/benedict-project.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))

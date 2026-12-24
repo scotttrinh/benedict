@@ -81,7 +81,9 @@
               (benedict-session-append session call)
               (benedict-store-on-entry-end session call)
               (benedict-test-close-workspace-store workspace)
-              (let ((resumed (benedict-workspace-resume id)))
+              (let ((resumed (benedict-workspace-resume
+                              id :tip (car (benedict-store-snapshot-tips
+                                            (benedict-store-snapshot id))))))
                 (should (= (length (benedict-workspace-unknown-tool-calls resumed)) 1))
                 (should (eq (plist-get (car (benedict-workspace-unknown-tool-calls resumed))
                                        :name)
@@ -646,7 +648,9 @@
         (benedict-store-on-entry-end session call)
         (benedict-test-close-workspace-store workspace)
         (delete-directory root t)
-        (let* ((resumed (benedict-workspace-resume id))
+        (let* ((resumed (benedict-workspace-resume
+                         id :tip (car (benedict-store-snapshot-tips
+                                       (benedict-store-snapshot id)))))
                (buffer (benedict-chat-for-session
                         (benedict-workspace-session resumed))))
           (unwind-protect

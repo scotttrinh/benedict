@@ -23,6 +23,7 @@
 (require 'seq)
 (require 'benedict-message)
 (require 'benedict-session)
+(require 'benedict-core)
 
 (defun benedict-recovery-unknown-tool-calls (session)
   "Return reports for unanswered tools on SESSION's active path.
@@ -30,7 +31,9 @@
 Each result is a plist with `:entry-id', `:id', `:name', `:arguments',
 `:status' equal to `unknown', and a human-readable `:reason'.  Unknown means
 the transcript does not establish whether the operation ran or produced side
-effects.  This function is read-only and never retries an operation."
+effects.  Current results explicitly identify their assistant entry; older
+results match the latest preceding call with the same id and name.  This
+function is read-only and never retries an operation."
   (let ((pending nil))
     (dolist (entry (benedict-session-path session))
       (dolist (block (benedict-entry-content entry))
@@ -44,8 +47,12 @@ effects.  This function is read-only and never retries an operation."
            (let ((match
                   (seq-find
                    (lambda (candidate)
-                     (let ((call (plist-get candidate :block)))
-                       (and (equal (plist-get call :id) (plist-get block :id))
+                     (let ((call (plist-get candidate :block))
+                           (source (plist-get (benedict-entry-meta entry)
+                                              :benedict-call-entry)))
+                       (and (or (null source)
+                                (equal source (plist-get candidate :entry-id)))
+                            (equal (plist-get call :id) (plist-get block :id))
                             (eq (plist-get call :name) (plist-get block :name)))))
                    (reverse pending))))
              (when match
@@ -60,6 +67,46 @@ effects.  This function is read-only and never retries an operation."
              :status 'unknown
              :reason "No tool result was recorded; the call may not have started or may have completed with side effects")))
      pending)))
+
+(defun benedict-recovery-record-operation (session kind id state)
+  "Append an inert operation lifecycle note to SESSION and return the entry.
+KIND is `approval' or `process', ID is its opaque string identity, and STATE
+is `pending' or a terminal symbol.  Notes never restore executable state or
+permissions.  Propagate persistence errors; an uncertain writer must be retired."
+  (unless (and (memq kind '(approval process)) (stringp id) (symbolp state))
+    (signal 'wrong-type-argument (list 'benedict-recovery-operation (list kind id state))))
+  (benedict-session-note session (format "%s %s: %s" kind id state)
+                         (list :benedict-operation
+                               (list :kind kind :id id :state state))))
+
+(defun benedict-recovery-record-if-enabled (session kind id state)
+  "Record KIND, ID, and STATE on SESSION when its recovery journal is enabled.
+Mutates SESSION by appending an inert note.  Propagate persistence errors."
+  (when-let* ((verify (benedict-session-get session :benedict-recovery-journal)))
+    (let ((entry (benedict-recovery-record-operation session kind id state)))
+      (funcall verify session entry)
+      entry)))
+
+(defun benedict-recovery-unknown-operations (session)
+  "Return unresolved approval and process identities on SESSION's active path.
+Each plist contains `:kind', `:id', `:status' equal to `unknown', and a
+`:reason'.  A pending record without a later terminal record is uncertain;
+this function is read-only and never restores grants or restarts processes."
+  (let (pending)
+    (dolist (entry (benedict-session-path session))
+      (let* ((event (plist-get (benedict-entry-meta entry) :benedict-operation))
+             (kind (plist-get event :kind))
+             (id (plist-get event :id))
+             (key (cons kind id)))
+        (when (and (memq kind '(approval process)) (stringp id)
+                   (symbolp (plist-get event :state)))
+          (setq pending (assoc-delete-all key pending))
+          (when (eq (plist-get event :state) 'pending)
+            (setq pending (append pending (list (cons key event))))))))
+    (mapcar (lambda (pair)
+              (list :kind (caar pair) :id (cdar pair) :status 'unknown
+                    :reason "No terminal record was published; inspect shared project changes"))
+            pending)))
 
 (provide 'benedict-recovery)
 

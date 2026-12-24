@@ -63,6 +63,7 @@ Each function receives no arguments and returns tool ids or tool objects.")
   (configuration nil :documentation "Versioned persistence-safe configuration plist.")
   (issues nil :documentation "Actionable reconstruction issue plists.")
   (unknown-tool-calls nil :documentation "Unanswered calls reported conservatively.")
+  (unknown-operations nil :documentation "Unresolved approval and process identities; no live state is restored.")
   (closed nil :documentation "Non-nil once the workspace has been retired.")
   (key nil :documentation "Canonical store directory and session ID identifying this workspace.")
   (attached nil :documentation "Extension configurations attached to this workspace."))
@@ -383,11 +384,47 @@ and quits from individual cleanup callbacks."
       (funcall fail
                (cons 'benedict-workspace-recovery-required
                      (mapcar (lambda (issue) (plist-get issue :message)) issues))))
+     ((not (benedict-workspace--published-head-p benedict-current-session))
+      (condition-case condition
+          (benedict-workspace--verify-publication benedict-current-session)
+        (error (funcall fail condition))))
      (t (benedict-project-with-root root (funcall next request)))))
   nil)
 
+(defun benedict-workspace--published-head-p (session)
+  "Return non-nil when SESSION's active head is published by a live writer."
+  (let ((store (benedict-store-for-session session)))
+    (and store (eq (benedict-store-state store) 'active)
+         (equal (benedict-store-last-id store) (benedict-session-head session)))))
+
+(defun benedict-workspace--verify-publication (session &optional entry)
+  "Retire an uncertain SESSION writer and signal `benedict-store-error'.
+When ENTRY is supplied, it must also remain on the published active path."
+  (unless (and (benedict-workspace--published-head-p session)
+               (or (null entry) (memq entry (benedict-session-path session))))
+    (let ((store (benedict-store-for-session session)))
+      (when (and store (eq (benedict-store-state store) 'active))
+        (setf (benedict-store-state store) 'failed)))
+    (signal 'benedict-store-error (list "Workspace publication is uncertain; reload"))))
+
+(defun benedict-workspace--guard-intent (session _invocation)
+  "Signal `benedict-store-error' unless SESSION published its original intent."
+  (let* ((run (benedict-session-run session))
+         (entry (and run (benedict-run-assistant-entry run)))
+         (intent (and run (benedict-run-tool-intent run))))
+    (benedict-workspace--verify-publication session)
+    (unless (and entry intent
+                 (equal (benedict-entry-id entry) (plist-get intent :entry-id))
+                 (memq entry (benedict-session-path session))
+                 (seq-some (lambda (call)
+                             (and (equal (plist-get call :id) (plist-get intent :id))
+                                  (eq (plist-get call :name) (plist-get intent :name))))
+                           (benedict-entry-tool-calls entry)))
+      (signal 'benedict-store-error (list "Tool intent is not on the published path")))))
+
 (defun benedict-workspace--dispatch-in-root (invocation next)
   "Dispatch INVOCATION through NEXT with the workspace root as cwd."
+  (benedict-workspace--guard-intent benedict-current-session invocation)
   (benedict-project-with-root
       (benedict-session-get benedict-current-session :benedict-project-root)
     (funcall next invocation)))
@@ -397,11 +434,14 @@ and quits from individual cleanup callbacks."
   (benedict-session-put session :benedict-project-root root)
   (benedict-session-put session :benedict-recovery-issues issues)
   (benedict-session-put session :benedict-unknown-tool-calls unknown)
+  (benedict-session-put session :benedict-recovery-journal #'benedict-workspace--verify-publication)
   (benedict-session-put session :benedict-workspace nil)
   (benedict-session-add-hook session 'benedict-request-prepare-functions
                              #'benedict-workspace--prepare-request most-positive-fixnum)
   (benedict-session-add-hook session 'benedict-tool-dispatch-functions
                              #'benedict-workspace--dispatch-in-root most-positive-fixnum)
+  (benedict-session-set-terminal-hook session 'benedict-tool-execution-guard-functions
+                                      #'benedict-workspace--guard-intent)
   session)
 
 (cl-defun benedict-workspace-create (&key directory model (tool-profile 'all)
@@ -437,8 +477,11 @@ configuration note, which is the session's first entry.  Signal
                   properties (copy-tree (benedict-session-properties session)))
             (benedict-store-install)
             (benedict-store-attach session store)
-            (benedict-session-note session "Project session configuration"
-                                   (list :benedict-workspace config))
+            (benedict-session-put session :benedict-recovery-journal
+                                  #'benedict-workspace--verify-publication)
+            (let ((entry (benedict-session-note session "Project session configuration"
+                                               (list :benedict-workspace config))))
+              (benedict-workspace--verify-publication session entry))
             (let ((assembly (benedict-workspace--assemble-extensions session config nil)))
               (setq issues (plist-get assembly :issues)
                     attached (plist-get assembly :attached)))
@@ -460,19 +503,27 @@ configuration note, which is the session's first entry.  Signal
   "Return the live workspace for SESSION-ID, or reconstruct its page history.
 DIRECTORY selects the store directory, not the recorded project root.  Live
 workspaces take precedence over TIP and snapshot discovery.  Otherwise TIP
-selects a position; without it require one sealed tip or signal
-`benedict-workspace-choice-required'.  Missing roots, models, profiles, and
-extensions become actionable issues.  Recorded forms are never evaluated and
-unknown calls are not replayed.  Signal `benedict-workspace-config-error' when
+selects a position; without it require one sealed tip with no unresolved calls,
+approvals, or processes, or signal `benedict-workspace-choice-required' with
+the snapshot tips as data.  Missing roots, models, profiles, and extensions
+become actionable issues.  Recorded forms are never evaluated, unknown calls
+are not replayed, and project changes remain shared across histories.  Signal `benedict-workspace-config-error' when
 no supported configuration exists, and propagate store conditions for invalid
 histories."
   (or (gethash (benedict-workspace--key directory session-id) benedict-workspace--live)
       (let* ((tips (benedict-store-snapshot-tips
                     (benedict-store-snapshot session-id :directory directory)))
-             (tip (or tip (if (and (= (length tips) 1)
-                                    (benedict-store-tip-sealed (car tips)))
-                               (car tips)
-                             (signal 'benedict-workspace-choice-required (list tips)))))
+             (tip (or tip
+                      (if (and (= (length tips) 1)
+                               (benedict-store-tip-sealed (car tips))
+                               (let* ((history (benedict-store-load
+                                                session-id :directory directory
+                                                :tip (car tips)))
+                                      (session (benedict-session-create :transcript history)))
+                                 (and (null (benedict-recovery-unknown-tool-calls session))
+                                      (null (benedict-recovery-unknown-operations session)))))
+                          (car tips)
+                        (signal 'benedict-workspace-choice-required (list tips)))))
              (transcript (benedict-store-load session-id :directory directory :tip tip))
              (probe (benedict-session-create :transcript transcript))
              (config (benedict-workspace--validate-config
@@ -499,17 +550,22 @@ histories."
                        'choose-root 'browse-history) issues))
               (benedict-store-install)
               (benedict-store-attach session store)
+              (benedict-session-put session :benedict-recovery-journal
+                                    #'benedict-workspace--verify-publication)
               (unless issues
                 (let ((assembly (benedict-workspace--assemble-extensions session config issues)))
                   (setq issues (plist-get assembly :issues)
                         attached (plist-get assembly :attached))))
-              (let ((unknown (benedict-recovery-unknown-tool-calls session)))
+              (let ((unknown (benedict-recovery-unknown-tool-calls session))
+                    (operations (benedict-recovery-unknown-operations session)))
                 (setq issues (nreverse issues))
                 (benedict-workspace--attach-runtime session root issues unknown)
+                (benedict-session-put session :benedict-unknown-operations operations)
                 (unless issues (benedict-project-attach-instructions session root))
                 (let ((workspace (benedict-workspace--make
                                   :session session :root root :configuration config
-                                  :issues issues :unknown-tool-calls unknown)))
+                                  :issues issues :unknown-tool-calls unknown
+                                  :unknown-operations operations)))
                   (benedict-session-put session :benedict-workspace workspace)
                   (benedict-workspace--register workspace store attached)
                   (setq completed t)
@@ -530,12 +586,15 @@ workspace and its session, persist the repaired versioned configuration as a
 new note on the active branch, and lift the submission gate.  Signal
 `benedict-workspace-closed' when WORKSPACE has been retired, or
 `benedict-workspace-recovery-required' when it has no active recovery issues.
-Signal `benedict-workspace-error' when reconstruction is not successful."
+Signal `benedict-store-error' before assembly if its writer is retired or
+uncertain; reload a selected snapshot instead.  Signal `benedict-workspace-error'
+when reconstruction is not successful."
   (when (benedict-workspace-closed workspace)
     (signal 'benedict-workspace-closed (list "Workspace is closed")))
   (unless (benedict-workspace-issues workspace)
     (signal 'benedict-workspace-recovery-required
             (list "Workspace has no active recovery issues")))
+  (benedict-workspace--verify-publication (benedict-workspace-session workspace))
   (let* ((old (benedict-workspace-configuration workspace))
          (config (copy-tree old)))
     (dolist (key '(:root :model :tool-profile :system-prompt :extensions))
@@ -585,8 +644,10 @@ Signal `benedict-workspace-error' when reconstruction is not successful."
             (benedict-workspace--attach-runtime
              session root old-issues (benedict-workspace-unknown-tool-calls workspace))
             (benedict-project-attach-instructions session root)
-            (benedict-session-note session "Repaired project session configuration"
-                                   (list :benedict-workspace config))
+            (let ((entry (benedict-session-note
+                          session "Repaired project session configuration"
+                          (list :benedict-workspace config))))
+              (benedict-workspace--verify-publication session entry))
             (setf (benedict-workspace-root workspace) root
                   (benedict-workspace-configuration workspace) config
                   (benedict-workspace-issues workspace) nil
@@ -619,9 +680,11 @@ Signal `benedict-workspace-error' when reconstruction is not successful."
                   (benedict-transcript-fork (benedict-session-transcript session) old-head))))))))))
 
 (defun benedict-workspace-ready-p (workspace)
-  "Return non-nil when WORKSPACE can submit another turn."
+  "Return non-nil when WORKSPACE has a model, no issues, and a writable head.
+A failed or uncertain writer is not ready; reopen from a snapshot to continue."
   (and (not (benedict-workspace-closed workspace))
        (null (benedict-workspace-issues workspace))
+       (benedict-workspace--published-head-p (benedict-workspace-session workspace))
        (benedict-session-model (benedict-workspace-session workspace)) t))
 
 (defun benedict-workspace-list (&optional root directory)

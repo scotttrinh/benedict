@@ -224,6 +224,12 @@ summarizing live here.")
 
 ;;;; Hooks -- asynchronous intercept
 
+(defvar benedict-tool-execution-guard-functions nil
+  "Synchronous guards called as (SESSION INVOCATION) immediately before execution.
+Return values are ignored.  A guard signals to prevent the handler from running;
+its condition stops the owning run.  Guards must not perform effects and may
+also be called earlier when an asynchronous authorization is resolved.")
+
 (defvar benedict-tool-dispatch-functions nil
   "Filter chain around tool dispatch, each function taking (INVOCATION NEXT).
 

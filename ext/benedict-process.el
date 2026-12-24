@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-artifacts "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-artifacts "0.1.0") (benedict-recovery "0.1.0"))
 ;; Keywords: tools, processes, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -18,6 +18,7 @@
 (require 'benedict-artifacts)
 (require 'benedict-core)
 (require 'benedict-tool)
+(require 'benedict-recovery)
 
 (define-error 'benedict-process-error "Benedict process error" 'benedict-error)
 (define-error 'benedict-process-unknown "Unknown Benedict process job"
@@ -160,6 +161,12 @@ escape into a process sentinel or timer."
       (when (processp process) (delete-process process)))
     (setf (benedict-process-job-process job) nil
           (benedict-process-job-stderr-process job) nil)
+    (condition-case condition
+        (benedict-recovery-record-if-enabled
+         (benedict-process-job-session job) 'process (benedict-process-job-id job)
+         (benedict-process-job-status job))
+      (error (message "Benedict process terminal record failed: %s"
+                      (error-message-string condition))))
     (benedict-process--notify-waiters job)))
 
 (defun benedict-process--sentinel (job process _event)
@@ -218,7 +225,11 @@ CWD is required and captured explicitly.  Exactly one of ARGV, a nonempty list
 whose elements are strings, or SHELL, a command string, must be supplied.
 ARGV executes directly.  SHELL is explicitly labelled shell mode.  The
 environment is inherited for execution but is neither returned nor recorded.
-Signal `benedict-process-error' for invalid input or start failure."
+In a durable workspace, a pending job identity is published before spawning and
+a terminal note is published on completion.  Recovery never recreates a job;
+a missing terminal note leaves its state unknown.  Publication failure blocks
+spawning and retires the writer.  Signal `benedict-process-error' for invalid
+input or start failure."
   (unless (and (stringp cwd) (not (eq (null argv) (null shell)))
                (or (null argv)
                    (and (consp argv) (seq-every-p #'stringp argv)))
@@ -245,14 +256,15 @@ Signal `benedict-process-error' for invalid input or start failure."
          (stderr-path (benedict-artifacts--path session stderr))
          (stdout-existed (file-exists-p stdout-path))
          (stderr-existed (file-exists-p stderr-path))
-         stdout-attempted stderr-attempted registered stderr-pipe process)
+         stdout-attempted stderr-attempted registered journaled stderr-pipe process)
       (condition-case error
           (progn
             ;; Public starts are safe even when a caller did not use workspace
             ;; assembly.  The entire attachment and artifact setup is rolled
             ;; back when no job can be returned.
             (benedict-process-attach session)
-            (setq stdout-attempted t)
+            (benedict-recovery-record-if-enabled session 'process id 'pending)
+            (setq journaled t stdout-attempted t)
             (benedict-artifacts-create session stdout)
             (setq stderr-attempted t)
             (benedict-artifacts-create session stderr)
@@ -309,6 +321,10 @@ Signal `benedict-process-error' for invalid input or start failure."
          (unless had-state-hook
            (benedict-session-remove-hook session 'benedict-state-change-functions
                                          #'benedict-process--on-state-change))
+         (when journaled
+           (condition-case nil
+               (benedict-recovery-record-if-enabled session 'process id 'failed)
+             (error nil)))
          (signal 'benedict-process-error
                  (list (error-message-string error) mode))))))
 
