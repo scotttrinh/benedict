@@ -352,6 +352,63 @@ Returns a cons of BODY's value and the list of warning messages."
         (should (benedict-transcript-equal-p loaded transcript))
         (should (= 2 (benedict-transcript-count loaded)))))))
 
+(ert-deftest benedict-store-snapshot-resolves-omitted-dependencies ()
+  "A racing listing may omit a published dependency of a captured record."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "listing" :directory directory))
+           (transcript (benedict-store-transcript store))
+           (real-directory-files (symbol-function 'directory-files)))
+      (dolist (text '("one" "two"))
+        (benedict-store-append
+         store (benedict-transcript-append
+                transcript (benedict-entry-create :role 'user :content text))))
+      (cl-letf (((symbol-function 'directory-files)
+                 (lambda (&rest args)
+                   (remove "root.1" (apply real-directory-files args)))))
+        (let* ((snapshot (benedict-store-snapshot "listing" :directory directory))
+               (tip (car (benedict-store-snapshot-tips snapshot)))
+               (loaded (benedict-store-load "listing" :directory directory :tip tip)))
+          (should (= (length (benedict-store-snapshot-tips snapshot)) 1))
+          (should (equal (mapcar #'benedict-entry-text (benedict-transcript-path loaded))
+                         '("one" "two"))))))))
+
+(ert-deftest benedict-store-snapshot-resolves-omitted-cross-page-base ()
+  "A captured child suppresses its captured ancestor even if its base is omitted."
+  (benedict-test-with-store-dir directory
+    (let* ((source (benedict-store-open "dependency" :directory directory))
+           (transcript (benedict-store-transcript source))
+           (real-directory-files (symbol-function 'directory-files)))
+      (dolist (text '("one" "two"))
+        (benedict-store-append
+         source (benedict-transcript-append
+                 transcript (benedict-entry-create :role 'user :content text))))
+      (let* ((tip (car (benedict-store-snapshot-tips
+                        (benedict-store-snapshot "dependency" :directory directory))))
+             (child (benedict-store-continue tip)))
+        (dolist (omitted '(("root.2") ("root" "root.1" "root.2")))
+          (cl-letf (((symbol-function 'directory-files)
+                     (lambda (&rest args)
+                       (cl-remove-if (lambda (name) (member name omitted))
+                                     (apply real-directory-files args)))))
+            (let ((tips (benedict-store-snapshot-tips
+                         (benedict-store-snapshot "dependency" :directory directory))))
+              (should (= 1 (length tips)))
+              (should (equal (benedict-store-tip-cursor (car tips))
+                             (benedict-store-cursor child))))))))))
+
+(ert-deftest benedict-store-snapshot-rejects-actual-missing-dependency ()
+  "Direct dependency resolution does not conceal a genuinely missing record."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "missing" :directory directory))
+           (transcript (benedict-store-transcript store)))
+      (dolist (text '("one" "two"))
+        (benedict-store-append
+         store (benedict-transcript-append
+                transcript (benedict-entry-create :role 'user :content text))))
+      (delete-file (expand-file-name "root.1" (benedict-store-file store)))
+      (should-error (benedict-store-snapshot "missing" :directory directory)
+                    :type 'benedict-store-error))))
+
 (provide 'benedict-store-test)
 
 ;;; benedict-store-test.el ends here

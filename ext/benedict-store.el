@@ -657,15 +657,13 @@ DIRECTORY is the canonical parent store directory."
           (push ordinal (gethash page pages))))
        (t (signal 'benedict-store-error (list "Unsupported page record" name)))))
     (unless (gethash "root" pages)
-      (signal 'benedict-store-error (list "Missing root header" page-dir)))
+      (if (file-exists-p (benedict-store--record-path page-dir "root" 0))
+          (puthash "root" '(0) pages)
+        (signal 'benedict-store-error (list "Missing root header" page-dir))))
     (maphash
      (lambda (page ordinals)
        (setq ordinals (sort ordinals #'<))
-       (let ((expected 0))
-         (dolist (ordinal ordinals)
-           (unless (= ordinal expected)
-             (signal 'benedict-store-error (list "Gap in page" page expected ordinal)))
-           (cl-incf expected)))
+       ;; Replay resolves predecessors directly; the listing can omit them.
        (let* ((ordinal (car (last ordinals)))
               (cursor (benedict-store--cursor-at page-dir page ordinal))
               (record (car (benedict-store--read-record
@@ -699,7 +697,10 @@ DIRECTORY is the canonical parent store directory."
 
 (cl-defun benedict-store-snapshot (session-id &key directory)
   "Return a validated snapshot of SESSION-ID under DIRECTORY.
-DIRECTORY defaults to `benedict-store--directory'.  Signal
+DIRECTORY defaults to `benedict-store--directory'.  Captured names and their
+published dependencies form a validated view, not a global instant; call
+again to discover later publications.  Tips identify maximal positions by
+ancestry, with a seal marking its preceding position.  Signal
 `benedict-store-error' on damaged or unsupported page histories."
   (let* ((directory (benedict-store--private-directory
                      (or directory (benedict-store--directory))))
