@@ -70,52 +70,59 @@
 
 ;;;; Identity
 
-;; SPEC-001 5.5 requires entry ids that are stable across restarts and unique
-;; within a session, and specifies a counter plus the session id rather than
-;; random UUIDs so that logs stay readable by hand.  It does not fix a format;
-;; this one is filename-safe, sorts correctly, greps cleanly, and lets the
-;; counter be recovered from an id by regexp -- so reloading a session restores
-;; the counter without a sidecar record.
-
 (defconst benedict-entry-id-regexp "\\`\\(.*\\)-e\\([0-9]+\\)\\'"
   "Regexp matching a Benedict entry id.
 Group 1 is the session id and group 2 is the counter.  The session id
 part is greedy so that a session id which itself contains \"-e\" still
 splits at the final separator.")
 
-(defun benedict-entry-mint-id (session-id counter)
-  "Return the entry id for COUNTER within SESSION-ID.
+(defconst benedict-entry-namespaced-id-regexp
+  "\\`\\([^@]+\\)-e\\([0-9]+\\)@\\([^@]+\\)\\'"
+  "Regexp matching a stored entry ID with its namespace in group 3.")
 
-Ids look like \"20260806T142530-a3f9-e0007\": the session id, the
-separator \"-e\", and the counter zero-padded to four digits.  Counters
-beyond 9999 simply grow wider, which breaks lexical sorting but not
-uniqueness or parsing."
-  (format "%s-e%04d" session-id counter))
+(defun benedict-entry-mint-id (session-id counter &optional namespace)
+  "Return the entry id for COUNTER within SESSION-ID and NAMESPACE.
+
+Without NAMESPACE, produce the legacy or unstored form SESSION-ID-eNNNN.
+With NAMESPACE, append @NAMESPACE.  Counters are zero-padded to at least
+four digits.  NAMESPACE must be a nonempty string without @; otherwise
+signal `benedict-entry-error'."
+  (when (and namespace (not (and (stringp namespace)
+                                  (> (length namespace) 0)
+                                  (not (string-match-p "@" namespace)))))
+    (signal 'benedict-entry-error (list "Invalid entry namespace" namespace)))
+  (concat (format "%s-e%04d" session-id counter)
+          (when namespace (concat "@" namespace))))
 
 (defun benedict-entry-id-counter (id)
   "Return the integer counter encoded in ID.
 Return nil when ID was not minted by `benedict-entry-mint-id' -- for
 instance a hand-written or imported id.  Such ids are perfectly usable;
 they simply do not advance a transcript's counter."
-  (when (and (stringp id) (string-match benedict-entry-id-regexp id))
+  (when (and (stringp id)
+             (or (string-match benedict-entry-namespaced-id-regexp id)
+                 (string-match benedict-entry-id-regexp id)))
     (string-to-number (match-string 2 id))))
 
 (defun benedict-entry-id-session (id)
   "Return the session id encoded in ID, or nil when ID is not Benedict-minted."
-  (when (and (stringp id) (string-match benedict-entry-id-regexp id))
+  (when (and (stringp id)
+             (or (string-match benedict-entry-namespaced-id-regexp id)
+                 (string-match benedict-entry-id-regexp id)))
     (match-string 1 id)))
 
-(defun benedict-generate-session-id ()
-  "Return a fresh session id, unique for practical purposes.
+(defun benedict-entry-id-namespace (id)
+  "Return the namespace encoded in stored entry ID, or nil for other IDs."
+  (when (and (stringp id) (string-match benedict-entry-namespaced-id-regexp id))
+    (match-string 3 id)))
 
-The form is \"YYYYMMDDTHHMMSS-XXXX\": a UTC timestamp plus four hex
-characters derived from the process id and sub-second clock.  The random
-part only has to separate two sessions started in the same second, so
-this is deliberately not a UUID -- session ids appear in every entry id
-and in log filenames, and stay readable."
+(defun benedict-generate-session-id ()
+  "Return a session ID with a UTC timestamp and 128-bit random suffix.
+A store must still reserve the ID exclusively and retry a collision."
   (format "%s-%s"
           (format-time-string "%Y%m%dT%H%M%S" nil t)
-          (substring (md5 (format "%s-%s" (emacs-pid) (float-time))) 0 4)))
+          (mapconcat (lambda (_) (format "%02x" (random 256)))
+                     (number-sequence 1 16) "")))
 
 ;;;; Content blocks
 
@@ -450,9 +457,29 @@ callers need a deterministic sequence.  Read it through
 `benedict-transcript-entries'.")
   (head nil
         :documentation "Id of the current tip, or nil for an empty transcript.")
+  (namespace nil
+             :documentation "Current entry namespace, or nil for unstored IDs.
+Use `benedict-transcript-set-namespace' to select a fresh namespace.")
   (counter 0
-           :documentation "Highest entry counter minted so far.
-Restored on load from the ids themselves; see `benedict-entry-id-counter'."))
+           :documentation "Highest entry counter in the current namespace.
+See `benedict-entry-id-counter'."))
+
+(defun benedict-transcript-set-namespace (transcript namespace)
+  "Set TRANSCRIPT's fresh NAMESPACE and reset its entry counter.
+NAMESPACE must be a nonempty string without @ and must not occur on any
+existing entry.  Signal `benedict-transcript-error' when it is invalid or
+already used; TRANSCRIPT is unchanged in that case.  Return NAMESPACE."
+  (unless (and (stringp namespace) (> (length namespace) 0)
+               (not (string-match-p "@" namespace))
+               (not (cl-some (lambda (entry)
+                               (equal namespace
+                                      (benedict-entry-id-namespace
+                                       (benedict-entry-id entry))))
+                             (benedict-transcript-entries transcript))))
+    (signal 'benedict-transcript-error (list "Invalid or used namespace" namespace)))
+  (setf (benedict-transcript-namespace transcript) namespace
+        (benedict-transcript-counter transcript) 0)
+  namespace)
 
 (defun benedict-transcript--index (transcript entry)
   "Record ENTRY in TRANSCRIPT's tables.  Return ENTRY.
@@ -476,10 +503,14 @@ already in TRANSCRIPT."
     entry))
 
 (defun benedict-transcript--absorb-counter (transcript id)
-  "Advance TRANSCRIPT's counter to cover ID, if ID encodes a larger one."
-  (setf (benedict-transcript-counter transcript)
-        (max (benedict-transcript-counter transcript)
-             (or (benedict-entry-id-counter id) 0))))
+  "Advance TRANSCRIPT's counter for ID in its own current namespace."
+  (when (and (equal (benedict-entry-id-session id)
+                    (benedict-transcript-session-id transcript))
+             (equal (benedict-entry-id-namespace id)
+                    (benedict-transcript-namespace transcript)))
+    (setf (benedict-transcript-counter transcript)
+          (max (benedict-transcript-counter transcript)
+               (or (benedict-entry-id-counter id) 0)))))
 
 (defun benedict-transcript-append (transcript entry)
   "Append ENTRY to TRANSCRIPT at its head and return ENTRY.
@@ -496,15 +527,16 @@ Signal `benedict-entry-error' on a duplicate id and
 `benedict-transcript-broken-chain' when an explicitly-set parent is not
 in TRANSCRIPT.
 
-Ids use a transcript-wide counter.  After a fork, the next id continues from the
-highest counter already minted, so ids need not be contiguous along a branch."
+Ids use the current namespace's counter.  Selecting a fresh namespace resets
+the counter; forking alone does not select one."
   (let ((id (benedict-entry-id entry)))
     (if id
         (benedict-transcript--absorb-counter transcript id)
       (setf (benedict-entry-id entry)
             (benedict-entry-mint-id
              (benedict-transcript-session-id transcript)
-             (cl-incf (benedict-transcript-counter transcript))))))
+             (cl-incf (benedict-transcript-counter transcript))
+             (benedict-transcript-namespace transcript)))))
   (unless (benedict-entry-parent entry)
     (setf (benedict-entry-parent entry) (benedict-transcript-head transcript)))
   (benedict-transcript--index transcript entry)

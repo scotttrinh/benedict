@@ -127,6 +127,319 @@ The transcript never supplies executable state."
 
 ;;;; The round trip
 
+(ert-deftest benedict-store-session-publishes-immutable-page-records ()
+  "Creating and appending publish separate private page records."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "page-round-trip" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (page-dir (expand-file-name "page-round-trip.pages" directory)))
+          (benedict-session-note session "first")
+          (should (equal (benedict-session-head session)
+                         "page-round-trip-e0001@root"))
+          (benedict-store-append store (car (benedict-session-path session)))
+          (should-not (file-exists-p (expand-file-name "root.2" page-dir)))
+          (let ((root (expand-file-name "root" page-dir))
+                (event (expand-file-name "root.1" page-dir)))
+            (should (file-exists-p root))
+            (should (file-exists-p event))
+            (should (= (logand (file-modes page-dir) #o777) #o700))
+            (should (= (logand (file-modes root) #o777) #o600))
+            (should (= (logand (file-modes event) #o777) #o600))
+            (let ((header (with-temp-buffer
+                            (insert-file-contents root)
+                            (read (current-buffer))))
+                  (record (with-temp-buffer
+                            (insert-file-contents event)
+                            (read (current-buffer)))))
+              (should (= (plist-get header :format) 2))
+              (should (eq (plist-get header :kind) 'root))
+              (should (equal (plist-get header :session-id) "page-round-trip"))
+              (should (equal (plist-get header :page) "root"))
+              (should (eq (plist-get record :type) 'entry))
+              (should (equal (plist-get record :prev)
+                             (list "root" 0
+                                   (with-temp-buffer
+                                     (set-buffer-multibyte nil)
+                                     (insert-file-contents-literally root)
+                                     (secure-hash 'sha256 (current-buffer))))))))
+          (should (equal (benedict-entry-text
+                          (car (benedict-transcript-path
+                                (benedict-store-load "page-round-trip"
+                                                     :directory directory))))
+                         "first"))
+          (let ((header-bytes (with-temp-buffer
+                                (insert-file-contents-literally
+                                 (expand-file-name "root" page-dir))
+                                (buffer-string)))
+                (entry-bytes (with-temp-buffer
+                               (insert-file-contents-literally
+                                (expand-file-name "root.1" page-dir))
+                               (buffer-string))))
+            (benedict-store-close store)
+            (should (file-exists-p (expand-file-name "root.2" page-dir)))
+            (let ((seal (with-temp-buffer
+                          (insert-file-contents (expand-file-name "root.2" page-dir))
+                          (read (current-buffer)))))
+              (should (eq (plist-get seal :type) 'seal))
+              (should (equal (plist-get seal :prev)
+                             (list "root" 1 (secure-hash 'sha256 entry-bytes)))))
+            (should (equal header-bytes
+                           (with-temp-buffer
+                             (insert-file-contents-literally
+                              (expand-file-name "root" page-dir))
+                             (buffer-string))))
+            (should (equal entry-bytes
+                           (with-temp-buffer
+                             (insert-file-contents-literally
+                              (expand-file-name "root.1" page-dir))
+                             (buffer-string))))
+            (should (equal (benedict-transcript-head
+                            (benedict-store-load "page-round-trip" :directory directory))
+                           "page-round-trip-e0001@root"))))))))
+
+(ert-deftest benedict-store-session-fork-publishes-a-successor-only-for-a-move ()
+  "An actual fork publishes a successor header and switches entry namespaces."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "fork-page" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (page-dir (expand-file-name "fork-page.pages" directory)))
+          (benedict-session-note session "first")
+          (let ((first (benedict-session-head session)))
+            (benedict-session-note session "second")
+            (let ((before (directory-files page-dir nil "\\`[^.]")))
+              (benedict-session-fork session (benedict-session-head session))
+              (should (equal before (directory-files page-dir nil "\\`[^.]"))))
+            (benedict-session-fork session first)
+            (let* ((headers (directory-files page-dir t "\\`[0-9a-f]\\{32\\}\\.0\\'"))
+                   (header (and (= (length headers) 1)
+                                (with-temp-buffer
+                                  (insert-file-contents (car headers))
+                                  (read (current-buffer)))))
+                   (page (plist-get header :page)))
+              (should header)
+              (should (eq (plist-get header :kind) 'fork))
+              (should (equal (plist-get header :head) first))
+              (should (equal (butlast (plist-get header :base)) '("root" 2)))
+              (benedict-session-note session "branch")
+              (should (equal (benedict-session-head session)
+                             (format "fork-page-e0001@%s" page)))
+              (benedict-store-close store)
+              (let ((loaded (benedict-store-load "fork-page" :directory directory)))
+                (should (= (length (benedict-transcript-entries loaded)) 3))
+                (should (equal (mapcar #'benedict-entry-text
+                                       (benedict-transcript-path loaded))
+                               '("first" "branch")))))))))))
+
+(ert-deftest benedict-store-session-continues-a-sealed-tip-on-a-new-page ()
+  "A sealed tip continues with a matching tree and a fresh namespace."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "continued" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store)))
+          (benedict-session-note session "before")
+          (let ((head (benedict-session-head session)))
+            (benedict-store-close store)
+            (let* ((snapshot (benedict-store-snapshot "continued" :directory directory))
+                   (tips (benedict-store-snapshot-tips snapshot))
+                   (tip (car tips)))
+              (should (= (length tips) 1))
+              (should (equal (benedict-store-tip-head tip) head))
+              (should (equal (butlast (benedict-store-tip-cursor tip)) '("root" 1)))
+              (should (equal (benedict-transcript-head
+                              (benedict-store-load "continued" :directory directory :tip tip))
+                             head))
+              (let* ((next-store (benedict-store-continue tip))
+                     (next (benedict-session-create
+                            :transcript (benedict-store-transcript next-store)
+                            :store next-store)))
+                (should (equal (benedict-session-head next) head))
+                (benedict-session-note next "after")
+                (should (string-match-p
+                         "\\`continued-e0001@[0-9a-f]\\{32\\}\\'"
+                         (benedict-session-head next)))
+                (benedict-store-close next-store)
+                (let ((loaded (benedict-store-load "continued" :directory directory)))
+                  (should (equal (mapcar #'benedict-entry-text
+                                         (benedict-transcript-path loaded))
+                                 '("before" "after"))))))))))))
+
+(ert-deftest benedict-store-session-continue-rechecks-the-selected-cursor ()
+  "A changed selected record cannot authorize a successor page."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "stale" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (page-dir (expand-file-name "stale.pages" directory)))
+          (benedict-session-note session "before")
+          (benedict-store-close store)
+          (let* ((tip (car (benedict-store-snapshot-tips
+                            (benedict-store-snapshot "stale" :directory directory))))
+                 (before (directory-files page-dir nil "\\`[^.]")))
+            (with-temp-file (expand-file-name "root.1" page-dir)
+              (insert "(:prev nil :type entry :entry nil)\n"))
+            (should-error (benedict-store-continue tip) :type 'benedict-store-error)
+            (should (equal before (directory-files page-dir nil "\\`[^.]")))))))))
+
+(ert-deftest benedict-store-session-fork-retries-a-definite-page-collision ()
+  "A claimed generated page name is skipped without changing its contents."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "collision" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (names '("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")))
+          (cl-letf (((symbol-function 'benedict-store--new-page-name)
+                     (lambda () (pop names))))
+            (benedict-session-note session "first")
+            (let ((first (benedict-session-head session)))
+              (benedict-session-note session "second")
+              (let ((second (benedict-session-head session)))
+                (benedict-session-fork session first)
+                (benedict-session-fork session second)
+                (benedict-session-note session "after")
+                (should (equal (benedict-session-head session)
+                               "collision-e0001@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+                (benedict-store-close store)
+                (should (equal (mapcar #'benedict-entry-text
+                                       (benedict-transcript-path
+                                        (benedict-store-load "collision" :directory directory)))
+                               '("first" "second" "after")))))))))))
+
+(ert-deftest benedict-store-session-fork-keeps-head-before-publication-failure ()
+  "A definite prepublication fork failure leaves the original head intact."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "fork-failure" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store)))
+          (benedict-session-note session "first")
+          (let ((first (benedict-session-head session)))
+            (benedict-session-note session "second")
+            (let ((head (benedict-session-head session)))
+              (cl-letf (((symbol-function 'benedict-store--print-record)
+                         (lambda (_record) (error "Injected failure before publication"))))
+                (should-error (benedict-session-fork session first)))
+              (should (equal (benedict-session-head session) head))
+              (should-error (benedict-session-note session "no retry")
+                            :type 'benedict-store-error)
+              (should (equal (benedict-transcript-head
+                              (benedict-store-load "fork-failure" :directory directory))
+                             head)))))))))
+
+(ert-deftest benedict-store-session-fork-does-not-retry-an-uncertain-link ()
+  "Even a collision-shaped error after publication must retire the writer."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "uncertain-fork" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (real-link (symbol-function 'add-name-to-file))
+               (attempts 0))
+          (benedict-session-note session "first")
+          (let ((first (benedict-session-head session)))
+            (benedict-session-note session "second")
+            (cl-letf (((symbol-function 'benedict-store--new-page-name)
+                       (lambda () "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+                      ((symbol-function 'add-name-to-file)
+                       (lambda (&rest args)
+                         (cl-incf attempts)
+                         (apply real-link args)
+                         (signal 'file-already-exists '("uncertain")))))
+              (should-error (benedict-session-fork session first)))
+            (should (= attempts 1))
+            (should-error (benedict-session-note session "no retry")
+                          :type 'benedict-store-error)))))))
+
+(ert-deftest benedict-store-session-page-round-trips-symbol-newlines ()
+  "A record boundary is a file, not a newline in an embedded symbol."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "symbol" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (value (intern "embedded\nnewline")))
+          (benedict-session-note session "content" (list :value value))
+          (benedict-store-close store)
+          (should (equal (plist-get (benedict-entry-meta
+                                    (car (benedict-transcript-path
+                                          (benedict-store-load "symbol" :directory directory))))
+                                   :value)
+                         value)))))))
+
+(ert-deftest benedict-store-session-page-rejects-damaged-records ()
+  "Strict replay rejects gaps, bad links, records after a seal and unsafe modes."
+  (dolist (damage '(gap bad-link after-seal permissions))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-store-dir directory
+        (benedict-store-session-test--installed
+          (let* ((store (benedict-store-open "damaged" :directory directory))
+                 (session (benedict-session-create
+                           :transcript (benedict-store-transcript store) :store store))
+                 (page-dir (expand-file-name "damaged.pages" directory))
+                 (first (expand-file-name "root.1" page-dir))
+                 (seal (expand-file-name "root.2" page-dir)))
+            (benedict-session-note session "first")
+            (benedict-store-close store)
+            (pcase damage
+              ('gap (delete-file first))
+              ('bad-link (with-temp-file seal (insert "(:prev nil :type seal)\n")))
+              ('after-seal (copy-file first (expand-file-name "root.3" page-dir)))
+              ('permissions (set-file-modes first #o644)))
+            (ert-info ((format "damage: %s" damage))
+              (should-error (benedict-store-load "damaged" :directory directory)
+                            :type 'benedict-store-error))))))))
+
+(ert-deftest benedict-store-session-page-retires-on-publication-error ()
+  "A failed or uncertain publication cannot be retried by the same writer."
+  (dolist (published '(nil t))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-store-dir directory
+        (benedict-store-session-test--installed
+          (let* ((store (benedict-store-open "failure" :directory directory))
+                 (session (benedict-session-create
+                           :transcript (benedict-store-transcript store) :store store))
+                 (link (symbol-function 'add-name-to-file)))
+            (cl-letf (((symbol-function 'add-name-to-file)
+                       (lambda (&rest args)
+                         (when published (apply link args))
+                         (signal 'file-error '("Injected publication failure")))))
+              (should-error (benedict-session-note session "uncertain")
+                            :type 'file-error))
+            (should-error (benedict-session-note session "do not retry")
+                          :type 'benedict-store-error)
+            (let ((entries (benedict-transcript-path
+                            (benedict-store-load "failure" :directory directory))))
+              (should (equal (mapcar #'benedict-entry-text entries)
+                             (and published '("uncertain")))))))))))
+
+(ert-deftest benedict-store-session-page-creation-is-exclusive ()
+  "New session reservations refuse existing pages and legacy names."
+  (benedict-test-with-store-dir directory
+    (let ((store (benedict-store-open "existing" :directory directory)))
+      (should-error (benedict-store-open "existing" :directory directory)
+                    :type 'file-already-exists)
+      (benedict-store-close store))
+    (with-temp-file (expand-file-name "legacy.eld" directory) (insert "legacy"))
+    (should-error (benedict-store-open "legacy" :directory directory)
+                  :type 'file-already-exists)
+    (should-not (file-exists-p (expand-file-name "legacy.pages" directory)))))
+
 (ert-deftest benedict-store-session-survives-a-round-trip ()
   "A run with tool calls reloads from disk as the same tree with the same head."
   (benedict-test-with-clean-registries
@@ -140,7 +453,7 @@ The transcript never supplies executable state."
                            '(((:text "Checking.")
                               (:tool-call benedict-test-echo (:text "pong")))
                              ((:text "It said pong.")))
-                           :id "benedict-test-round-trip"
+                           :transcript (benedict-store-transcript store)
                            :tools '(benedict-test-echo)
                            :store store)))
             (benedict-session-submit session "ping")
@@ -180,7 +493,7 @@ depend on the note reaching the store, which it does only because
           (let* ((store (benedict-store-open "benedict-test-note"
                                              :directory directory))
                  (session (benedict-test-session '(((:text "noted")))
-                                                 :id "benedict-test-note"
+                                                 :transcript (benedict-store-transcript store)
                                                  :store store)))
             (benedict-session-note session "(defun my/thing () t)" '(:context t))
             (benedict-session-submit session "go")
@@ -209,7 +522,7 @@ depend on the note reaching the store, which it does only because
                                              :directory directory))
                  (session (benedict-test-session
                            '(((:text "first")) ((:text "second")))
-                           :id "benedict-test-fork"
+                           :transcript (benedict-store-transcript store)
                            :store store)))
             (benedict-session-submit session "hello")
             (benedict-test-drain)
@@ -239,28 +552,29 @@ depend on the note reaching the store, which it does only because
           (let* ((store (benedict-store-open "benedict-test-resume"
                                              :directory directory))
                  (first (benedict-test-session '(((:text "one")))
-                                               :id "benedict-test-resume"
+                                               :transcript (benedict-store-transcript store)
                                                :store store)))
             (benedict-session-submit first "hello")
             (benedict-test-drain)
             (benedict-store-close store (benedict-session-head first))
 
-            (let* ((transcript (benedict-store-load "benedict-test-resume"
-                                                    :directory directory))
-                   (reopened (benedict-store-open "benedict-test-resume"
-                                                  :directory directory))
+            (let* ((tip (car (benedict-store-snapshot-tips
+                              (benedict-store-snapshot "benedict-test-resume"
+                                                       :directory directory))))
+                   (reopened (benedict-store-continue tip))
                    (second (benedict-test-session '(((:text "two")))
-                                                  :transcript transcript
+                                                  :transcript (benedict-store-transcript reopened)
                                                   :store reopened)))
               (benedict-session-submit second "again")
               (benedict-test-drain)
               (benedict-store-close reopened (benedict-session-head second))
-              (let ((ids (mapcar #'benedict-entry-id
-                                 (benedict-session-path second))))
-                (should (equal ids '("benedict-test-resume-e0001"
-                                     "benedict-test-resume-e0002"
-                                     "benedict-test-resume-e0003"
-                                     "benedict-test-resume-e0004")))))))))))
+              (let* ((ids (mapcar #'benedict-entry-id (benedict-session-path second)))
+                     (page (benedict-entry-id-namespace (nth 2 ids))))
+                (should (equal ids (list "benedict-test-resume-e0001@root"
+                                         "benedict-test-resume-e0002@root"
+                                         (format "benedict-test-resume-e0001@%s" page)
+                                         (format "benedict-test-resume-e0002@%s" page))))
+                (should (string-match-p "\\`[0-9a-f]\\{32\\}\\'" page))))))))))
 
 (ert-deftest benedict-store-session-detach-stops-slot-persistence ()
   "Detaching a session created with `:store' removes its persistence fallback."
@@ -269,7 +583,7 @@ depend on the note reaching the store, which it does only because
       (benedict-store-session-test--installed
         (let* ((store (benedict-store-open "benedict-test-detach"
                                            :directory directory))
-               (session (benedict-session-create :id "benedict-test-detach"
+               (session (benedict-session-create :transcript (benedict-store-transcript store)
                                                  :store store)))
           ;; Required regression: both attachment sources must be gone.
           (should (eq store (benedict-store-detach session)))
@@ -291,13 +605,17 @@ depend on the note reaching the store, which it does only because
                                               :directory directory))
              (override-store (benedict-store-open "benedict-test-override"
                                                   :directory directory))
-             (session (benedict-session-create :store slot-store)))
+             (session (benedict-session-create
+                       :transcript (benedict-store-transcript slot-store)
+                       :store slot-store)))
         (benedict-store-attach session override-store)
         (should (eq override-store (benedict-store-for-session session)))
         (should (eq override-store (benedict-store-detach session)))
         (should-not (benedict-store-for-session session))
         (should-not (benedict-session-store session))
-        (should-not (benedict-store-detach session))))))
+        (should-not (benedict-store-detach session))
+        (benedict-store-close slot-store)
+        (benedict-store-close override-store)))))
 
 (ert-deftest benedict-m5-reconstructs-a-plain-resume ()
   "A fresh transcript session restores settings and continues entry ids."
@@ -311,7 +629,7 @@ depend on the note reaching the store, which it does only because
                  (script (benedict-provider-fake-script '(((:text "first")))))
                  (model (benedict-provider-fake-model script))
                  (session (benedict-session-create
-                           :id "benedict-m5-plain"
+                           :transcript (benedict-store-transcript store)
                            :model model
                            :tools (list (benedict-m5-reconstruction-test--local-tool))
                            :store store)))
@@ -319,10 +637,11 @@ depend on the note reaching the store, which it does only because
             (benedict-session-submit session "before")
             (benedict-test-drain)
             (benedict-store-close store (benedict-session-head session))
-            (let* ((transcript (benedict-store-load "benedict-m5-plain"
-                                                    :directory directory))
-                   (reopened (benedict-store-open "benedict-m5-plain"
-                                                  :directory directory))
+            (let* ((tip (car (benedict-store-snapshot-tips
+                              (benedict-store-snapshot "benedict-m5-plain"
+                                                       :directory directory))))
+                   (reopened (benedict-store-continue tip))
+                   (transcript (benedict-store-transcript reopened))
                    (next-script
                     (benedict-provider-fake-script '(((:text "resumed")))))
                    (resumed (benedict-m5-reconstruct-session
@@ -332,14 +651,14 @@ depend on the note reaching the store, which it does only because
               (benedict-session-submit resumed "after")
               (benedict-test-drain)
               (benedict-m5-reconstruction-request-assertions resumed next-script)
-              (should (equal
-                       (mapcar #'benedict-entry-id
-                               (benedict-session-path resumed))
-                       '("benedict-m5-plain-e0001"
-                         "benedict-m5-plain-e0002"
-                         "benedict-m5-plain-e0003"
-                         "benedict-m5-plain-e0004"
-                         "benedict-m5-plain-e0005")))
+              (let* ((ids (mapcar #'benedict-entry-id (benedict-session-path resumed)))
+                     (page (benedict-entry-id-namespace (nth 3 ids))))
+                (should (equal ids (list "benedict-m5-plain-e0001@root"
+                                         "benedict-m5-plain-e0002@root"
+                                         "benedict-m5-plain-e0003@root"
+                                         (format "benedict-m5-plain-e0001@%s" page)
+                                         (format "benedict-m5-plain-e0002@%s" page))))
+                (should (string-match-p "\\`[0-9a-f]\\{32\\}\\'" page)))
               (benedict-store-close reopened
                                     (benedict-session-head resumed)))))))))
 
@@ -356,7 +675,7 @@ depend on the note reaching the store, which it does only because
                           '(((:text "first")) ((:text "branch")))))
                  (model (benedict-provider-fake-model script))
                  (session (benedict-session-create
-                           :id "benedict-m5-fork" :model model
+                           :transcript (benedict-store-transcript store) :model model
                            :tools (list (benedict-m5-reconstruction-test--local-tool))
                            :store store)))
             (benedict-m5-reconstruction-note session)
@@ -369,10 +688,11 @@ depend on the note reaching the store, which it does only because
               (benedict-test-drain)
               (benedict-session-fork session fork-point)
               (benedict-store-close store (benedict-session-head session))
-              (let* ((transcript (benedict-store-load "benedict-m5-fork"
-                                                      :directory directory))
-                     (reopened (benedict-store-open "benedict-m5-fork"
-                                                    :directory directory))
+              (let* ((tip (car (benedict-store-snapshot-tips
+                                (benedict-store-snapshot "benedict-m5-fork"
+                                                         :directory directory))))
+                     (reopened (benedict-store-continue tip))
+                     (transcript (benedict-store-transcript reopened))
                      (next-script
                       (benedict-provider-fake-script '(((:text "resumed")))))
                      (resumed (benedict-m5-reconstruct-session
@@ -382,13 +702,13 @@ depend on the note reaching the store, which it does only because
                 (benedict-m5-reconstruction-request-assertions resumed
                                                                 next-script)
                 (should (= (length (benedict-session-entries resumed)) 7))
-                (should (equal
-                         (mapcar #'benedict-entry-id
-                                 (benedict-session-path resumed))
-                         '("benedict-m5-fork-e0001"
-                           "benedict-m5-fork-e0002"
-                           "benedict-m5-fork-e0006"
-                           "benedict-m5-fork-e0007")))
+                (let* ((ids (mapcar #'benedict-entry-id (benedict-session-path resumed)))
+                       (page (benedict-entry-id-namespace (nth 2 ids))))
+                  (should (equal ids (list "benedict-m5-fork-e0001@root"
+                                           "benedict-m5-fork-e0002@root"
+                                           (format "benedict-m5-fork-e0001@%s" page)
+                                           (format "benedict-m5-fork-e0002@%s" page))))
+                  (should (string-match-p "\\`[0-9a-f]\\{32\\}\\'" page)))
                 (benedict-store-close reopened
                                       (benedict-session-head resumed))))))))))
 
@@ -407,7 +727,7 @@ depend on the note reaching the store, which it does only because
                                          (:value 1) :id "old-call")))))
                  (model (benedict-provider-fake-model script))
                  (session (benedict-session-create
-                           :id "benedict-m5-abort" :model model
+                           :transcript (benedict-store-transcript store) :model model
                            :tools (list (benedict-m5-reconstruction-test--local-tool)
                                         'benedict-m5-reconstruction-tool)
                            :store store)))
@@ -419,10 +739,11 @@ depend on the note reaching the store, which it does only because
             (benedict-session-abort session)
             (benedict-test-drain)
             (benedict-store-close store (benedict-session-head session))
-            (let* ((transcript (benedict-store-load "benedict-m5-abort"
-                                                    :directory directory))
-                   (reopened (benedict-store-open "benedict-m5-abort"
-                                                  :directory directory))
+            (let* ((tip (car (benedict-store-snapshot-tips
+                              (benedict-store-snapshot "benedict-m5-abort"
+                                                       :directory directory))))
+                   (reopened (benedict-store-continue tip))
+                   (transcript (benedict-store-transcript reopened))
                    (next-script
                     (benedict-provider-fake-script '(((:text "repaired")))))
                    (resumed (benedict-m5-reconstruct-session
@@ -445,14 +766,14 @@ depend on the note reaching the store, which it does only because
                                             (nth 2 lowered))) :id)
                            "old-call"))))
               (should (= benedict-m5-reconstruction-tool-calls 1))
-              (should (equal
-                       (mapcar #'benedict-entry-id
-                               (benedict-session-path resumed))
-                       '("benedict-m5-abort-e0001"
-                         "benedict-m5-abort-e0002"
-                         "benedict-m5-abort-e0003"
-                         "benedict-m5-abort-e0004"
-                         "benedict-m5-abort-e0005")))
+              (let* ((ids (mapcar #'benedict-entry-id (benedict-session-path resumed)))
+                     (page (benedict-entry-id-namespace (nth 3 ids))))
+                (should (equal ids (list "benedict-m5-abort-e0001@root"
+                                         "benedict-m5-abort-e0002@root"
+                                         "benedict-m5-abort-e0003@root"
+                                         (format "benedict-m5-abort-e0001@%s" page)
+                                         (format "benedict-m5-abort-e0002@%s" page))))
+                (should (string-match-p "\\`[0-9a-f]\\{32\\}\\'" page)))
               (benedict-store-close reopened
                                     (benedict-session-head resumed)))))))))
 
@@ -468,7 +789,7 @@ depend on the note reaching the store, which it does only because
             (benedict-session-submit session "hello")
             (benedict-test-drain)
             (should (eq (benedict-session-state session) 'idle))
-            (should (null (directory-files directory nil "\\.eld\\'")))))))))
+            (should (null (directory-files directory nil "\\`[^.]")))))))))
 
 (ert-deftest benedict-store-install-is-idempotent ()
   "Reloading the store file must not subscribe anything twice."
@@ -497,7 +818,7 @@ depend on the note reaching the store, which it does only because
                               (:type :block-delta :index 0 :delta "a thought")
                               (:type :block-end :index 0)
                               (:type :done :reason stop)))
-                           :id "benedict-test-abort"
+                           :transcript (benedict-store-transcript store)
                            :store store)))
             (benedict-session-submit session "hi")
             (should (benedict-test-run-until

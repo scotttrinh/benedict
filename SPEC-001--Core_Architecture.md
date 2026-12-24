@@ -737,6 +737,7 @@ can produce a truncated, unreadable, or non-durable log:
 | Binding | What it prevents |
 |---|---|
 | `print-length`, `print-level` nil | Prevents interactive print settings from truncating long content to `...`. |
+| `float-output-format` nil | Preserves float precision regardless of the user's display format. |
 | `print-circle t` | Prevents `prin1` from looping on a cyclic value and emits labels that `read` understands. |
 | `print-escape-newlines`, `print-escape-control-characters` | Escapes newlines and control characters in strings. Symbols can still contain literal newlines. |
 | `coding-system-for-write 'utf-8-emacs-unix` | Preserves Emacs's internal representation and uses LF on every platform. Pair it with an explicit `coding-system-for-read`. |

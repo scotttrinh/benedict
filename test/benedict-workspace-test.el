@@ -38,6 +38,7 @@
                        (id (benedict-session-id session)))
                   (benedict-session-submit session "start")
                   (benedict-test-drain)
+                  (benedict-test-close-workspace-store workspace)
                   (let* ((resumed (benedict-workspace-resume id))
                          (again (benedict-workspace-session resumed)))
                     (should (benedict-workspace-ready-p resumed))
@@ -53,13 +54,14 @@
                                     (car (last (benedict-session-path again))))
                                    "continued"))
                     (should (= (length attached-roots) 2))
+                    (benedict-test-close-workspace-store resumed)
                     (should (equal (mapcar #'benedict-workspace-summary-session-id
                                            (benedict-workspace-list root))
                                    (list id)))))))
           (delete-directory root t))))))
 
 (ert-deftest benedict-workspace-recovery-exposes-truncation-and-unknown-call ()
-  "Recovery keeps complete history and does not replay an unanswered call."
+  "Recovery exposes an unanswered call without replaying it."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-project-" t))
@@ -78,20 +80,56 @@
                                           "call-1" 'dangerous '(:path "x"))))))
               (benedict-session-append session call)
               (benedict-store-on-entry-end session call)
-              (write-region "(:truncated" nil
-                            (benedict-store-session-file id) 'append 'silent)
-              (let (warning resumed)
-                (cl-letf (((symbol-function 'display-warning)
-                           (lambda (_type message &rest _)
-                             (setq warning message))))
-                  (setq resumed (benedict-workspace-resume id)))
-                (should (string-match-p "ends mid-record" warning))
+              (benedict-test-close-workspace-store workspace)
+              (let ((resumed (benedict-workspace-resume id)))
                 (should (= (length (benedict-workspace-unknown-tool-calls resumed)) 1))
                 (should (eq (plist-get (car (benedict-workspace-unknown-tool-calls resumed))
                                        :name)
                             'dangerous))
                 (should-not (benedict-provider-fake-requests
                              (benedict-provider-fake-script-of model)))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-unsealed-tip-requires-explicit-choice ()
+  "Resume does not silently continue an unsealed writer."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (workspace (benedict-workspace-create :directory root :model model))
+             (session (benedict-workspace-session workspace))
+             (id (benedict-session-id session))
+             (page-dir (benedict-store-file (benedict-store-for-session session)))
+             (before (directory-files page-dir nil "\\`[^.]")))
+        (unwind-protect
+            (progn
+              (should-error (benedict-workspace-resume id)
+                            :type 'benedict-workspace-choice-required)
+              (should (equal before (directory-files page-dir nil "\\`[^.]")))
+              (benedict-test-close-workspace-store workspace)
+              (let ((resumed (benedict-workspace-resume id)))
+                (should (benedict-workspace-ready-p resumed))
+                (benedict-test-close-workspace-store resumed)))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-workspace-refuses-truncated-page ()
+  "A damaged published page is not silently resumed or repaired."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
+             (workspace (benedict-workspace-create :directory root :model model))
+             (session (benedict-workspace-session workspace))
+             (id (benedict-session-id session))
+             (file (expand-file-name "root.1"
+                                     (benedict-store-file (benedict-store-for-session session)))))
+        (unwind-protect
+            (progn
+              (benedict-test-close-workspace-store workspace)
+              (with-temp-file file (insert "(:truncated"))
+              (should-error (benedict-workspace-resume id) :type 'benedict-store-error)
+              (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                             "(:truncated")))
           (delete-directory root t))))))
 
 (ert-deftest benedict-workspace-missing-runtime-pieces-still-opens-history ()
@@ -103,6 +141,7 @@
                      (benedict-provider-fake-script nil)))
              (workspace (benedict-workspace-create :directory root :model model))
              (id (benedict-session-id (benedict-workspace-session workspace))))
+        (benedict-test-close-workspace-store workspace)
         (delete-directory root t)
         (let* ((benedict-workspace-tool-profiles nil)
                (resumed (benedict-workspace-resume id)))
@@ -124,6 +163,7 @@
              (id (benedict-session-id (benedict-workspace-session workspace))))
         (unwind-protect
             (progn
+              (benedict-test-close-workspace-store workspace)
               (delete-directory root t)
               (benedict-test-with-manual-defer
                 (let* ((resumed (benedict-workspace-resume id))
@@ -150,6 +190,7 @@
              (id (benedict-session-id (benedict-workspace-session workspace))))
         (unwind-protect
             (progn
+              (benedict-test-close-workspace-store workspace)
               (delete-directory old-root t)
               (let* ((benedict-workspace-tool-profiles nil)
                      (resumed (benedict-workspace-resume id)))
@@ -173,6 +214,7 @@
                   (benedict-test-with-manual-defer
                     (benedict-session-submit (benedict-workspace-session resumed) "go")
                     (benedict-test-drain))
+                  (benedict-test-close-workspace-store resumed)
                   (let ((again (benedict-workspace-resume id)))
                     (should (benedict-workspace-ready-p again))
                     (should (equal (benedict-workspace-root again)
@@ -285,6 +327,7 @@
                                :directory root :model model :tool-profile 'selected))
                      (id (benedict-session-id (benedict-workspace-session created))))
                 (benedict-tool-unregister 'vanishing)
+                (benedict-test-close-workspace-store created)
                 (let ((resumed (benedict-workspace-resume id)))
                   (should (eq (plist-get (car (benedict-workspace-issues resumed)) :kind)
                               'tools))
@@ -295,12 +338,13 @@
 (ert-deftest benedict-workspace-list-skips-malformed-configuration ()
   "Session browsing excludes workspace notes that fail version validation."
   (benedict-test-with-store-dir store-dir
-    (let* ((session (benedict-session-create :id "malformed-workspace"))
-           (store (benedict-store-open (benedict-session-id session))))
+    (let* ((store (benedict-store-open "malformed-workspace"))
+           (session (benedict-session-create :transcript (benedict-store-transcript store))))
       (benedict-store-install)
       (benedict-store-attach session store)
       (benedict-session-note session "bad"
                              '(:benedict-workspace (:version 1 :root relative)))
+      (benedict-store-close store)
       (should-not (benedict-workspace-list)))))
 
 (ert-deftest benedict-workspace-collects-root-and-extension-issues-together ()
@@ -317,6 +361,7 @@
                          :directory root :model model
                          :extensions '((present . nil))))
                (id (benedict-session-id (benedict-workspace-session created))))
+          (benedict-test-close-workspace-store created)
           (delete-directory root t)
           (setq benedict-workspace-extension-assemblers nil called nil)
           (let ((resumed (benedict-workspace-resume id)))
@@ -346,6 +391,7 @@
                                :directory root :model model
                                :extensions '((available . nil) (missing . nil))))
                      (id (benedict-session-id (benedict-workspace-session created))))
+                (benedict-test-close-workspace-store created)
                 (setq attached 0)
                 (setf (alist-get 'missing benedict-workspace-extension-assemblers
                                  nil 'remove #'eq) nil)
@@ -442,6 +488,7 @@
               (should (equal (benedict-workspace-configuration workspace) old-config))
               (should (equal (benedict-workspace-issues workspace) old-issues))
               (should-not (benedict-workspace-ready-p workspace))
+              (benedict-test-close-workspace-store workspace)
               (let ((again (benedict-workspace-resume
                             (benedict-session-id session))))
                 (should (equal (benedict-workspace-configuration again) old-config))))
@@ -596,6 +643,7 @@
                                     "unknown-1" 'write-something nil)))))
         (benedict-session-append session call)
         (benedict-store-on-entry-end session call)
+        (benedict-test-close-workspace-store workspace)
         (delete-directory root t)
         (let* ((resumed (benedict-workspace-resume id))
                (buffer (benedict-chat-for-session

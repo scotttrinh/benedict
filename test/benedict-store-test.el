@@ -13,12 +13,6 @@
 (require 'cl-lib)
 (require 'benedict-store)
 
-(defun benedict-store-test--lines (file)
-  "Return the lines of FILE, excluding the trailing empty one."
-  (with-temp-buffer
-    (insert-file-contents file)
-    (split-string (buffer-string) "\n" t)))
-
 (defmacro benedict-store-test--silently (&rest body)
   "Evaluate BODY with `display-warning' collecting instead of printing.
 Returns a cons of BODY's value and the list of warning messages."
@@ -27,6 +21,43 @@ Returns a cons of BODY's value and the list of warning messages."
                 (lambda (_type message &rest _) (push message warnings))))
        (cons (progn ,@body) (nreverse warnings)))))
 
+(ert-deftest benedict-store-generated-session-retries-collisions ()
+  "Generated reservations retry a definite collision without altering history."
+  (benedict-test-with-store-dir directory
+    (let* ((existing (benedict-store-open "collision" :directory directory))
+           (names '("collision" "fresh")))
+      (benedict-store-close existing)
+      (cl-letf (((symbol-function 'benedict-generate-session-id)
+                 (lambda () (pop names))))
+        (let ((created (benedict-store-create :directory directory)))
+          (should (equal (benedict-store-session-id created) "fresh"))
+          (benedict-store-close created)))
+      (should (= 1 (length (benedict-store-snapshot-tips
+                            (benedict-store-snapshot "collision" :directory directory))))))))
+
+(ert-deftest benedict-store-incomplete-reservation-is-not-reused ()
+  "Failure before the root publication leaves a reserved, inspectable ID."
+  (benedict-test-with-store-dir directory
+    (cl-letf (((symbol-function 'benedict-store--print-record)
+               (lambda (_form) (error "Injected before publication"))))
+      (should-error (benedict-store-open "incomplete" :directory directory)))
+    (should (file-directory-p (expand-file-name "incomplete.pages" directory)))
+    (should-error (benedict-store-open "incomplete" :directory directory)
+                  :type 'file-already-exists)
+    (should-error (benedict-store-snapshot "incomplete" :directory directory)
+                  :type 'benedict-store-error)))
+
+(ert-deftest benedict-store-refuses-nonprivate-store-directories ()
+  "A caller cannot create pages in a group-accessible store directory."
+  (benedict-test-with-store-dir directory
+    (set-file-modes directory #o755)
+    (unwind-protect
+        (progn
+          (should-error (benedict-store-open "unsafe" :directory directory)
+                        :type 'benedict-store-error)
+          (should-not (file-exists-p (expand-file-name "unsafe.pages" directory))))
+      (set-file-modes directory #o700))))
+
 ;;;; Phase 1 exit criterion
 
 (ert-deftest benedict-store-forked-session-round-trips ()
@@ -34,7 +65,7 @@ Returns a cons of BODY's value and the list of warning messages."
   (benedict-test-with-store-dir _dir
     (let* ((session-id "test-0001")
            (store (benedict-store-open session-id))
-           (transcript (benedict-transcript-create :session-id session-id))
+           (transcript (benedict-store-transcript store))
            u1 a1 a2)
       (cl-flet ((add (role text)
                   (let ((entry (benedict-transcript-append
@@ -51,14 +82,15 @@ Returns a cons of BODY's value and the list of warning messages."
         ;; End the session sitting on the abandoned branch, so head is not the
         ;; last record in the log.  This is the case a head marker exists for.
         (benedict-transcript-fork transcript (benedict-entry-id a1))
+        (benedict-store-set-head store (benedict-entry-id a1))
         (benedict-store-close store (benedict-entry-id a1)))
       (let ((loaded (benedict-store-load session-id)))
         (should (benedict-transcript-equal-p loaded transcript))
         (should (equal (benedict-transcript-head loaded) (benedict-entry-id a1)))
         (should (equal (benedict-transcript-entries loaded)
                        (benedict-transcript-entries transcript)))
-        (should (= (benedict-transcript-counter loaded)
-                   (benedict-transcript-counter transcript)))
+        (should (equal (mapcar #'benedict-entry-id (benedict-transcript-entries loaded))
+                       (mapcar #'benedict-entry-id (benedict-transcript-entries transcript))))
         ;; Both branches survive, and the reloaded head materializes the one the
         ;; session ended on.
         (should (equal (mapcar #'benedict-entry-text (benedict-transcript-path loaded))
@@ -67,31 +99,46 @@ Returns a cons of BODY's value and the list of warning messages."
                                (benedict-transcript-path loaded (benedict-entry-id a2)))
                        '("hi" "right")))))))
 
-;;;; The one-form-per-line invariant
-
-(ert-deftest benedict-store-writes-one-line-per-record ()
-  "Content full of newlines must not become content full of records."
+(ert-deftest benedict-store-writes-one-file-per-record ()
+  "Content full of newlines must not become extra records."
   (benedict-test-with-store-dir _dir
     (let* ((store (benedict-store-open "lines"))
-           (transcript (benedict-transcript-create :session-id "lines"))
+           (transcript (benedict-store-transcript store))
            (text "a\nb\n\tc\r\nd"))
       (dolist (content (list text "plain" text))
         (benedict-store-append
          store (benedict-transcript-append
                 transcript (benedict-entry-create :role 'user :content content))))
-      ;; One header plus three entries.
-      (should (= 4 (length (benedict-store-test--lines
-                            (benedict-store-file store)))))
+      (should (equal (directory-files (benedict-store-file store) nil "\\`[^.]")
+                     '("root" "root.1" "root.2" "root.3")))
+      (benedict-store-close store)
       (let ((loaded (benedict-store-load "lines")))
         (should (equal (mapcar #'benedict-entry-text
                                (benedict-transcript-entries loaded))
                        (list text "plain" text)))))))
 
+(ert-deftest benedict-store-preserves-floats-with-configured-print-format ()
+  "Published entry timestamps and metadata retain full float precision."
+  (benedict-test-with-store-dir directory
+    (let* ((float-output-format "%.2f")
+           (store (benedict-store-open "float-format" :directory directory))
+           (entry (benedict-transcript-append
+                   (benedict-store-transcript store)
+                   (benedict-entry-create :role 'note :content "precise"
+                                          :timestamp 1728000000.123456
+                                          :meta '(:cost 0.0001)))))
+      (benedict-store-append store entry)
+      (benedict-store-close store)
+      (let ((loaded (car (benedict-transcript-entries
+                          (benedict-store-load "float-format" :directory directory)))))
+        (should (equal (benedict-entry-timestamp loaded) (benedict-entry-timestamp entry)))
+        (should (equal (benedict-entry-meta loaded) (benedict-entry-meta entry)))))))
+
 (ert-deftest benedict-store-does-not-truncate-large-entries ()
   "Print settings must survive an Emacs configured to abbreviate output."
   (benedict-test-with-store-dir _dir
     (let* ((store (benedict-store-open "big"))
-           (transcript (benedict-transcript-create :session-id "big"))
+           (transcript (benedict-store-transcript store))
            (long-string (make-string 100000 ?x))
            (many-blocks (cl-loop for i below 2000
                                  collect (benedict-block-text (number-to-string i))))
@@ -106,6 +153,7 @@ Returns a cons of BODY's value and the list of warning messages."
                     :content (cons (benedict-block-text long-string) many-blocks)
                     :meta (list :usage (list :input 1204 :output 88)))))
       (benedict-store-append store entry)
+      (benedict-store-close store)
       (let* ((loaded (benedict-store-load "big"))
              (reloaded (car (benedict-transcript-entries loaded))))
         (should (equal reloaded entry))
@@ -116,24 +164,25 @@ Returns a cons of BODY's value and the list of warning messages."
 ;;;; Append-only
 
 (ert-deftest benedict-store-only-ever-appends ()
-  "Reopening a session extends its log; earlier bytes never move."
+  "Continuing a session never changes earlier record bytes."
   (benedict-test-with-store-dir _dir
-    (let ((transcript (benedict-transcript-create :session-id "grow"))
-          prefix file)
-      (let ((store (benedict-store-open "grow")))
-        (setq file (benedict-store-file store))
+    (let* ((store (benedict-store-open "grow"))
+           (transcript (benedict-store-transcript store))
+           (file (expand-file-name "root.1" (benedict-store-file store))))
+      (benedict-store-append
+       store (benedict-transcript-append
+              transcript (benedict-entry-create :role 'user :content "first")))
+      (benedict-store-close store)
+      (let* ((before (with-temp-buffer (insert-file-contents-literally file) (buffer-string)))
+             (tip (car (benedict-store-snapshot-tips (benedict-store-snapshot "grow"))))
+             (next (benedict-store-continue tip)))
         (benedict-store-append
-         store (benedict-transcript-append
-                transcript (benedict-entry-create :role 'user :content "first")))
-        (setq prefix (with-temp-buffer (insert-file-contents file) (buffer-string))))
-      ;; A fresh handle on an existing session.
-      (let ((store (benedict-store-open "grow")))
-        (benedict-store-append
-         store (benedict-transcript-append
-                transcript (benedict-entry-create :role 'assistant :content "second"))))
-      (let ((contents (with-temp-buffer (insert-file-contents file) (buffer-string))))
-        (should (string-prefix-p prefix contents))
-        (should (> (length contents) (length prefix))))
+         next (benedict-transcript-append
+               (benedict-store-transcript next)
+               (benedict-entry-create :role 'assistant :content "second")))
+        (benedict-store-close next)
+        (should (equal before (with-temp-buffer
+                                (insert-file-contents-literally file) (buffer-string)))))
       (should (equal (mapcar #'benedict-entry-text
                              (benedict-transcript-entries (benedict-store-load "grow")))
                      '("first" "second"))))))
@@ -142,17 +191,15 @@ Returns a cons of BODY's value and the list of warning messages."
   "Appending already moves head, so only a fork needs a record of its own."
   (benedict-test-with-store-dir _dir
     (let* ((store (benedict-store-open "elide"))
-           (transcript (benedict-transcript-create :session-id "elide"))
+           (transcript (benedict-store-transcript store))
            (entry (benedict-transcript-append
                    transcript (benedict-entry-create :role 'user :content "a"))))
       (benedict-store-append store entry)
-      (let ((before (length (benedict-store-test--lines (benedict-store-file store)))))
-        ;; Head is already here.
+      (let ((before (directory-files (benedict-store-file store) nil "\\`[^.]")))
         (benedict-store-set-head store (benedict-entry-id entry))
-        ;; And a hook that fires twice must not double-write.
         (benedict-store-append store entry)
-        (should (= before (length (benedict-store-test--lines
-                                   (benedict-store-file store)))))))))
+        (should (equal before (directory-files (benedict-store-file store) nil "\\`[^.]"))))
+      (benedict-store-close store))))
 
 ;;;; Paths
 
@@ -203,25 +250,23 @@ Returns a cons of BODY's value and the list of warning messages."
 ;;;; Malformed logs
 
 (ert-deftest benedict-store-tolerates-a-truncated-final-record ()
-  "A crash mid-append must cost the last entry, not the whole session."
-  (benedict-test-with-store-dir _dir
-    (let* ((store (benedict-store-open "torn"))
-           (transcript (benedict-transcript-create :session-id "torn")))
-      (benedict-store-append
-       store (benedict-transcript-append
-              transcript (benedict-entry-create :role 'user :content "survives")))
-      ;; Simulate a write that did not finish.
-      (write-region "(:id \"torn-e0002\" :parent nil :role user :content ((:type te"
-                    nil (benedict-store-file store) 'append 'no-message)
+  "Legacy inspection reports a torn record without permitting writable import."
+  (benedict-test-with-store-dir dir
+    (let* ((file (expand-file-name "torn.eld" dir))
+           (bytes (concat "(:type header :format 1 :session-id \"torn\")\n"
+                          "(:id \"torn-e0001\" :parent nil :role user :timestamp 1.0 "
+                          ":content ((:type text :text \"survives\")) :meta nil)\n"
+                          "(:id \"torn-e0002\" :parent nil :role user :content ((:type te")))
+      (with-temp-file file (insert bytes))
       (let ((result (benedict-store-test--silently (benedict-store-load "torn"))))
         (should (= 1 (benedict-transcript-count (car result))))
         (should (equal (benedict-entry-text
-                        (car (benedict-transcript-entries (car result))))
-                       "survives"))
+                        (car (benedict-transcript-entries (car result)))) "survives"))
         (should (cdr result)))
-      ;; Strictness is available for callers that need to know.
       (let ((benedict-store-strict-load t))
-        (should-error (benedict-store-load "torn") :type 'benedict-store-error)))))
+        (should-error (benedict-store-load "torn") :type 'benedict-store-error))
+      (should-error (benedict-store-open "torn") :type 'file-already-exists)
+      (should (equal bytes (with-temp-buffer (insert-file-contents file) (buffer-string)))))))
 
 (ert-deftest benedict-store-refuses-a-newer-format ()
   "Guessing at a future record shape is worse than refusing to load it."
@@ -286,7 +331,7 @@ Returns a cons of BODY's value and the list of warning messages."
   (benedict-test-with-store-dir _dir
     (let* ((session (make-symbol "session"))
            (store (benedict-store-open "hooked"))
-           (transcript (benedict-transcript-create :session-id "hooked")))
+           (transcript (benedict-store-transcript store)))
       ;; With nothing attached, they are no-ops rather than errors.
       (should (benedict-store-on-entry-end
                session (benedict-entry-create :role 'user :content "dropped" :id "x")))
@@ -297,9 +342,10 @@ Returns a cons of BODY's value and the list of warning messages."
                      transcript (benedict-entry-create :role 'assistant :content "b"))))
         (benedict-store-on-entry-end session first)
         (benedict-store-on-entry-end session second)
+        (benedict-transcript-fork transcript (benedict-entry-id first))
         (benedict-store-on-head-change session (benedict-entry-id second)
-                                       (benedict-entry-id first))
-        (benedict-transcript-fork transcript (benedict-entry-id first)))
+                                       (benedict-entry-id first)))
+      (benedict-store-close store)
       (should (benedict-store-detach session))
       (should-not (benedict-store-detach session))
       (let ((loaded (benedict-store-load "hooked")))

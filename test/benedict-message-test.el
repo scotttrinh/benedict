@@ -61,10 +61,67 @@
   (should (= 12 (benedict-entry-id-counter "weird-e5-e0012")))
   (should (equal "weird-e5" (benedict-entry-id-session "weird-e5-e0012"))))
 
+(ert-deftest benedict-message-namespaced-id-parsing ()
+  "Stored and unstored IDs parse without confusing their namespaces."
+  (dolist (row '(("weird-e5-e0012@root" "weird-e5" 12 "root")
+                 ("weird-e5-e0023@page-e7" "weird-e5" 23 "page-e7")
+                 ("weird-e5-e0012" "weird-e5" 12 nil)))
+    (should (equal (benedict-entry-id-session (nth 0 row)) (nth 1 row)))
+    (should (equal (benedict-entry-id-counter (nth 0 row)) (nth 2 row)))
+    (should (equal (benedict-entry-id-namespace (nth 0 row)) (nth 3 row))))
+  (should-not (benedict-entry-id-counter "s-e1@"))
+  (should-not (benedict-entry-id-namespace "s-e1@")))
+
+(ert-deftest benedict-message-namespace-allocation-is-independent ()
+  "A fresh namespace starts at one without reusing an existing namespace."
+  (let ((tr (benedict-transcript-create :session-id "session")))
+    (benedict-transcript-set-namespace tr "root")
+    (let ((first (benedict-transcript-append
+                  tr (benedict-entry-create :role 'note :content "first"))))
+      (should (equal (benedict-entry-id first) "session-e0001@root"))
+      (benedict-transcript-insert
+       tr (benedict-entry-create :id "session-e0099@elsewhere" :role 'note))
+      (benedict-transcript-set-namespace tr "next")
+      (let ((next (benedict-transcript-append
+                   tr (benedict-entry-create :role 'note :content "next"))))
+        (should (equal (benedict-entry-id next) "session-e0001@next"))
+        (should (equal (benedict-entry-parent next) (benedict-entry-id first))))
+      (should-error (benedict-transcript-set-namespace tr "root")
+                    :type 'benedict-transcript-error)
+      (should (equal (benedict-transcript-namespace tr) "next"))
+      (should (equal (benedict-entry-id
+                      (benedict-transcript-append
+                       tr (benedict-entry-create :role 'note :content "after")))
+                     "session-e0002@next")))))
+
+(ert-deftest benedict-message-namespaced-counter-ignores-other-identities ()
+  "Only IDs in the transcript's session and current namespace advance it."
+  (let ((tr (benedict-transcript-create :session-id "s")))
+    (benedict-transcript-set-namespace tr "page")
+    (dolist (id '("other-e0099@page" "s-e0088@other" "s-e0077"))
+      (benedict-transcript-insert tr (benedict-entry-create :id id :role 'note)))
+    (should (= (benedict-transcript-counter tr) 0))
+    (benedict-transcript-insert tr
+                               (benedict-entry-create :id "s-e0042@page" :role 'note))
+    (should (equal (benedict-entry-id
+                    (benedict-transcript-append tr (benedict-entry-create :role 'note)))
+                   "s-e0043@page"))
+    (dolist (invalid '(nil "" "a@b" 7))
+      (should-error (benedict-transcript-set-namespace tr invalid)
+                    :type 'benedict-transcript-error))
+    (should (equal (benedict-transcript-namespace tr) "page"))
+    (should (= (benedict-transcript-counter tr) 43))))
+
 (ert-deftest benedict-message-foreign-entry-id-has-no-counter ()
   "Hand-written and imported ids are usable but do not advance a counter."
   (should-not (benedict-entry-id-counter "abc"))
   (should-not (benedict-entry-id-counter nil)))
+
+(ert-deftest benedict-message-generated-session-id-has-128-bit-suffix ()
+  "Generated IDs have a UTC timestamp and a 128-bit hexadecimal suffix."
+  (should (string-match-p
+           "\\`[0-9]\\{8\\}T[0-9]\\{6\\}-[0-9a-f]\\{32\\}\\'"
+           (benedict-generate-session-id))))
 
 (ert-deftest benedict-message-generated-session-ids-differ ()
   (should-not (equal (benedict-generate-session-id)

@@ -336,11 +336,10 @@
                (old (benedict-provider-fake-model old-script :id "old-model"))
                (new-script (benedict-provider-fake-script nil))
                (new (benedict-provider-fake-model new-script :id "new-model"))
+               (store (benedict-store-open "contract-model" :directory directory))
                (session (benedict-session-create
-                         :id "contract-model" :model old))
-               (old-request '(:entries nil :system-prompt nil))
-               (store (benedict-store-open "contract-model"
-                                           :directory directory)))
+                         :transcript (benedict-store-transcript store) :model old))
+               (old-request '(:entries nil :system-prompt nil)))
           (benedict-session-append
            session (benedict-entry-create
                     :role 'assistant :content "old"
@@ -376,15 +375,19 @@
                     (setq loaded (benedict-store-load
                                   "contract-model" :directory directory)))
                   (should-not warnings)
-                  (let* ((reopened (benedict-store-open
-                                    "contract-model" :directory directory))
+                  (should (benedict-transcript-equal-p loaded
+                                                       (benedict-session-transcript session)))
+                  (let* ((tip (car (benedict-store-snapshot-tips
+                                   (benedict-store-snapshot "contract-model"
+                                                            :directory directory))))
+                         (reopened (benedict-store-continue tip))
                          (resume-script
                           (benedict-provider-fake-script '(((:text "resumed")))))
                        (resume-model
                         (benedict-provider-fake-model
                          resume-script :id "new-model"))
                        (resumed (benedict-session-create
-                                 :transcript loaded
+                                 :transcript (benedict-store-transcript reopened)
                                  :model "fake/new-model"
                                  :store reopened)))
                   (benedict-session-add-hook
@@ -406,14 +409,13 @@
                       (lambda (entry)
                         (benedict-entry-meta-get entry :contract-change))
                       (plist-get request :entries))))
-                  (should (equal
-                           (mapcar #'benedict-entry-id
-                                   (benedict-session-path resumed))
-                           '("contract-model-e0001"
-                             "contract-model-e0002"
-                             "contract-model-e0003"
-                             "contract-model-e0004"
-                             "contract-model-e0005")))
+                  (let* ((ids (mapcar #'benedict-entry-id (benedict-session-path resumed)))
+                         (page (benedict-entry-id-namespace (nth 3 ids))))
+                    (should (equal ids (list "contract-model-e0001@root"
+                                             "contract-model-e0002@root"
+                                             "contract-model-e0003@root"
+                                             (format "contract-model-e0001@%s" page)
+                                             (format "contract-model-e0002@%s" page)))))
                   (should (= 2 (length
                                 (seq-filter
                                  (lambda (entry)
@@ -715,8 +717,9 @@
                  (cl-loop repeat 10 collect '((:text "provider")))))
                (model (benedict-provider-fake-model
                        script :id "fake-model"))
+               (store (benedict-store-open "contract-compact" :directory directory))
                (session (benedict-session-create
-                         :id "contract-compact" :model model))
+                         :transcript (benedict-store-transcript store) :model model))
                (remember (benedict-session-note
                           session "Remember contract context" '(:context t)))
                (one (benedict-session-append
@@ -752,6 +755,10 @@
                                 (copy-tree (benedict-entry-meta entry)))
                           rows))
                   (nreverse rows))))
+        (dolist (entry (benedict-session-entries session))
+          (benedict-store-append store entry))
+        (benedict-store-attach session store)
+        (benedict-store-install)
         ;; Replace the context note and first user entry.  The tool pair starts
         ;; the suffix, so no call/result boundary is split.
         (benedict-session-put session :contract-range 3)
@@ -826,27 +833,28 @@
                              (butlast (plist-get request :entries)))
                      (mapcar #'car snapshot))))
           (benedict-session-fork session summary-id)
-          (let ((store (benedict-store-open "contract-compact"
-                                            :directory directory)))
+          (let ((store store))
             (unwind-protect
                 (progn
-                  (dolist (entry (benedict-session-entries session))
-                    (benedict-store-append store entry))
                   (benedict-store-close store summary-id)
                   (let* ((loaded
                           (let ((benedict-store-strict-load t))
                             (benedict-store-load
                              "contract-compact" :directory directory)))
-                         (reopened (benedict-store-open
-                                    "contract-compact" :directory directory))
+                         (tip (car (benedict-store-snapshot-tips
+                                    (benedict-store-snapshot "contract-compact"
+                                                             :directory directory))))
+                         (reopened (benedict-store-continue tip))
                          (resume-script
                           (benedict-provider-fake-script '(((:text "resumed")))))
                          (resume-model
                           (benedict-provider-fake-model
                            resume-script :id "fake-model"))
                          (resumed (benedict-session-create
-                                   :transcript loaded
-                                   :model resume-model)))
+                                   :transcript (benedict-store-transcript reopened)
+                                   :store reopened :model resume-model)))
+                    (should (benedict-transcript-equal-p
+                             loaded (benedict-session-transcript resumed)))
                     (should (equal
                              (benedict-entry-meta-get
                               (benedict-session-entry resumed summary-id)
@@ -888,9 +896,9 @@
                                        (benedict-entry-parent entry)
                                        (benedict-entry-role entry)
                                        (copy-tree (benedict-entry-content entry))
-                                       (copy-tree (benedict-entry-meta entry))))))
-                    (benedict-store-close reopened nil))
-              (ignore-errors (benedict-store-close store nil)))))
+                                       (copy-tree (benedict-entry-meta entry)))))))
+                    (benedict-store-close reopened nil)
+              (benedict-store-uninstall))))
         ;; A nil-root compaction still creates a durable context replacement.
         (let ((empty (benedict-session-create :id "contract-empty")))
           (benedict-session-put empty :contract-range 0)
@@ -909,8 +917,8 @@
              (store (benedict-store-open session-id :directory directory))
              (script (benedict-provider-fake-script '(((:text "parent")))))
              (model (benedict-provider-fake-model script :id "fake-model"))
-             (session (benedict-session-create :id session-id :model model
-                                               :store store))
+             (session (benedict-session-create :transcript (benedict-store-transcript store)
+                                               :model model :store store))
              (child-file (make-temp-file "benedict-contract-child-" nil ".el"))
              (output (generate-new-buffer " *contract-child*"))
              (process nil))
@@ -943,8 +951,10 @@
                            (benedict-core-defer-function
                             (lambda (thunk)
                               (setq queue (append queue (list thunk))))))
-                       (let* ((loaded (benedict-store-load %S :directory %S))
-                              (child-store (benedict-store-open %S :directory %S))
+                       (let* ((tip (car (benedict-store-snapshot-tips
+                                         (benedict-store-snapshot %S :directory %S))))
+                              (child-store (benedict-store-continue tip))
+                              (loaded (benedict-store-transcript child-store))
                               (child-script
                                (benedict-provider-fake-script '(((:text \"child\")))))
                               (child-model
@@ -964,18 +974,16 @@
                                               (car (last (plist-get request :entries))))
                                              \"after\")
                                       (equal
-                                       (mapcar #'benedict-entry-id
+                                       (mapcar (lambda (entry)
+                                                 (benedict-entry-id-counter
+                                                  (benedict-entry-id entry)))
                                                (benedict-session-path resumed))
-                                       '(\"contract-fresh-e0001\"
-                                         \"contract-fresh-e0002\"
-                                         \"contract-fresh-e0003\"
-                                         \"contract-fresh-e0004\"
-                                         \"contract-fresh-e0005\")))
+                                       '(1 2 3 1 2)))
                            (error \"child resume assertions failed\"))
                        (benedict-store-close
                         child-store (benedict-session-head resumed))
                        (princ \"contract-child-resumed\")))))"
-                  session-id directory session-id directory)))
+                  session-id directory)))
               (let ((args
                      (list "-Q" "--batch"
                            "-L" (expand-file-name "core" benedict-test-root)
@@ -1003,14 +1011,15 @@
                                             (buffer-string)))))
                 (let ((loaded (benedict-store-load session-id
                                                    :directory directory)))
-                  (should (equal
-                           (mapcar #'benedict-entry-id
-                                   (benedict-transcript-entries loaded))
-                           '("contract-fresh-e0001"
-                             "contract-fresh-e0002"
-                             "contract-fresh-e0003"
-                             "contract-fresh-e0004"
-                             "contract-fresh-e0005"))))))
+                  (let* ((ids (mapcar #'benedict-entry-id
+                                      (benedict-transcript-entries loaded)))
+                         (page (benedict-entry-id-namespace (nth 3 ids))))
+                    (should (equal ids
+                                   (list "contract-fresh-e0001@root"
+                                         "contract-fresh-e0002@root"
+                                         "contract-fresh-e0003@root"
+                                         (format "contract-fresh-e0001@%s" page)
+                                         (format "contract-fresh-e0002@%s" page))))))))
           (when (and process (process-live-p process))
             (delete-process process))
           (ignore-errors (delete-file child-file))

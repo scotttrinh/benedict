@@ -86,9 +86,12 @@
     (should (eq (benedict-session-state session) 'idle))
     (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
                    "This is **installed-bold**."))
-    (let ((log (benedict-store-session-file (benedict-session-id session))))
-      (should (file-exists-p log))
-      (should (file-in-directory-p log (getenv "XDG_DATA_HOME"))))
+    (let* ((store (benedict-store-for-session session))
+           (page-dir (benedict-store-file store)))
+      (should (file-directory-p page-dir))
+      (should (file-exists-p (expand-file-name "root" page-dir)))
+      (should (file-in-directory-p page-dir (getenv "XDG_DATA_HOME")))
+      (benedict-store-close store (benedict-session-head session)))
     (with-temp-file (expand-file-name "session-id" user-emacs-directory)
       (insert (benedict-session-id session)))))
 
@@ -109,7 +112,9 @@
       (should (search-forward "Installed test prompt" nil t))
       (should (search-forward "installed-bold" nil t))
       (should (memq 'markdown-ts-bold
-                    (ensure-list (get-text-property (match-beginning 0) 'face))))))
+                    (ensure-list (get-text-property (match-beginning 0) 'face)))))
+    (benedict-store-close (benedict-store-for-session session)
+                          (benedict-session-head session)))
   (should-not (featurep 'markdown-mode))
   (mapc #'benedict-installed-artifacts--path
         '(benedict-distro benedict-ui benedict-chat benedict-fake benedict-provider-fake vui)))

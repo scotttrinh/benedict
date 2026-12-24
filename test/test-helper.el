@@ -150,6 +150,12 @@ is not what these tests are checking and fsync per entry is slow."
      (unwind-protect (progn ,@body)
        (delete-directory ,var t))))
 
+(defun benedict-test-close-workspace-store (workspace)
+  "Seal WORKSPACE's store to model a clean process restart."
+  (let ((session (benedict-workspace-session workspace)))
+    (benedict-store-close (benedict-store-for-session session)
+                          (benedict-session-head session))))
+
 ;;;; Driving the reducer
 
 ;; The kernel re-enters itself only through `benedict-core-defer-function', and

@@ -273,6 +273,7 @@
              (id (benedict-session-id (benedict-workspace-session workspace))))
         (unwind-protect
             (progn
+              (benedict-test-close-workspace-store workspace)
               (unload-feature 'benedict-distro t)
               (setq benedict-workspace-extension-assemblers nil)
               (autoload 'benedict-distro-resume-project-session
@@ -303,6 +304,7 @@
                    (session (benedict-workspace-session workspace))
                    (id (benedict-session-id session)))
               (benedict-models-switch session new)
+              (benedict-test-close-workspace-store workspace)
               (let* ((resumed (benedict-workspace-resume id))
                      (again (benedict-workspace-session resumed)))
                 (should (equal (benedict-model-id (benedict-session-model again)) "new"))
@@ -433,6 +435,7 @@
                                           (benedict-block-get result :content)))
                   (should (string-match-p "^+" (benedict-block-get result :content))))
                 (benedict-models-switch session second)
+                (benedict-test-close-workspace-store workspace)
                 (let* ((resumed (benedict-workspace-resume id))
                        (resumed-session (benedict-workspace-session resumed)))
                   (should (equal (benedict-model-id

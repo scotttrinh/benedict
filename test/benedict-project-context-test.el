@@ -243,6 +243,7 @@
                    (id (benedict-session-id session)))
               (benedict-session-submit session "one")
               (benedict-test-drain)
+              (benedict-test-close-workspace-store created)
               (let ((resumed (benedict-workspace-resume id)))
                 (benedict-session-submit (benedict-workspace-session resumed) "two")
                 (benedict-test-drain)

@@ -134,6 +134,7 @@
                  (session (benedict-workspace-session workspace))
                  (id (benedict-session-id session)))
             (benedict-skills-load session "changing")
+            (benedict-test-close-workspace-store workspace)
             (write-region "---\ndescription: changes\n---\nNEW" nil
                           (expand-file-name "SKILL.md" directory) nil 'silent)
             (let* ((resumed (benedict-workspace-resume id))
@@ -154,6 +155,7 @@
                      (coding-system-for-write 'utf-8-dos))
                 (write-region decoded nil (expand-file-name "SKILL.md" directory)
                               nil 'silent)
+                (benedict-test-close-workspace-store resumed)
                 (let* ((encoded-resume (benedict-workspace-resume id))
                        (encoded-session (benedict-workspace-session encoded-resume))
                        (encoded (car (benedict-skills-selected encoded-session))))
@@ -166,7 +168,8 @@
                                         (lambda (entry)
                                           (benedict-entry-meta-get entry
                                                                    :benedict-skill))
-                                        (benedict-session-path encoded-session))))))))
+                                        (benedict-session-path encoded-session)))))))
+                  (benedict-test-close-workspace-store encoded-resume))
                 (cl-letf (((symbol-function 'benedict-skills--read-snapshot)
                            (lambda (_file) (signal 'file-error '("unreadable")))))
                   (let* ((unreadable-resume (benedict-workspace-resume id))

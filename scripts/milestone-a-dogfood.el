@@ -83,7 +83,9 @@
                :model (benedict-models-spec (benedict-session-model session))
                :issues (benedict-workspace-issues workspace)
                :assistant (benedict-entry-text assistant)
-               :origin (benedict-entry-origin assistant)))))))
+               :origin (benedict-entry-origin assistant))))
+      (benedict-store-close (benedict-store-for-session session)
+                            (benedict-session-head session)))))
 
 (defun milestone-a--image-one ()
   "Run image one, launch image two, and generate checkpoint evidence."
@@ -108,7 +110,7 @@
          (benedict-distro-default-extensions
           '((process . nil) (approvals . ((write . allow))) (models . nil))))
     (make-directory project t)
-    (make-directory store t)
+    (with-file-modes #o700 (make-directory store t))
     (unwind-protect
         (let* ((workspace (benedict-distro-new-project-session
                            :directory project :model first))
@@ -132,6 +134,8 @@
                          (zerop (plist-get lint-job :exit-status)))
               (error "Milestone commands failed: %S %S" test-job lint-job))
             (benedict-models-switch session second)
+            (benedict-store-close (benedict-store-for-session session)
+                                  (benedict-session-head session))
             (let* ((note (car (last (benedict-session-path session))))
                    (session-id (benedict-session-id session))
                    (emacs (expand-file-name invocation-name invocation-directory))

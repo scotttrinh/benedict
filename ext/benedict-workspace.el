@@ -28,6 +28,8 @@
   "Invalid Benedict workspace configuration" 'benedict-workspace-error)
 (define-error 'benedict-workspace-recovery-required
   "Benedict workspace recovery is required" 'benedict-workspace-error)
+(define-error 'benedict-workspace-choice-required
+  "Benedict workspace continuation requires a tip choice" 'benedict-workspace-error)
 
 (defconst benedict-workspace-config-version 1
   "Current durable workspace configuration version.")
@@ -339,10 +341,11 @@ configuration note, which is the session's first entry.  Signal
          (resolved (benedict-workspace--resolve config))
          (issues (nth 2 resolved)))
     (when issues (signal 'benedict-workspace-error issues))
-    (let* ((session (benedict-session-create :model (car resolved)
+    (let* ((store (benedict-store-create))
+           (session (benedict-session-create :transcript (benedict-store-transcript store)
+                                             :model (car resolved)
                                              :tools (cadr resolved)
-                                             :system-prompt system-prompt))
-           (store (benedict-store-open (benedict-session-id session))))
+                                             :system-prompt system-prompt)))
       (benedict-store-install)
       (benedict-store-attach session store)
       (benedict-session-note session "Project session configuration"
@@ -358,16 +361,23 @@ configuration note, which is the session's first entry.  Signal
         (benedict-session-put session :benedict-workspace workspace)
         workspace))))
 
-(cl-defun benedict-workspace-resume (session-id &key directory)
-  "Reconstruct SESSION-ID from its log and return a workspace.
+(cl-defun benedict-workspace-resume (session-id &key directory tip)
+  "Reconstruct SESSION-ID from its page history and return a workspace.
 
-DIRECTORY selects the store directory, not the recorded project root.  Missing
-roots, models, profiles, and extensions become actionable issues; the returned
-session remains usable for browsing.  Recorded forms are never evaluated and
-unknown tool calls are reported without replay.  Signal
+DIRECTORY selects the store directory, not the recorded project root.  TIP
+explicitly selects a snapshot position.  Without TIP, require one sealed tip;
+otherwise signal `benedict-workspace-choice-required' with the available tips.
+Missing roots, models, profiles, and extensions become actionable issues.
+Recorded forms are never evaluated and unknown calls are not replayed.  Signal
 `benedict-workspace-config-error' when no supported configuration exists, and
-propagate store conditions for an unreadable log."
-  (let* ((transcript (benedict-store-load session-id :directory directory))
+propagate store conditions for unreadable or invalid histories."
+  (let* ((tips (benedict-store-snapshot-tips
+                (benedict-store-snapshot session-id :directory directory)))
+         (tip (or tip (if (and (= (length tips) 1)
+                                (benedict-store-tip-sealed (car tips)))
+                           (car tips)
+                         (signal 'benedict-workspace-choice-required (list tips)))))
+         (transcript (benedict-store-load session-id :directory directory :tip tip))
          (probe (benedict-session-create :transcript transcript))
          (config (benedict-workspace--validate-config
                   (or (benedict-workspace-configuration-for-session probe)
@@ -376,11 +386,11 @@ propagate store conditions for an unreadable log."
          (resolved (benedict-workspace--resolve config))
          (issues (nth 2 resolved))
          (root (plist-get config :root))
-         (session (benedict-session-create :transcript transcript
+         (store (benedict-store-continue tip))
+         (session (benedict-session-create :transcript (benedict-store-transcript store)
                                            :model (car resolved)
                                            :tools (cadr resolved)
-                                           :system-prompt (plist-get config :system-prompt)))
-         (store (benedict-store-open session-id :directory directory)))
+                                           :system-prompt (plist-get config :system-prompt))))
     (unless (file-directory-p root)
       (push (benedict-workspace--issue
              'root root (format "Project root no longer exists: %s" root)
@@ -508,9 +518,11 @@ logs are skipped so one damaged history does not hide the rest."
         summaries)
     (dolist (file (when (file-directory-p (or directory (benedict-store--directory)))
                     (directory-files (or directory (benedict-store--directory))
-                                     t "\\.eld\\'" t)))
+                                     t "\\.\\(?:eld\\|pages\\)\\'" t)))
       (condition-case nil
-          (let* ((transcript (benedict-store-load-file file))
+          (let* ((transcript (if (string-suffix-p ".pages" file)
+                                 (benedict-store-load (file-name-base file) :directory directory)
+                               (benedict-store-load-file file)))
                  (session (benedict-session-create :transcript transcript))
                  (config (when-let* ((candidate
                                       (benedict-workspace-configuration-for-session
