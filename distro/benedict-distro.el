@@ -41,26 +41,47 @@
 Structured files and introspection register ordinary tools when loaded;
 project context and persistence are intrinsic to `benedict-workspace-create'.")
 
+(defconst benedict-distro-default-system-prompt
+  "You work inside a live Emacs image.  eval-elisp evaluates in that image.  Use introspection tools to learn the live API.  Changes can live in the session, the image, or on disk; choose the appropriate scope for the task."
+  "Default instruction for a new distro project session.")
+
+(defun benedict-distro--assemble (workspace)
+  "Attach distro runtime context to WORKSPACE and return it."
+  (let ((session (benedict-workspace-session workspace)))
+    (when (and (not (benedict-session-get session :benedict-eval-context))
+               (cl-some (lambda (tool) (eq (benedict-tool-id tool) 'eval-elisp))
+                        (benedict-session-tool-list session)))
+      (benedict-eval-attach session :project-root (benedict-workspace-root workspace))))
+  workspace)
+
 ;;;###autoload
 (cl-defun benedict-distro-new-project-session
-    (&key directory model (tool-profile 'all) system-prompt)
+    (&key directory model (tool-profile 'all)
+          (system-prompt benedict-distro-default-system-prompt))
   "Create a documented default project workspace and return it.
 
 DIRECTORY and MODEL are passed to `benedict-workspace-create'.  TOOL-PROFILE
-defaults to `all'.  SYSTEM-PROMPT is optional.  The default visibly assembles
-project/store recovery, retry, structured files and introspection, processes,
-approvals, model controls, and Agent Skills from milestones A1--B1."
+defaults to `all'.  SYSTEM-PROMPT defaults to
+`benedict-distro-default-system-prompt'; an explicit value, including nil,
+replaces it.  The selected tools determine whether a project-root eval context
+is attached.  The default visibly assembles project/store recovery, retry,
+structured files and introspection, processes, approvals, model controls, and
+Agent Skills from milestones A1--B1."
   (benedict-retry-install)
-  (benedict-workspace-create
-   :directory directory :model model :tool-profile tool-profile
-   :system-prompt system-prompt :extensions benedict-distro-default-extensions))
+  (benedict-distro--assemble
+   (benedict-workspace-create
+    :directory directory :model model :tool-profile tool-profile
+    :system-prompt system-prompt :extensions benedict-distro-default-extensions)))
 
 ;;;###autoload
 (cl-defun benedict-distro-resume-project-session (session-id &key directory tip)
   "Resume SESSION-ID after installing the distro's runtime policy.
 DIRECTORY selects the store and TIP selects a snapshot position.  Live
-workspaces take precedence over TIP.  Propagate workspace and store conditions."
+workspaces take precedence over TIP.  Restore the recorded prompt and attach
+project-root eval context when eval is selected.  Preserve an existing context
+on a live workspace.  Propagate workspace and store conditions."
   (benedict-retry-install)
-  (benedict-workspace-resume session-id :directory directory :tip tip))
+  (benedict-distro--assemble
+   (benedict-workspace-resume session-id :directory directory :tip tip)))
 (provide 'benedict-distro)
 ;;; benedict-distro.el ends here
