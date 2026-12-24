@@ -47,6 +47,52 @@
   (let ((attributes (process-attributes pid)))
     (or (null attributes) (equal (alist-get 'state attributes) "Z"))))
 
+(defun benedict-process-test-read-pid (file)
+  "Read a decimal child PID greater than one from FILE, or signal `error'."
+  (let* ((text (with-temp-buffer
+                 (insert-file-contents file)
+                 (buffer-string)))
+         (pid (and (string-match-p "\\`[0-9]+\\'" text)
+                   (string-to-number text))))
+    (unless (and pid (> pid 1))
+      (error "Invalid child PID in %s: %S" file text))
+    pid))
+
+(defun benedict-process-test-reject-pid (contents)
+  "Assert CONTENTS cannot be assigned as a child PID or cause a signal."
+  (let ((file (make-temp-file "benedict-process-pid-"))
+        pid signals rejected)
+    (unwind-protect
+        (cl-letf (((symbol-function 'signal-process)
+                   (lambda (&rest args) (push args signals))))
+          (with-temp-file file (insert contents))
+          (condition-case nil
+              (setq pid (benedict-process-test-read-pid file))
+            (error (setq rejected t)))
+          (should-not pid)
+          (should rejected)
+          (should-not signals))
+      (delete-file file))))
+
+(ert-deftest benedict-process-test-pid-rejects-empty ()
+  "An empty child PID file never assigns a signal target."
+  (benedict-process-test-reject-pid ""))
+
+(ert-deftest benedict-process-test-pid-rejects-zero ()
+  "A zero child PID never assigns a signal target."
+  (benedict-process-test-reject-pid "0"))
+
+(ert-deftest benedict-process-test-pid-rejects-invalid-decimal ()
+  "Only decimal PIDs greater than one can be assigned."
+  (dolist (text '("1" "00" "-2" "+2" "2x" " 2" "2\n"))
+    (benedict-process-test-reject-pid text))
+  (let ((file (make-temp-file "benedict-process-pid-")))
+    (unwind-protect
+        (dolist (pid '(2 12345))
+          (with-temp-file file (insert (number-to-string pid)))
+          (should (= (benedict-process-test-read-pid file) pid)))
+      (delete-file file))))
+
 (ert-deftest benedict-process-runs-argv-and-retains-bounded-streams ()
   "Direct argv execution returns bounded output and complete ranged artifacts."
   (benedict-process-test-with-storage
@@ -244,20 +290,14 @@
                (pid-file (expand-file-name "child.pid" cwd))
                (result (benedict-process-start
                         session :cwd cwd
-                        :shell "sh -c 'trap \"\" TERM; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait"))
+                        :shell "sh -c 'trap \"\" TERM; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid && wait"))
                (job-id (plist-get result :job-id))
                pid)
           (unwind-protect
               (progn
                 (benedict-process-test-wait-until
                  (lambda () (file-exists-p pid-file)))
-                (setq pid
-                      (string-to-number
-                       (string-trim
-                        (with-temp-buffer
-                          (insert-file-contents pid-file)
-                          (buffer-string)))))
-                (should (> pid 0))
+                (setq pid (benedict-process-test-read-pid pid-file))
                 (let ((cancelled (benedict-process-cancel session job-id)))
                   (pcase (plist-get cancelled :tree-cleanup)
                     ('process-group
@@ -308,16 +348,13 @@
            (pid-file (expand-file-name "child.pid" cwd))
            (result (benedict-process-start
                     session :cwd cwd
-                    :shell "sh -c 'trap \"\" TERM; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait"))
+                    :shell "sh -c 'trap \"\" TERM; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid && wait"))
            (job-id (plist-get result :job-id))
            pid)
       (unwind-protect
           (progn
             (benedict-process-test-wait-until (lambda () (file-exists-p pid-file)))
-            (setq pid (string-to-number
-                       (string-trim
-                        (with-temp-buffer
-                          (insert-file-contents pid-file) (buffer-string)))))
+            (setq pid (benedict-process-test-read-pid pid-file))
             (benedict-process-detach session)
             (should-error (benedict-process-inspect session job-id)
                           :type 'benedict-process-unknown)
@@ -530,17 +567,14 @@
                    (setq verified (and (benedict-process-job-process-group job) t))
                    (benedict-process-test-wait-until
                     (lambda () (file-exists-p pid-file)))
-                   (setq descendant
-                         (string-to-number
-                          (string-trim
-                           (with-temp-buffer
-                             (insert-file-contents pid-file) (buffer-string)))))
+                   (setq descendant (benedict-process-test-read-pid pid-file))
                    (signal 'error '("injected post-spawn failure")))))
             (should-error
              (benedict-process-start
               session :cwd cwd
-              :shell "sh -c 'trap \"\" TERM HUP; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s $child > child.pid; wait")
+              :shell "sh -c 'trap \"\" TERM HUP; exec >/dev/null 2>&1; while :; do sleep 1; done' & child=$!; printf %s \"$child\" > child.pid.tmp && mv child.pid.tmp child.pid && wait")
              :type 'benedict-process-error)
+            (should descendant)
             (when verified
               (benedict-process-test-wait-until
                (lambda () (benedict-process-test-dead-p descendant))))
