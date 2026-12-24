@@ -103,8 +103,9 @@
              (before (directory-files page-dir nil "\\`[^.]")))
         (unwind-protect
             (progn
-              (should-error (benedict-workspace-resume id)
-                            :type 'benedict-workspace-choice-required)
+              (let ((benedict-workspace--live (make-hash-table :test #'equal)))
+                (should-error (benedict-workspace-resume id)
+                              :type 'benedict-workspace-choice-required))
               (should (equal before (directory-files page-dir nil "\\`[^.]")))
               (benedict-test-close-workspace-store workspace)
               (let ((resumed (benedict-workspace-resume id)))

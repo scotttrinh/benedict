@@ -571,8 +571,7 @@
              (id (benedict-session-id session)))
         (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "fake/selected")))
           (should (eq new (benedict-models-switch session (benedict-models-read)))))
-        (benedict-store-close (benedict-store-for-session session) (benedict-session-head session))
-        (benedict-store-detach session)
+        (benedict-workspace-close workspace)
         (setenv "EMACSLOADPATH" nil)
         (setenv "EMACSNATIVELOADPATH" nil)
         (with-temp-buffer

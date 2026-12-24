@@ -84,8 +84,7 @@
                :issues (benedict-workspace-issues workspace)
                :assistant (benedict-entry-text assistant)
                :origin (benedict-entry-origin assistant))))
-      (benedict-store-close (benedict-store-for-session session)
-                            (benedict-session-head session)))))
+      (benedict-workspace-close workspace))))
 
 (defun milestone-a--image-one ()
   "Run image one, launch image two, and generate checkpoint evidence."
@@ -134,8 +133,7 @@
                          (zerop (plist-get lint-job :exit-status)))
               (error "Milestone commands failed: %S %S" test-job lint-job))
             (benedict-models-switch session second)
-            (benedict-store-close (benedict-store-for-session session)
-                                  (benedict-session-head session))
+            (benedict-workspace-close workspace)
             (let* ((note (car (last (benedict-session-path session))))
                    (session-id (benedict-session-id session))
                    (emacs (expand-file-name invocation-name invocation-directory))

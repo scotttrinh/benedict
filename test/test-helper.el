@@ -151,10 +151,8 @@ is not what these tests are checking and fsync per entry is slow."
        (delete-directory ,var t))))
 
 (defun benedict-test-close-workspace-store (workspace)
-  "Seal WORKSPACE's store to model a clean process restart."
-  (let ((session (benedict-workspace-session workspace)))
-    (benedict-store-close (benedict-store-for-session session)
-                          (benedict-session-head session))))
+  "Close WORKSPACE to model a clean process restart."
+  (benedict-workspace-close workspace))
 
 ;;;; Driving the reducer
 
@@ -397,7 +395,8 @@ the state this use found on entry is restored by identity.  A nested use
 also restores the retry installation flags associated with its restored
 hooks."
   (declare (indent 0) (debug body))
-  `(let ((benedict-test--snapshot (benedict-test--snapshot-registrations))
+  `(let ((benedict-workspace--live (make-hash-table :test #'equal))
+         (benedict-test--snapshot (benedict-test--snapshot-registrations))
          (benedict-test--retry-loaded (boundp 'benedict-retry--installed))
          (benedict-test--retry-installed
           (and (boundp 'benedict-retry--installed)

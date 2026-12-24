@@ -624,26 +624,31 @@ and `benedict-project-context-too-large' from snapshot attachment."
 
 ;;;###autoload
 (defun benedict-chat-for-session (session)
-  "Return a chat buffer rendering SESSION, creating and mounting it.
+  "Return a chat buffer rendering SESSION, creating and mounting it if needed.
 
 MUTATES the global session-to-buffer map.  Renders whatever the session's
 transcript already holds, so this is also how a resumed session is
 displayed."
-  (let ((buffer (get-buffer-create (format "*benedict: %s*"
-                                           (benedict-session-id session)))))
-    (with-current-buffer buffer
-      (unless (and (derived-mode-p 'benedict-chat-mode)
-                   (eq benedict-chat--session session))
+  (let* ((existing (benedict-chat-buffer-for-session session))
+         (ready (and existing
+                     (with-current-buffer existing
+                       (and (derived-mode-p 'benedict-chat-mode)
+                            (eq benedict-chat--session session)))))
+         (buffer (or existing
+                     (generate-new-buffer (format "*benedict: %s*"
+                                                  (benedict-session-id session))))))
+    (unless ready
+      (with-current-buffer buffer
         (benedict-chat-mode)
         (setq benedict-chat--session session)
-        (setq benedict-chat--nodes (make-hash-table :test 'eq)))
-      (benedict-chat-attach session buffer)
-      (when (benedict-session-get session :benedict-approvals)
-        (benedict-approvals-set-presenter
-         session (benedict-chat--approval-presenter session)))
-      (let ((inhibit-read-only t))
-        (benedict-chat--rebuild session))
-      (benedict-chat--refresh-header session))
+        (setq benedict-chat--nodes (make-hash-table :test 'eq))
+        (benedict-chat-attach session buffer)
+        (when (benedict-session-get session :benedict-approvals)
+          (benedict-approvals-set-presenter
+           session (benedict-chat--approval-presenter session)))
+        (let ((inhibit-read-only t))
+          (benedict-chat--rebuild session))
+        (benedict-chat--refresh-header session)))
     buffer))
 
 ;;;###autoload
@@ -666,9 +671,13 @@ while silently dropping every component row."
 
 Interactively, reads TEXT in the minibuffer.  During a run the kernel
 queues it as steering rather than starting a second run, so this is the
-same command whether the agent is idle or working."
+same command whether the agent is idle or working.  Signal `user-error'
+for a closed workspace or unresolved recovery issues."
   (interactive (list (read-string "Benedict: ")))
   (let ((session (benedict-chat--session-or-error)))
+    (when-let* ((workspace (benedict-session-get session :benedict-workspace))
+                ((benedict-workspace-closed workspace)))
+      (user-error "Workspace is closed"))
     (when-let* ((issues (benedict-session-get session :benedict-recovery-issues)))
       (user-error "Resolve workspace recovery first: %s"
                   (mapconcat (lambda (issue) (plist-get issue :message)) issues "; ")))
@@ -717,7 +726,8 @@ ROOT, MODEL, and TOOL-PROFILE replace recorded values when non-nil.
 DISABLE-EXTENSIONS removes only extension names represented by current
 extension recovery issues and preserves other configured extensions.
 Interactively, prompt only for recovery categories currently present.  Signal
-`user-error' outside a recoverable workspace chat buffer."
+`user-error' outside a recoverable workspace chat buffer and
+`benedict-workspace-closed' if that workspace has been retired."
   (interactive
    (let* ((session (benedict-chat--session-or-error))
           (workspace (benedict-session-get session :benedict-workspace))

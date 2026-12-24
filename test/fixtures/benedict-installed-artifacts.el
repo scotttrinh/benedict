@@ -91,7 +91,7 @@
       (should (file-directory-p page-dir))
       (should (file-exists-p (expand-file-name "root" page-dir)))
       (should (file-in-directory-p page-dir (getenv "XDG_DATA_HOME")))
-      (benedict-store-close store (benedict-session-head session)))
+      (benedict-workspace-close workspace))
     (with-temp-file (expand-file-name "session-id" user-emacs-directory)
       (insert (benedict-session-id session)))))
 
@@ -113,8 +113,7 @@
       (should (search-forward "installed-bold" nil t))
       (should (memq 'markdown-ts-bold
                     (ensure-list (get-text-property (match-beginning 0) 'face)))))
-    (benedict-store-close (benedict-store-for-session session)
-                          (benedict-session-head session)))
+    (benedict-workspace-close workspace))
   (should-not (featurep 'markdown-mode))
   (mapc #'benedict-installed-artifacts--path
         '(benedict-distro benedict-ui benedict-chat benedict-fake benedict-provider-fake vui)))

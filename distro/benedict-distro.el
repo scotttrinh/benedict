@@ -56,9 +56,11 @@ approvals, model controls, and Agent Skills from milestones A1--B1."
    :system-prompt system-prompt :extensions benedict-distro-default-extensions))
 
 ;;;###autoload
-(defun benedict-distro-resume-project-session (session-id)
-  "Resume default distro SESSION-ID after installing its runtime policy."
+(cl-defun benedict-distro-resume-project-session (session-id &key directory tip)
+  "Resume SESSION-ID after installing the distro's runtime policy.
+DIRECTORY selects the store and TIP selects a snapshot position.  Live
+workspaces take precedence over TIP.  Propagate workspace and store conditions."
   (benedict-retry-install)
-  (benedict-workspace-resume session-id))
+  (benedict-workspace-resume session-id :directory directory :tip tip))
 (provide 'benedict-distro)
 ;;; benedict-distro.el ends here

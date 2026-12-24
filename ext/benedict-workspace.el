@@ -24,6 +24,8 @@
 (require 'benedict-store)
 
 (define-error 'benedict-workspace-error "Benedict workspace error" 'benedict-error)
+(define-error 'benedict-workspace-closed
+  "Benedict workspace is closed" 'benedict-workspace-error)
 (define-error 'benedict-workspace-config-error
   "Invalid Benedict workspace configuration" 'benedict-workspace-error)
 (define-error 'benedict-workspace-recovery-required
@@ -60,7 +62,76 @@ Each function receives no arguments and returns tool ids or tool objects.")
   (root nil :documentation "Absolute configured project root, possibly missing.")
   (configuration nil :documentation "Versioned persistence-safe configuration plist.")
   (issues nil :documentation "Actionable reconstruction issue plists.")
-  (unknown-tool-calls nil :documentation "Unanswered calls reported conservatively."))
+  (unknown-tool-calls nil :documentation "Unanswered calls reported conservatively.")
+  (closed nil :documentation "Non-nil once the workspace has been retired.")
+  (key nil :documentation "Canonical store directory and session ID identifying this workspace.")
+  (attached nil :documentation "Extension configurations attached to this workspace."))
+
+(defvar benedict-workspace--live (make-hash-table :test #'equal)
+  "Live workspaces indexed by canonical store directory and session ID.")
+
+(defun benedict-workspace--key (directory session-id)
+  "Return the canonical live registry key for DIRECTORY and SESSION-ID."
+  (cons (directory-file-name
+         (benedict-store--private-directory
+          (or directory (benedict-store--directory)))) session-id))
+
+(defun benedict-workspace--register (workspace store attached)
+  "Register WORKSPACE using STORE and its ATTACHED extensions."
+  (let ((key (benedict-workspace--key
+              (file-name-directory (directory-file-name (benedict-store-file store)))
+              (benedict-session-id (benedict-workspace-session workspace)))))
+    (setf (benedict-workspace-key workspace) key
+          (benedict-workspace-attached workspace) attached)
+    (puthash key workspace benedict-workspace--live)
+    workspace))
+
+(defun benedict-workspace--abandon (session store root attached hooks terminal-hooks properties)
+  "Unwind an incomplete SESSION and STORE, including ATTACHED extensions at ROOT."
+  (unwind-protect
+      (when session
+        (unwind-protect
+            (benedict-workspace--cleanup-extensions session root attached)
+          (unwind-protect
+              (benedict-store-detach session)
+            (setf (benedict-session-hooks session) hooks
+                  (benedict-session-terminal-hooks session) terminal-hooks
+                  (benedict-session-properties session) properties))))
+    (when (eq (benedict-store-state store) 'active)
+      (unwind-protect
+          (condition-case nil
+              (benedict-store-close store)
+            ((error quit) nil))
+        (when (eq (benedict-store-state store) 'active)
+          (setf (benedict-store-state store) 'failed))))))
+
+(defun benedict-workspace-close (workspace)
+  "Seal and detach idle WORKSPACE, mutating it and returning WORKSPACE.
+A retired session cannot dispatch again.  A stale or already closed workspace
+is unchanged.  Signal
+`benedict-workspace-error' if its session is busy; propagate store errors if
+sealing fails.  Buffer death does not close a workspace."
+  (let* ((key (benedict-workspace-key workspace))
+         (session (benedict-workspace-session workspace)))
+    (when (eq workspace (gethash key benedict-workspace--live))
+      (unless (and (eq (benedict-session-state session) 'idle)
+                   (null (benedict-session-run session)))
+        (signal 'benedict-workspace-error (list "Workspace is busy" workspace)))
+      (let ((store (benedict-store-for-session session)))
+        (unwind-protect
+            (benedict-store-close store (benedict-session-head session))
+          (unless (eq (benedict-store-state store) 'active)
+            (setf (benedict-workspace-closed workspace) t)
+            (unwind-protect
+                (benedict-workspace--cleanup-extensions
+                 session (benedict-workspace-root workspace)
+                 (benedict-workspace-attached workspace))
+              (setf (benedict-workspace-attached workspace) nil)
+              (unwind-protect
+                  (benedict-store-detach session)
+                (when (eq workspace (gethash key benedict-workspace--live))
+                  (remhash key benedict-workspace--live)))))))))
+  workspace)
 
 (cl-defstruct (benedict-workspace-summary (:constructor benedict-workspace-summary--make)
                                           (:copier nil))
@@ -238,38 +309,37 @@ processes, windows, overlays, and hash tables are not durable configuration."
 (defun benedict-workspace--assemble-extensions (session config issues)
   "Attach CONFIG's extensions to SESSION and return assembly result.
 The result is a plist with `:issues' and successfully `:attached' configuration
-entries.  On failure, cleanup and session hook/property rollback have already
-run, and ATTACHED is nil."
+entries.  On failure or nonlocal exit, cleanup and session hook/property
+rollback run before returning an issue or propagating the exit."
   (let ((saved-hooks (copy-tree (benedict-session-hooks session)))
         (saved-terminal-hooks (copy-tree (benedict-session-terminal-hooks session)))
         (saved-properties (copy-tree (benedict-session-properties session)))
-        attached failure)
-    (catch 'failed
-      (dolist (extension (plist-get config :extensions))
-        (let* ((name (car extension))
-               (settings (cdr extension))
-               (descriptor (alist-get name benedict-workspace-extension-assemblers
-                                      nil nil #'eq)))
-          (condition-case error
-              (benedict-project-with-root (plist-get config :root)
-                (funcall (benedict-workspace-extension-attach descriptor)
-                         session (plist-get config :root) settings)
-                (push extension attached))
-            (error
-             (setq failure (cons name error))
-             (throw 'failed nil))))))
+        attached failure completed)
+    (unwind-protect
+        (progn
+          (catch 'failed
+            (dolist (extension (plist-get config :extensions))
+              (let* ((name (car extension))
+                     (settings (cdr extension))
+                     (descriptor (alist-get name benedict-workspace-extension-assemblers
+                                            nil nil #'eq)))
+                (condition-case error
+                    (benedict-project-with-root (plist-get config :root)
+                      (funcall (benedict-workspace-extension-attach descriptor)
+                               session (plist-get config :root) settings)
+                      (push extension attached))
+                  (error
+                   (setq failure (cons name error))
+                   (throw 'failed nil))))))
+          (setq completed t))
+      (unless (and completed (null failure))
+        (unwind-protect
+            (benedict-workspace--cleanup-extensions
+             session (plist-get config :root) (reverse attached))
+          (setf (benedict-session-hooks session) saved-hooks
+                (benedict-session-terminal-hooks session) saved-terminal-hooks
+                (benedict-session-properties session) saved-properties))))
     (when failure
-      (dolist (extension attached)
-        (when-let* ((descriptor
-                     (alist-get (car extension) benedict-workspace-extension-assemblers
-                                nil nil #'eq))
-                    (cleanup (benedict-workspace-extension-detach descriptor)))
-          (ignore-errors
-            (benedict-project-with-root (plist-get config :root)
-              (funcall cleanup session (plist-get config :root) (cdr extension))))))
-      (setf (benedict-session-hooks session) saved-hooks
-            (benedict-session-terminal-hooks session) saved-terminal-hooks
-            (benedict-session-properties session) saved-properties)
       (push (benedict-workspace--issue
              'extension (car failure)
              (format "Extension %s could not attach: %s"
@@ -279,28 +349,41 @@ run, and ATTACHED is nil."
     (list :issues issues :attached (and (null failure) (nreverse attached)))))
 
 (defun benedict-workspace--cleanup-extensions (session root extensions)
-  "Detach EXTENSIONS from SESSION at ROOT in reverse configuration order."
-  (dolist (extension (reverse extensions))
-    (when-let* ((descriptor
-                 (alist-get (car extension) benedict-workspace-extension-assemblers
-                            nil nil #'eq))
-                (cleanup (benedict-workspace-extension-detach descriptor)))
-      (ignore-errors
-        (benedict-project-with-root root
-          (funcall cleanup session root (cdr extension)))))))
+  "Detach EXTENSIONS from SESSION at ROOT in reverse configuration order.
+Attempt every callback, including when one exits nonlocally.  Ignore errors
+and quits from individual cleanup callbacks."
+  (let ((remaining (reverse extensions)))
+    (cl-labels ((run-next ()
+                  (when remaining
+                    (let* ((extension (pop remaining))
+                           (descriptor
+                            (alist-get (car extension) benedict-workspace-extension-assemblers
+                                       nil nil #'eq))
+                           (cleanup (and descriptor
+                                         (benedict-workspace-extension-detach descriptor))))
+                      (unwind-protect
+                          (when cleanup
+                            (condition-case nil
+                                (benedict-project-with-root root
+                                  (funcall cleanup session root (cdr extension)))
+                              ((error quit) nil)))
+                        (run-next))))))
+      (run-next))))
 
 (defun benedict-workspace--prepare-request (request next fail)
   "Gate and root-bind workspace REQUEST before calling NEXT or FAIL."
   (let ((issues (benedict-session-get benedict-current-session
                                       :benedict-recovery-issues))
-        (root (benedict-session-get benedict-current-session
-                                    :benedict-project-root)))
-    (if issues
-        (funcall fail
-                 (cons 'benedict-workspace-recovery-required
-                       (mapcar (lambda (issue) (plist-get issue :message)) issues)))
-      (benedict-project-with-root root
-        (funcall next request))))
+        (workspace (benedict-session-get benedict-current-session :benedict-workspace))
+        (root (benedict-session-get benedict-current-session :benedict-project-root)))
+    (cond
+     ((and workspace (benedict-workspace-closed workspace))
+      (funcall fail (list 'benedict-workspace-closed "Workspace is closed")))
+     (issues
+      (funcall fail
+               (cons 'benedict-workspace-recovery-required
+                     (mapcar (lambda (issue) (plist-get issue :message)) issues))))
+     (t (benedict-project-with-root root (funcall next request)))))
   nil)
 
 (defun benedict-workspace--dispatch-in-root (invocation next)
@@ -341,76 +424,99 @@ configuration note, which is the session's first entry.  Signal
          (resolved (benedict-workspace--resolve config))
          (issues (nth 2 resolved)))
     (when issues (signal 'benedict-workspace-error issues))
-    (let* ((store (benedict-store-create))
-           (session (benedict-session-create :transcript (benedict-store-transcript store)
-                                             :model (car resolved)
-                                             :tools (cadr resolved)
-                                             :system-prompt system-prompt)))
-      (benedict-store-install)
-      (benedict-store-attach session store)
-      (benedict-session-note session "Project session configuration"
-                             (list :benedict-workspace config))
-      (setq issues (plist-get (benedict-workspace--assemble-extensions
-                               session config nil) :issues))
-      (when issues (signal 'benedict-workspace-error issues))
-      (benedict-workspace--attach-runtime session root nil nil)
-      (benedict-project-attach-instructions session root)
-      (let ((workspace (benedict-workspace--make
-                        :session session :root root :configuration config
-                        :issues nil :unknown-tool-calls nil)))
-        (benedict-session-put session :benedict-workspace workspace)
-        workspace))))
+    (let ((store (benedict-store-create)) session attached completed
+          hooks terminal-hooks properties)
+      (unwind-protect
+          (progn
+            (setq session (benedict-session-create
+                           :transcript (benedict-store-transcript store)
+                           :model (car resolved) :tools (cadr resolved)
+                           :system-prompt system-prompt)
+                  hooks (copy-tree (benedict-session-hooks session))
+                  terminal-hooks (copy-tree (benedict-session-terminal-hooks session))
+                  properties (copy-tree (benedict-session-properties session)))
+            (benedict-store-install)
+            (benedict-store-attach session store)
+            (benedict-session-note session "Project session configuration"
+                                   (list :benedict-workspace config))
+            (let ((assembly (benedict-workspace--assemble-extensions session config nil)))
+              (setq issues (plist-get assembly :issues)
+                    attached (plist-get assembly :attached)))
+            (when issues (signal 'benedict-workspace-error issues))
+            (benedict-workspace--attach-runtime session root nil nil)
+            (benedict-project-attach-instructions session root)
+            (let ((workspace (benedict-workspace--make
+                              :session session :root root :configuration config
+                              :issues nil :unknown-tool-calls nil)))
+              (benedict-session-put session :benedict-workspace workspace)
+              (benedict-workspace--register workspace store attached)
+              (setq completed t)
+              workspace))
+        (unless completed
+          (benedict-workspace--abandon session store root attached
+                                      hooks terminal-hooks properties))))))
 
 (cl-defun benedict-workspace-resume (session-id &key directory tip)
-  "Reconstruct SESSION-ID from its page history and return a workspace.
-
-DIRECTORY selects the store directory, not the recorded project root.  TIP
-explicitly selects a snapshot position.  Without TIP, require one sealed tip;
-otherwise signal `benedict-workspace-choice-required' with the available tips.
-Missing roots, models, profiles, and extensions become actionable issues.
-Recorded forms are never evaluated and unknown calls are not replayed.  Signal
-`benedict-workspace-config-error' when no supported configuration exists, and
-propagate store conditions for unreadable or invalid histories."
-  (let* ((tips (benedict-store-snapshot-tips
-                (benedict-store-snapshot session-id :directory directory)))
-         (tip (or tip (if (and (= (length tips) 1)
-                                (benedict-store-tip-sealed (car tips)))
-                           (car tips)
-                         (signal 'benedict-workspace-choice-required (list tips)))))
-         (transcript (benedict-store-load session-id :directory directory :tip tip))
-         (probe (benedict-session-create :transcript transcript))
-         (config (benedict-workspace--validate-config
-                  (or (benedict-workspace-configuration-for-session probe)
-                      (signal 'benedict-workspace-config-error
-                              (list "No workspace configuration" session-id)))))
-         (resolved (benedict-workspace--resolve config))
-         (issues (nth 2 resolved))
-         (root (plist-get config :root))
-         (store (benedict-store-continue tip))
-         (session (benedict-session-create :transcript (benedict-store-transcript store)
-                                           :model (car resolved)
-                                           :tools (cadr resolved)
-                                           :system-prompt (plist-get config :system-prompt))))
-    (unless (file-directory-p root)
-      (push (benedict-workspace--issue
-             'root root (format "Project root no longer exists: %s" root)
-             'choose-root 'browse-history)
-            issues))
-    (benedict-store-install)
-    (benedict-store-attach session store)
-    (unless issues
-      (setq issues (plist-get (benedict-workspace--assemble-extensions
-                               session config issues) :issues)))
-    (let ((unknown (benedict-recovery-unknown-tool-calls session)))
-      (setq issues (nreverse issues))
-      (benedict-workspace--attach-runtime session root issues unknown)
-      (unless issues
-        (benedict-project-attach-instructions session root))
-      (let ((workspace (benedict-workspace--make
-                        :session session :root root :configuration config
-                        :issues issues :unknown-tool-calls unknown)))
-        (benedict-session-put session :benedict-workspace workspace)
-        workspace))))
+  "Return the live workspace for SESSION-ID, or reconstruct its page history.
+DIRECTORY selects the store directory, not the recorded project root.  Live
+workspaces take precedence over TIP and snapshot discovery.  Otherwise TIP
+selects a position; without it require one sealed tip or signal
+`benedict-workspace-choice-required'.  Missing roots, models, profiles, and
+extensions become actionable issues.  Recorded forms are never evaluated and
+unknown calls are not replayed.  Signal `benedict-workspace-config-error' when
+no supported configuration exists, and propagate store conditions for invalid
+histories."
+  (or (gethash (benedict-workspace--key directory session-id) benedict-workspace--live)
+      (let* ((tips (benedict-store-snapshot-tips
+                    (benedict-store-snapshot session-id :directory directory)))
+             (tip (or tip (if (and (= (length tips) 1)
+                                    (benedict-store-tip-sealed (car tips)))
+                               (car tips)
+                             (signal 'benedict-workspace-choice-required (list tips)))))
+             (transcript (benedict-store-load session-id :directory directory :tip tip))
+             (probe (benedict-session-create :transcript transcript))
+             (config (benedict-workspace--validate-config
+                      (or (benedict-workspace-configuration-for-session probe)
+                          (signal 'benedict-workspace-config-error
+                                  (list "No workspace configuration" session-id)))))
+             (resolved (benedict-workspace--resolve config))
+             (issues (nth 2 resolved))
+             (root (plist-get config :root))
+             (store (benedict-store-continue tip))
+             session attached completed hooks terminal-hooks properties)
+        (unwind-protect
+            (progn
+              (setq session (benedict-session-create
+                             :transcript (benedict-store-transcript store)
+                             :model (car resolved) :tools (cadr resolved)
+                             :system-prompt (plist-get config :system-prompt))
+                    hooks (copy-tree (benedict-session-hooks session))
+                    terminal-hooks (copy-tree (benedict-session-terminal-hooks session))
+                    properties (copy-tree (benedict-session-properties session)))
+              (unless (file-directory-p root)
+                (push (benedict-workspace--issue
+                       'root root (format "Project root no longer exists: %s" root)
+                       'choose-root 'browse-history) issues))
+              (benedict-store-install)
+              (benedict-store-attach session store)
+              (unless issues
+                (let ((assembly (benedict-workspace--assemble-extensions session config issues)))
+                  (setq issues (plist-get assembly :issues)
+                        attached (plist-get assembly :attached))))
+              (let ((unknown (benedict-recovery-unknown-tool-calls session)))
+                (setq issues (nreverse issues))
+                (benedict-workspace--attach-runtime session root issues unknown)
+                (unless issues (benedict-project-attach-instructions session root))
+                (let ((workspace (benedict-workspace--make
+                                  :session session :root root :configuration config
+                                  :issues issues :unknown-tool-calls unknown)))
+                  (benedict-session-put session :benedict-workspace workspace)
+                  (benedict-workspace--register workspace store attached)
+                  (setq completed t)
+                  workspace)))
+          (unless completed
+            (benedict-workspace--abandon session store root attached
+                                        hooks terminal-hooks properties))))))
 
 (defun benedict-workspace-repair (workspace &rest replacements)
   "Mutate WORKSPACE using durable REPLACEMENTS and return WORKSPACE.
@@ -422,9 +528,11 @@ The candidate is fully
 validated and resolved before any assembler runs.  On success, mutate the
 workspace and its session, persist the repaired versioned configuration as a
 new note on the active branch, and lift the submission gate.  Signal
-`benedict-workspace-recovery-required' when WORKSPACE has no active recovery
-issues.  Signal `benedict-workspace-error' without changing WORKSPACE when
-reconstruction is not successful."
+`benedict-workspace-closed' when WORKSPACE has been retired, or
+`benedict-workspace-recovery-required' when it has no active recovery issues.
+Signal `benedict-workspace-error' when reconstruction is not successful."
+  (when (benedict-workspace-closed workspace)
+    (signal 'benedict-workspace-closed (list "Workspace is closed")))
   (unless (benedict-workspace-issues workspace)
     (signal 'benedict-workspace-recovery-required
             (list "Workspace has no active recovery issues")))
@@ -456,26 +564,24 @@ reconstruction is not successful."
            (old-root (benedict-workspace-root workspace))
            (old-config (benedict-workspace-configuration workspace))
            (old-issues (benedict-workspace-issues workspace))
-           attached)
+           (old-attached (benedict-workspace-attached workspace))
+           attached completed)
       (unless (file-directory-p root)
         (push (benedict-workspace--issue
                'root root (format "Project root does not exist: %s" root)
                'choose-root 'browse-history)
               issues))
       (when issues (signal 'benedict-workspace-error (nreverse issues)))
-      (setf (benedict-session-model session) (car resolved)
-            (benedict-session-tool-selection session) (cadr resolved)
-            (benedict-session-system-prompt session) (plist-get config :system-prompt))
-      ;; Assemblers inspect candidate state, but the old recovery issues remain
-      ;; installed until the candidate note is durably written.
-      (benedict-session-put session :benedict-project-root root)
-      (condition-case error
-          (let ((assembly (benedict-workspace--assemble-extensions session config nil)))
-            (setq issues (plist-get assembly :issues)
-                  attached (plist-get assembly :attached))
+      (unwind-protect
+          (progn
+            (setf (benedict-session-model session) (car resolved)
+                  (benedict-session-tool-selection session) (cadr resolved)
+                  (benedict-session-system-prompt session) (plist-get config :system-prompt))
+            (benedict-session-put session :benedict-project-root root)
+            (let ((assembly (benedict-workspace--assemble-extensions session config nil)))
+              (setq issues (plist-get assembly :issues)
+                    attached (plist-get assembly :attached)))
             (when issues (signal 'benedict-workspace-error (nreverse issues)))
-            ;; Reinsert after every candidate hook, at final depth.  Keep the
-            ;; old gate while the note passes through persistence observers.
             (benedict-workspace--attach-runtime
              session root old-issues (benedict-workspace-unknown-tool-calls workspace))
             (benedict-project-attach-instructions session root)
@@ -483,29 +589,39 @@ reconstruction is not successful."
                                    (list :benedict-workspace config))
             (setf (benedict-workspace-root workspace) root
                   (benedict-workspace-configuration workspace) config
-                  (benedict-workspace-issues workspace) nil)
+                  (benedict-workspace-issues workspace) nil
+                  (benedict-workspace-attached workspace) attached)
             (benedict-workspace--attach-runtime
              session root nil (benedict-workspace-unknown-tool-calls workspace))
             (benedict-session-put session :benedict-workspace workspace)
+            (setq completed t)
             workspace)
-        (error
-         (benedict-workspace--cleanup-extensions session root attached)
-         (setf (benedict-session-model session) old-model
-               (benedict-session-tool-selection session) old-tools
-               (benedict-session-system-prompt session) old-prompt
-               (benedict-session-hooks session) old-hooks
-               (benedict-session-terminal-hooks session) old-terminal-hooks
-               (benedict-session-properties session) old-properties
-               (benedict-workspace-root workspace) old-root
-               (benedict-workspace-configuration workspace) old-config
-               (benedict-workspace-issues workspace) old-issues)
-         (unless (equal (benedict-session-head session) old-head)
-           (benedict-session-fork session old-head))
-         (signal (car error) (cdr error)))))))
+        (unless completed
+          (unwind-protect
+              (benedict-workspace--cleanup-extensions session root attached)
+            (setf (benedict-session-model session) old-model
+                  (benedict-session-tool-selection session) old-tools
+                  (benedict-session-system-prompt session) old-prompt
+                  (benedict-session-hooks session) old-hooks
+                  (benedict-session-terminal-hooks session) old-terminal-hooks
+                  (benedict-session-properties session) old-properties
+                  (benedict-workspace-root workspace) old-root
+                  (benedict-workspace-configuration workspace) old-config
+                  (benedict-workspace-issues workspace) old-issues
+                  (benedict-workspace-attached workspace) old-attached)
+            (unless (equal (benedict-session-head session) old-head)
+              (let ((store (benedict-store-for-session session)))
+                (if (and store (eq (benedict-store-state store) 'active))
+                    (condition-case nil
+                        (benedict-session-fork session old-head)
+                      ((error quit)
+                       (benedict-transcript-fork (benedict-session-transcript session) old-head)))
+                  (benedict-transcript-fork (benedict-session-transcript session) old-head))))))))))
 
 (defun benedict-workspace-ready-p (workspace)
   "Return non-nil when WORKSPACE can submit another turn."
-  (and (null (benedict-workspace-issues workspace))
+  (and (not (benedict-workspace-closed workspace))
+       (null (benedict-workspace-issues workspace))
        (benedict-session-model (benedict-workspace-session workspace)) t))
 
 (defun benedict-workspace-list (&optional root directory)
