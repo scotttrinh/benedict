@@ -217,8 +217,8 @@ byte-offset manifest and copying the entire transcript on each append.
 A local Emacs 31.1 probe linked a temporary file with `add-name-to-file` and
 nil overwrite. Repeating it signaled `file-already-exists`. Neither `fsync` nor
 `file-sync` was bound as a function. This checks collision behavior only.
-The approved scope covers local process-crash recovery, no power-loss guarantee,
-and inspection rather than automatic repair for even apparently torn legacy logs.
+The approved scope covers local process-crash recovery, not a power-loss
+guarantee.
 
 #### Implementation commits
 
@@ -236,16 +236,13 @@ outcome passes with the focused suites and `nix run .#lint`.
    move only the head and race a seal. Check the exact union of IDs, parent paths
    and selected heads. Kill before and after linking and before acknowledgment.
    Verify staging stays invisible and uncertain writers cannot append again.
-3. **Import a stopped legacy session without editing it.** Race two importers,
-   interrupt and repeat, change the source and test unknown formats, partial EOF
-   and a later valid form after damage. Compare original bytes in every case.
-4. **Reuse and close a live workspace.** Exercise directory aliases, equal IDs
+3. **Reuse and close a live workspace.** Exercise directory aliases, equal IDs
    in distinct stores, failed construction, busy close, double close and buffer
    death. Check direct and distro resume.
-5. **Recover without repeating effects.** Interrupt calls, approvals and jobs at
+4. **Recover without repeating effects.** Interrupt calls, approvals and jobs at
    dispatch and completion. Check blocked dispatch on persistence failure, unknown
    status, zero retries and no restored grants. Verify headless choice and repair.
-6. **Choose a continuation in chat.** Test silent clean resume, same-buffer reuse,
+5. **Choose a continuation in chat.** Test silent clean resume, same-buffer reuse,
    refresh, read-only comparison, cancel, explicit choice and preserved siblings.
    Exercise installed restart as well as source tests. Leave live rendering to phase 4.
 

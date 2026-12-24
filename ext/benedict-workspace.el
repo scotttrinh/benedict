@@ -518,11 +518,10 @@ logs are skipped so one damaged history does not hide the rest."
         summaries)
     (dolist (file (when (file-directory-p (or directory (benedict-store--directory)))
                     (directory-files (or directory (benedict-store--directory))
-                                     t "\\.\\(?:eld\\|pages\\)\\'" t)))
+                                     t "\\.pages\\'" t)))
       (condition-case nil
-          (let* ((transcript (if (string-suffix-p ".pages" file)
-                                 (benedict-store-load (file-name-base file) :directory directory)
-                               (benedict-store-load-file file)))
+          (let* ((transcript (benedict-store-load (file-name-base file)
+                                                  :directory directory))
                  (session (benedict-session-create :transcript transcript))
                  (config (when-let* ((candidate
                                       (benedict-workspace-configuration-for-session

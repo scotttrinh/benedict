@@ -624,18 +624,18 @@ mode worth engineering against.
 
 ### 5.1 Model
 
-Every entry carries a `parent` id. The transcript stores a tree as a flat,
-append-only log, and the session's `head` identifies the current tip.
+Every entry carries a `parent` id. The in-memory transcript indexes a tree of
+entries, and its `head` identifies the current tip.
 
-- **Append:** Create an entry with `:parent head`, write it, and move `head` to it.
+- **Append:** Create an entry with `:parent head`, add it, and move `head` to it.
 - **Fork:** Move `head` to an earlier entry. The next append creates a
   sibling.
 - **Materialize:** Follow `parent` from `head` to the root, then reverse the
   result to produce the conversation.
 
-The log is never rewritten. Branching only moves `head`, and persistence never
-needs to update an existing record. This supports the durability requirement in
-P3.
+Persistence publishes immutable page records (§5.4). A fork publishes a
+successor header recording the head move; existing records are never rewritten.
+This supports the durability requirement in P3.
 
 ### 5.2 Why day one
 
@@ -663,6 +663,8 @@ A page represents a conversational continuation. Start one on creation,
 independent writable resume, an actual fork or successful compaction. Ordinary
 turns stay on the current page. Resolve
 `benedict/sessions` under `xdg-data-home` at call time unless overridden.
+Discover sessions only from `<session-id>.pages/` directories. Ignore and leave
+`<session-id>.eld` files untouched, including when a page directory shares the ID.
 Within `<session-id>.pages/`, `root` names the initial page via its header.
 Continuation headers use `<page>.0`, events use `<page>.<n>` with consecutive
 decimal ordinals starting at 1. Reserve `root` as the initial page ID. Each
@@ -679,7 +681,7 @@ A cursor is `(page ordinal sha256-of-exact-file-bytes)` within one conversation.
 The base cursor pins all history consumed, including branches outside the
 starting head's path. The header kind determines how to start replay:
 
-- `root` starts empty with nil base and head, except for legacy import below.
+- `root` starts empty with nil base and head.
 - `resume` inherits the selected cursor's resulting head.
 - `fork` selects an existing entry in the base or nil. Moving to the current
   head does nothing. The header itself persists the move, even before a turn.
@@ -711,14 +713,15 @@ Require a private local directory, exclusive creation and atomic no-replace hard
 links. Reject unsafe path components, symlink escapes, remote handlers and
 unsupported operations. Network and synced directories are unsupported, even
 when mounted locally. Create directories as 0700 and files as 0600 from birth.
-Reserve a new conversation by exclusive directory creation, refusing an existing
-legacy name. Publish the root header before any entries. An empty reservation
-is incomplete, never a reusable ID. Claim each subsequent page by publishing
-its header exclusively. Never reopen a page for writing.
+Reserve a new conversation by exclusive directory creation. Publish the root
+header before any entries. An empty reservation is incomplete, never a reusable
+ID. Claim each subsequent page by publishing its header exclusively. Never
+reopen a page for writing.
 
-For each record, write a private sibling temporary file exclusively, close it,
-verify the bytes and decoded record, then call `add-name-to-file` with overwrite
-nil. The link is publication. Unlink only the writer's own temporary name.
+For each record, write a private sibling temporary file exclusively with
+`create-lockfiles` bound to nil, close it, verify the bytes and decoded record,
+then call `add-name-to-file` with overwrite nil. The link is publication. Unlink
+only the writer's own temporary name.
 Ignore staging names on replay. Never modify a linked inode. Acknowledge only
 after successful publication. A crash after linking can leave an unacknowledged
 but authoritative event. Never retry it blindly. A write error or uncertain
@@ -756,25 +759,7 @@ A:4 and A publishes A:5, both tips survive. If A merely seals at 4, only B
 remains maximal. Recheck a selected cursor and head before continuing. Never
 silently advance a selection. A concurrent advance creates another branch.
 
-#### Legacy import
-
-Treat `<id>.eld` as read-only format 1. Require the operator to stop old
-writers before import. No file observation proves quiescence. Parse complete
-forms, not lines, including the header and final record delimiter. Validate
-all IDs, parent links and head moves. On malformed input, even apparent torn
-EOF, refuse writable import. An unfinished form could hide a later successful
-append. Offer raw inspection and the validated prefix with byte offsets.
-Never truncate, repair or append to the original.
-
-For a clean source publish one immutable `root` file containing a format 2
-import header with source digest, byte count and ordered legacy events. Treat
-it as a sealed root at ordinal zero with the replayed head. Preserve all IDs
-and branches. Compare original bytes before and after publication and on
-subsequent opens. Importers may share the private destination directory but
-must race on the fixed no-replace root name. Reuse only an identical verified
-import. Retry an interrupted prepublication import with the source intact.
-A missing or changed source, incompatible root or mixed histories requires
-inspection, never automatic reimport or replacement.
+#### Session reconstruction
 
 Persistence records data, not executable session state.  An extension that
 supports resume writes namespaced, persistence-safe configuration in a note
@@ -796,9 +781,9 @@ session ID. Exclusive publication, not randomness, establishes ownership.
 
 `core/benedict-message.el` accepts an opaque namespace on the transcript before
 minting. Stored IDs use `<session-id>-e<decimal>@<page>`. The local counter
-starts at one in each fresh namespace. A summary consumes counter one. Parse legacy and unstored
-`<session-id>-e<decimal>` separately. Keep imported IDs unchanged and reject
-namespace conflicts before writing. Core knows nothing about files or scans.
+starts at one in each fresh namespace. A summary consumes counter one. Parse
+unstored `<session-id>-e<decimal>` separately. Reject namespace conflicts before
+writing. Core knows nothing about files or scans.
 
 ### 5.6 Compaction as a fork
 

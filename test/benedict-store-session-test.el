@@ -429,16 +429,37 @@ The transcript never supplies executable state."
                              (and published '("uncertain")))))))))))
 
 (ert-deftest benedict-store-session-page-creation-is-exclusive ()
-  "New session reservations refuse existing pages and legacy names."
+  "New session reservations refuse existing pages."
   (benedict-test-with-store-dir directory
     (let ((store (benedict-store-open "existing" :directory directory)))
       (should-error (benedict-store-open "existing" :directory directory)
                     :type 'file-already-exists)
-      (benedict-store-close store))
-    (with-temp-file (expand-file-name "legacy.eld" directory) (insert "legacy"))
-    (should-error (benedict-store-open "legacy" :directory directory)
-                  :type 'file-already-exists)
-    (should-not (file-exists-p (expand-file-name "legacy.pages" directory)))))
+      (benedict-store-close store))))
+
+(ert-deftest benedict-store-session-stage-writes-disable-lockfiles ()
+  "Snapshots can run while a private staging file is being written."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (benedict-store-session-test--installed
+        (let* ((store (benedict-store-open "lockfiles" :directory directory))
+               (session (benedict-session-create
+                         :transcript (benedict-store-transcript store) :store store))
+               (write (symbol-function 'write-region))
+               (create-lockfiles t)
+               observed)
+          (cl-letf (((symbol-function 'write-region)
+                     (lambda (start end filename &rest args)
+                       (if (string-prefix-p ".benedict-stage-" (file-name-nondirectory filename))
+                           (progn
+                             (should-not create-lockfiles)
+                             (prog1 (apply write start end filename args)
+                               (should (benedict-store-snapshot "lockfiles" :directory directory))
+                               (setq observed t)))
+                         (apply write start end filename args)))))
+            (benedict-session-note session "written"))
+          (should observed)
+          (should create-lockfiles)
+          (benedict-store-close store))))))
 
 (ert-deftest benedict-store-session-survives-a-round-trip ()
   "A run with tool calls reloads from disk as the same tree with the same head."

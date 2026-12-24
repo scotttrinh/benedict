@@ -26,7 +26,7 @@
 ;; what lets these tests use any object at all as a stand-in for a session.
 ;;
 ;; Named rather than required, deliberately.  Reading a log is useful with no
-;; kernel loaded at all -- a session browser, a migration script, a test -- and
+;; kernel loaded at all -- a session browser or a test -- and
 ;; `declare-function' plus these `defvar' declarations create no load-time
 ;; dependency.  `add-hook' works on a hook variable that is not yet bound, so
 ;; `benedict-store-install' is correct whether or not the kernel is present.
@@ -59,9 +59,6 @@
 
 ;;;; Configuration
 
-(defconst benedict-store-format-version 1
-  "Highest legacy session log format version understood for inspection.")
-
 (defconst benedict-store-page-format-version 2
   "Format version of immutable page headers.")
 
@@ -73,19 +70,6 @@ When nil, resolved at call time to \"benedict/sessions\" under
 at call time rather than at load time means XDG_DATA_HOME can change
 after Emacs starts, and lets tests redirect writes without reloading."
   :type '(choice (const :tag "XDG data directory" nil) directory)
-  :group 'benedict)
-
-(defcustom benedict-store-strict-load nil
-  "When non-nil, signal rather than warn on a malformed legacy session log.
-This option does not relax validation of immutable page records.
-
-The default is to warn and return everything that did parse.  A crash can
-leave a partial final line, and a transcript that loads all but its last
-entry is far more useful than one that refuses to load at all -- being
-able to recover is the entire point of writing through in the first
-place.  Set this when a test or a tool needs to know that a log was
-clean."
-  :type 'boolean
   :group 'benedict)
 
 (defconst benedict-store-session-id-regexp "\\`[A-Za-z0-9][A-Za-z0-9._-]*\\'"
@@ -105,15 +89,6 @@ wearing the costume of robustness."
   (unless (and (stringp session-id)
                (string-match-p benedict-store-session-id-regexp session-id))
     (signal 'benedict-store-invalid-session-id (list session-id))))
-
-(defun benedict-store-session-file (session-id &optional directory)
-  "Return the absolute path of SESSION-ID's legacy log file.
-DIRECTORY defaults to `benedict-store--directory'.  Signal
-`benedict-store-invalid-session-id' when SESSION-ID is not usable as a
-filename."
-  (benedict-store--check-session-id session-id)
-  (expand-file-name (concat session-id ".eld")
-                    (or directory (benedict-store--directory))))
 
 ;;;; Records
 
@@ -211,6 +186,7 @@ LINK-STATE, when non-nil, is a one-cell list tracking uncertain publication."
                        (expand-file-name ".benedict-stage-"
                                          (file-name-directory file)))))
          (coding-system-for-write 'utf-8-emacs-unix)
+         (create-lockfiles nil)
          (write-region-inhibit-fsync nil))
     (unwind-protect
         (progn
@@ -247,15 +223,12 @@ DIRECTORY defaults to `benedict-store--directory'.  The caller must pass
 `benedict-store-transcript' as :transcript when creating its session.
 Signal `benedict-store-invalid-session-id' for an invalid ID,
 `benedict-store-error' for an unsafe directory, or `file-already-exists'
-for an existing reservation or legacy log.  Never reopen existing history."
+for an existing reservation.  Never reopen existing history."
   (benedict-store--check-session-id session-id)
   (let* ((directory (benedict-store--private-directory
                      (or directory (benedict-store--directory)) t))
-         (legacy (benedict-store-session-file session-id directory))
          (page-dir (benedict-store--page-directory session-id directory))
          (transcript (benedict-transcript-create :session-id session-id)))
-    (when (or (file-exists-p legacy) (file-symlink-p legacy))
-      (signal 'benedict-store-session-collision (list "Legacy session exists" legacy)))
     (condition-case err
         (with-file-modes #o700 (make-directory page-dir))
       (file-already-exists
@@ -401,99 +374,6 @@ HEAD-ID, when non-nil, must match its current head.  Signal
   store)
 
 ;;;; Reading
-
-(defun benedict-store--problem (message data)
-  "Report a malformed log: signal when strict, otherwise warn.
-MESSAGE describes the problem and DATA locates it."
-  (if benedict-store-strict-load
-      (signal 'benedict-store-error (list message data))
-    (display-warning 'benedict (format "%s: %S" message data) :warning)))
-
-(defun benedict-store--check-format (form)
-  "Signal `benedict-store-format-error' unless FORM's format is readable.
-Always signals, even when `benedict-store-strict-load' is nil: guessing
-at the shapes of a future format is worse than refusing to load it."
-  (let ((format (plist-get form :format)))
-    (unless (and (integerp format) (<= format benedict-store-format-version))
-      (signal 'benedict-store-format-error
-              (list format benedict-store-format-version)))))
-
-(defun benedict-store--consume (form transcript)
-  "Apply one log record FORM to TRANSCRIPT."
-  (cond
-   ((not (consp form))
-    (benedict-store--problem "Log record is not a record" form))
-   ((eq (plist-get form :type) 'header)
-    (benedict-store--check-format form))
-   ((eq (plist-get form :type) 'head)
-    (setf (benedict-transcript-head transcript) (plist-get form :id)))
-   ;; An unrecognized control record belongs to a newer writer within the same
-   ;; format version; skip it rather than mistaking it for an entry.
-   ((plist-get form :type) nil)
-   (t
-    (condition-case error
-        (let ((entry (benedict-store-form->entry form)))
-          (benedict-transcript-insert transcript entry)
-          (setf (benedict-transcript-head transcript) (benedict-entry-id entry)))
-      ((benedict-entry-error benedict-transcript-error)
-       (benedict-store--problem (error-message-string error) form))))))
-
-(defun benedict-store--blank-from-p (start)
-  "Return non-nil when only whitespace and comments follow START in this buffer."
-  (save-excursion
-    (goto-char start)
-    (let ((blank t))
-      (while (and blank (not (eobp)))
-        (skip-chars-forward " \t\n\r\f")
-        (cond
-         ((eobp) nil)
-         ((eq (char-after) ?\;) (forward-line 1))
-         (t (setq blank nil))))
-      blank)))
-
-(defun benedict-store-load-file (file &optional session-id)
-  "Read the session log at FILE and return a `benedict-transcript'.
-
-SESSION-ID names the transcript and defaults to FILE's base name.  This
-function is for read-only inspection of legacy logs; it does not supply a
-writable continuation.
-
-A log whose final line was truncated by a crash loads everything before
-it and reports the truncation through `benedict-store--problem', so
-recovery is the default and strictness is opt-in.  A log declaring an
-unreadable format version always signals `benedict-store-format-error'."
-  (let ((transcript (benedict-transcript-create
-                     :session-id (or session-id (file-name-base file))))
-        (done nil))
-    (with-temp-buffer
-      (let ((coding-system-for-read 'utf-8-emacs-unix))
-        (insert-file-contents file))
-      (goto-char (point-min))
-      (while (not done)
-        (let ((start (point)))
-          (condition-case error
-              ;; `read' returning nil is not end of input -- nil is a form --
-              ;; so termination has to come from the signal.
-              (benedict-store--consume (read (current-buffer)) transcript)
-            (end-of-file
-             (setq done t)
-             (unless (benedict-store--blank-from-p start)
-               (benedict-store--problem "Session log ends mid-record" file)))
-            (invalid-read-syntax
-             (setq done t)
-             (benedict-store--problem
-              (format "Unreadable form in session log at %d" start)
-              (cons file error)))))))
-    (benedict-store--validate transcript file)
-    transcript))
-
-(defun benedict-store--validate (transcript file)
-  "Check TRANSCRIPT, loaded from FILE, for references it cannot resolve."
-  (let ((head (benedict-transcript-head transcript)))
-    (when (and head (not (benedict-transcript-entry transcript head)))
-      (benedict-store--problem "Head refers to a missing entry" (cons file head))
-      (setf (benedict-transcript-head transcript)
-            (car (benedict-transcript-order transcript))))))
 
 (defun benedict-store--record-keys-p (record keys)
   "Return non-nil if RECORD is a plist with exactly the unique KEYS."
@@ -704,10 +584,7 @@ ancestry, with a seal marking its preceding position.  Signal
 `benedict-store-error' on damaged or unsupported page histories."
   (let* ((directory (benedict-store--private-directory
                      (or directory (benedict-store--directory))))
-         (page-dir (benedict-store--page-directory session-id directory))
-         (legacy (benedict-store-session-file session-id directory)))
-    (when (or (file-exists-p legacy) (file-symlink-p legacy))
-      (signal 'benedict-store-error (list "Legacy history requires inspection" legacy)))
+         (page-dir (benedict-store--page-directory session-id directory)))
     (when (file-symlink-p page-dir)
       (signal 'benedict-store-error (list "Symlinked page directory" page-dir)))
     (setq page-dir (benedict-store--private-directory page-dir))
@@ -720,10 +597,7 @@ ancestry, with a seal marking its preceding position.  Signal
     (signal 'benedict-store-error (list "Invalid tip" tip)))
   (let* ((directory (benedict-store--private-directory (benedict-store-tip-directory tip)))
          (session-id (benedict-store-tip-session-id tip))
-         (page-dir (benedict-store--page-directory session-id directory))
-         (legacy (benedict-store-session-file session-id directory)))
-    (when (or (file-exists-p legacy) (file-symlink-p legacy))
-      (signal 'benedict-store-error (list "Legacy history requires inspection" legacy)))
+         (page-dir (benedict-store--page-directory session-id directory)))
     (when (file-symlink-p page-dir)
       (signal 'benedict-store-error (list "Symlinked page directory" page-dir)))
     (setq page-dir (benedict-store--private-directory page-dir))
@@ -737,26 +611,21 @@ ancestry, with a seal marking its preceding position.  Signal
   "Return SESSION-ID's read-only transcript under DIRECTORY.
 TIP selects an exact position; otherwise require one unambiguous tip.  Signal
 `benedict-store-choice-required' for multiple tips and `benedict-store-error'
-for invalid or damaged histories.  Legacy logs remain read-only."
+for invalid or damaged histories."
   (let* ((directory (benedict-store--private-directory
                      (or directory (benedict-store--directory))))
-         (page-dir (benedict-store--page-directory session-id directory))
-         (legacy (benedict-store-session-file session-id directory)))
-    (if (and (not tip) (not (file-exists-p page-dir))
-             (not (file-symlink-p page-dir)) (file-exists-p legacy))
-        (benedict-store-load-file legacy session-id)
-      (let ((selected
-             (or tip
-                 (let ((tips (benedict-store-snapshot-tips
-                              (benedict-store-snapshot session-id :directory directory))))
-                   (unless (= (length tips) 1)
-                     (signal 'benedict-store-choice-required (list tips)))
-                   (car tips)))))
-        (unless (and (benedict-store-tip-p selected)
-                     (equal (benedict-store-tip-directory selected) directory)
-                     (equal (benedict-store-tip-session-id selected) session-id))
-          (signal 'benedict-store-error (list "Tip belongs to another store" selected)))
-        (benedict-store--tip-transcript selected)))))
+         (selected
+          (or tip
+              (let ((tips (benedict-store-snapshot-tips
+                           (benedict-store-snapshot session-id :directory directory))))
+                (unless (= (length tips) 1)
+                  (signal 'benedict-store-choice-required (list tips)))
+                (car tips)))))
+    (unless (and (benedict-store-tip-p selected)
+                 (equal (benedict-store-tip-directory selected) directory)
+                 (equal (benedict-store-tip-session-id selected) session-id))
+      (signal 'benedict-store-error (list "Tip belongs to another store" selected)))
+    (benedict-store--tip-transcript selected)))
 
 (defun benedict-store-continue (tip)
   "Create a new writable page from TIP and return its store.

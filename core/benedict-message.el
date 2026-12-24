@@ -26,13 +26,6 @@
 ;; boundary constantly and because frontends dispatch on their type in `pcase'.
 ;; See `benedict-block' for the pattern.
 ;;
-;; `benedict-transcript' is the tree.  Every entry names its parent, so the
-;; transcript is a tree stored as a flat append-only log with a `head' pointing
-;; at the current tip.  Appending creates a child of head; forking moves head
-;; somewhere earlier so the next append creates a sibling; materializing walks
-;; head back to a root.  Nothing is ever rewritten, which is what makes
-;; branching structurally free and durability trivial to guarantee.
-;;
 ;; SPEC-001 3.2 assigns the tree accessors to this file while 4.1 lists them on
 ;; the session, and Phase 0 has no session yet.  The transcript here is
 ;; therefore session-independent; `benedict-session' will hold one in a slot and
@@ -83,7 +76,7 @@ splits at the final separator.")
 (defun benedict-entry-mint-id (session-id counter &optional namespace)
   "Return the entry id for COUNTER within SESSION-ID and NAMESPACE.
 
-Without NAMESPACE, produce the legacy or unstored form SESSION-ID-eNNNN.
+Without NAMESPACE, produce the unnamespaced form SESSION-ID-eNNNN.
 With NAMESPACE, append @NAMESPACE.  Counters are zero-padded to at least
 four digits.  NAMESPACE must be a nonempty string without @; otherwise
 signal `benedict-entry-error'."
@@ -434,7 +427,7 @@ are not text blocks and are not included."
 
 (cl-defstruct (benedict-transcript (:constructor benedict-transcript-create)
                                    (:copier nil))
-  "A tree of `benedict-entry' objects, stored as a flat append-only log.
+  "A tree of `benedict-entry' objects, indexed in append order.
 
 Every entry names its parent.  `head' identifies the current tip, and
 `benedict-transcript-path' materializes the path from a root to that tip.

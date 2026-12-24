@@ -94,9 +94,9 @@ isolates project writes nor rolls them back.
 
 On supported local storage, killing Emacs at any publication step must leave all
 acknowledged records recoverable. An interrupted call may have published once.
-Never append to damaged data. Preserve legacy logs byte for byte. Import only
-validated history under SPEC-001 §5.4. Refuse ambiguous recovery with a reason
-and retain read-only inspection. This covers process failure, not power loss.
+Never append to damaged data. Refuse ambiguous recovery with a reason and retain
+read-only inspection under SPEC-001 §5.4. This covers process failure, not power
+loss.
 
 ### R5. Apply project instructions to the paths the agent uses
 

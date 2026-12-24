@@ -837,10 +837,8 @@
             (unwind-protect
                 (progn
                   (benedict-store-close store summary-id)
-                  (let* ((loaded
-                          (let ((benedict-store-strict-load t))
-                            (benedict-store-load
-                             "contract-compact" :directory directory)))
+                  (let* ((loaded (benedict-store-load
+                                  "contract-compact" :directory directory))
                          (tip (car (benedict-store-snapshot-tips
                                     (benedict-store-snapshot "contract-compact"
                                                              :directory directory))))

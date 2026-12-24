@@ -13,14 +13,6 @@
 (require 'cl-lib)
 (require 'benedict-store)
 
-(defmacro benedict-store-test--silently (&rest body)
-  "Evaluate BODY with `display-warning' collecting instead of printing.
-Returns a cons of BODY's value and the list of warning messages."
-  `(let ((warnings nil))
-     (cl-letf (((symbol-function 'display-warning)
-                (lambda (_type message &rest _) (push message warnings))))
-       (cons (progn ,@body) (nreverse warnings)))))
-
 (ert-deftest benedict-store-generated-session-retries-collisions ()
   "Generated reservations retry a definite collision without altering history."
   (benedict-test-with-store-dir directory
@@ -79,8 +71,6 @@ Returns a cons of BODY's value and the list of warning messages."
         (benedict-transcript-fork transcript (benedict-entry-id u1))
         (benedict-store-set-head store (benedict-entry-id u1))
         (setq a2 (add 'assistant "right"))
-        ;; End the session sitting on the abandoned branch, so head is not the
-        ;; last record in the log.  This is the case a head marker exists for.
         (benedict-transcript-fork transcript (benedict-entry-id a1))
         (benedict-store-set-head store (benedict-entry-id a1))
         (benedict-store-close store (benedict-entry-id a1)))
@@ -209,16 +199,26 @@ Returns a cons of BODY's value and the list of warning messages."
                                     process-environment))
          (benedict-store-directory nil))
     (unwind-protect
-        (should (equal (benedict-store-session-file "s1")
-                       (expand-file-name "benedict/sessions/s1.eld" temporary)))
+        (let ((store (benedict-store-open "s1")))
+          (should (equal (file-truename (benedict-store-file store))
+                         (file-truename
+                          (expand-file-name "benedict/sessions/s1.pages" temporary))))
+          (should (file-exists-p (expand-file-name "root" (benedict-store-file store))))
+          (benedict-store-close store)
+          (should (benedict-store-snapshot "s1")))
       (delete-directory temporary t))))
 
 (ert-deftest benedict-store-rejects-unusable-session-ids ()
-  "Sanitizing would let two sessions collide onto one log."
-  (dolist (bad '("../escape" "with/slash" "" ".hidden" "-leading" nil))
-    (should-error (benedict-store-session-file bad)
-                  :type 'benedict-store-invalid-session-id))
-  (should (benedict-store-session-file "20260806T142530-a3f9")))
+  "Sanitizing would let two sessions collide onto one page directory."
+  (benedict-test-with-store-dir directory
+    (dolist (bad '("../escape" "with/slash" "" ".hidden" "-leading" nil))
+      (should-error (benedict-store-open bad :directory directory)
+                    :type 'benedict-store-invalid-session-id)
+      (should-error (benedict-store-snapshot bad :directory directory)
+                    :type 'benedict-store-invalid-session-id))
+    (let ((store (benedict-store-open "20260806T142530-a3f9" :directory directory)))
+      (benedict-store-close store)
+      (should (benedict-store-snapshot "20260806T142530-a3f9" :directory directory)))))
 
 ;;;; Record round trip
 
@@ -247,82 +247,83 @@ Returns a cons of BODY's value and the list of warning messages."
     (should (equal entry
                    (benedict-store-form->entry (benedict-store-entry->form entry))))))
 
-;;;; Malformed logs
-
-(ert-deftest benedict-store-tolerates-a-truncated-final-record ()
-  "Legacy inspection reports a torn record without permitting writable import."
-  (benedict-test-with-store-dir dir
-    (let* ((file (expand-file-name "torn.eld" dir))
-           (bytes (concat "(:type header :format 1 :session-id \"torn\")\n"
-                          "(:id \"torn-e0001\" :parent nil :role user :timestamp 1.0 "
-                          ":content ((:type text :text \"survives\")) :meta nil)\n"
-                          "(:id \"torn-e0002\" :parent nil :role user :content ((:type te")))
+(ert-deftest benedict-store-rejects-a-truncated-record ()
+  "A torn published page event is an error and remains untouched."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "torn" :directory directory))
+           (transcript (benedict-store-transcript store))
+           (file (expand-file-name "root.1" (benedict-store-file store)))
+           (bytes "(:prev (\"root\" 0"))
+      (benedict-store-append
+       store (benedict-transcript-append
+              transcript (benedict-entry-create :role 'user :content "survives")))
       (with-temp-file file (insert bytes))
-      (let ((result (benedict-store-test--silently (benedict-store-load "torn"))))
-        (should (= 1 (benedict-transcript-count (car result))))
-        (should (equal (benedict-entry-text
-                        (car (benedict-transcript-entries (car result)))) "survives"))
-        (should (cdr result)))
-      (let ((benedict-store-strict-load t))
-        (should-error (benedict-store-load "torn") :type 'benedict-store-error))
-      (should-error (benedict-store-open "torn") :type 'file-already-exists)
+      (should-error (benedict-store-snapshot "torn" :directory directory)
+                    :type 'benedict-store-error)
+      (should-error (benedict-store-load "torn" :directory directory)
+                    :type 'benedict-store-error)
       (should (equal bytes (with-temp-buffer (insert-file-contents file) (buffer-string)))))))
 
 (ert-deftest benedict-store-refuses-a-newer-format ()
-  "Guessing at a future record shape is worse than refusing to load it."
-  (benedict-test-with-store-dir dir
-    (let ((file (expand-file-name "future.eld" dir)))
-      (write-region "(:type header :format 99 :session-id \"future\")\n" nil file)
-      (should-error (benedict-store-load "future") :type 'benedict-store-format-error)
-      ;; Even non-strict, which is the point.
-      (let ((benedict-store-strict-load nil))
-        (should-error (benedict-store-load "future")
-                      :type 'benedict-store-format-error)))))
+  "An unsupported page header version is never guessed at."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "future" :directory directory))
+           (file (expand-file-name "root" (benedict-store-file store))))
+      (with-temp-file file
+        (prin1 '(:format 99 :session-id "future" :page "root" :n 0
+                 :kind root :base nil :head nil) (current-buffer)))
+      (should-error (benedict-store-snapshot "future" :directory directory)
+                    :type 'benedict-store-format-error))))
 
-(ert-deftest benedict-store-ignores-unknown-control-records ()
-  "A record kind added by a newer writer must not be mistaken for an entry."
-  (benedict-test-with-store-dir dir
-    (let ((file (expand-file-name "forward.eld" dir)))
-      (write-region (concat "(:type header :format 1 :session-id \"forward\")\n"
-                            "(:type checkpoint :sha \"abc123\")\n"
-                            "(:id \"forward-e0001\" :parent nil :role user"
-                            " :timestamp 1.0 :content ((:type text :text \"hi\")) :meta nil)\n")
-                    nil file)
-      (let ((loaded (benedict-store-load "forward")))
-        (should (= 1 (benedict-transcript-count loaded)))
-        (should (equal (benedict-transcript-head loaded) "forward-e0001"))))))
+(ert-deftest benedict-store-rejects-unknown-page-events ()
+  "Unknown page events cannot be mistaken for transcript entries."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "forward" :directory directory))
+           (transcript (benedict-store-transcript store))
+           (file (expand-file-name "root.1" (benedict-store-file store))))
+      (benedict-store-append
+       store (benedict-transcript-append
+              transcript (benedict-entry-create :role 'user :content "hi")))
+      (let ((record (with-temp-buffer (insert-file-contents file) (read (current-buffer)))))
+        (setq record (plist-put record :type 'checkpoint))
+        (with-temp-file file (prin1 record (current-buffer))))
+      (should-error (benedict-store-snapshot "forward" :directory directory)
+                    :type 'benedict-store-error))))
 
-(ert-deftest benedict-store-reports-an-unresolvable-head ()
-  (benedict-test-with-store-dir dir
-    (let ((file (expand-file-name "lost.eld" dir)))
-      (write-region (concat "(:type header :format 1 :session-id \"lost\")\n"
-                            "(:id \"lost-e0001\" :parent nil :role user"
-                            " :timestamp 1.0 :content nil :meta nil)\n"
-                            "(:type head :id \"lost-e0099\")\n")
-                    nil file)
-      (let ((result (benedict-store-test--silently (benedict-store-load "lost"))))
-        (should (cdr result))
-        ;; Falls back to the last entry rather than leaving head dangling.
-        (should (equal (benedict-transcript-head (car result)) "lost-e0001")))
-      (let ((benedict-store-strict-load t))
-        (should-error (benedict-store-load "lost") :type 'benedict-store-error)))))
+(ert-deftest benedict-store-rejects-an-unresolvable-fork-head ()
+  "A fork cannot select an entry absent from its inherited transcript."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "lost" :directory directory))
+           (transcript (benedict-store-transcript store))
+           (entry (benedict-transcript-append
+                   transcript (benedict-entry-create :role 'user :content "hi"))))
+      (benedict-store-append store entry)
+      (benedict-transcript-fork transcript nil)
+      (benedict-store-set-head store nil)
+      (let* ((page (car (benedict-store-cursor store)))
+             (file (expand-file-name (concat page ".0") (benedict-store-file store)))
+             (record (with-temp-buffer (insert-file-contents file) (read (current-buffer)))))
+        (setq record (plist-put record :head "lost-e0099@root"))
+        (with-temp-file file (prin1 record (current-buffer)))
+        (should-error (benedict-store-snapshot "lost" :directory directory)
+                      :type 'benedict-store-error)))))
 
-(ert-deftest benedict-store-reports-an-unreadable-entry ()
-  "An entry the current reader cannot build is a warning, not a lost session."
-  (benedict-test-with-store-dir dir
-    (let ((file (expand-file-name "weird.eld" dir)))
-      (write-region (concat "(:type header :format 1 :session-id \"weird\")\n"
-                            "(:id \"weird-e0001\" :parent nil :role telepathy"
-                            " :timestamp 1.0 :content nil :meta nil)\n"
-                            "(:id \"weird-e0002\" :parent nil :role user"
-                            " :timestamp 1.0 :content ((:type text :text \"ok\")) :meta nil)\n")
-                    nil file)
-      (let ((result (benedict-store-test--silently (benedict-store-load "weird"))))
-        (should (cdr result))
-        (should (= 1 (benedict-transcript-count (car result))))
-        (should (equal (benedict-entry-text
-                        (car (benedict-transcript-entries (car result))))
-                       "ok"))))))
+(ert-deftest benedict-store-rejects-an-unreadable-entry ()
+  "An entry with an unsupported role is rejected rather than skipped."
+  (benedict-test-with-store-dir directory
+    (let* ((store (benedict-store-open "weird" :directory directory))
+           (transcript (benedict-store-transcript store))
+           (file (expand-file-name "root.1" (benedict-store-file store))))
+      (benedict-store-append
+       store (benedict-transcript-append
+              transcript (benedict-entry-create :role 'user :content "ok")))
+      (let* ((record (with-temp-buffer (insert-file-contents file) (read (current-buffer))))
+             (entry (plist-get record :entry)))
+        (setq entry (plist-put entry :role 'telepathy))
+        (setq record (plist-put record :entry entry))
+        (with-temp-file file (prin1 record (current-buffer))))
+      (should-error (benedict-store-load "weird" :directory directory)
+                    :type 'benedict-store-error))))
 
 ;;;; Subscription
 
