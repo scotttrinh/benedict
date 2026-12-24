@@ -82,6 +82,9 @@ and fork, strict replay of each choice shows its own head and ancestry. Across
 both histories every acknowledged entry has one identity and appears exactly
 once in the union. Neither writer can overwrite the other's work.
 
+An intentional fork or compaction starts a successor page, not a competing
+recovery choice. A crash during compaction leaves either the previous head or
+the complete summary, never an intermediate rewind. Preserve concurrent siblings.
 Resume a single clean tip without prompting. For competing tips or an interrupted
 writer, offer read-only previews, comparison, explicit continuation and cancel.
 Headless callers get the same choices as data. Never infer a winner from dates,

@@ -1,15 +1,18 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phases 0–2 verified; phase 3 awaits design approval; phases 3–8 remain open.
+**Status:** Phases 0–2 verified; phase 3 design approved; phases 3–8 remain open.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
-## Handoff: phase 3 awaits approval
+## Handoff: phase 3 implementation
 
 Work on `first-release` in `../.workspaces/first-release` relative to `main`.
 Leave the separate `main` and `daily-driver` changes alone. Phase 2 ended at
 `8b45d73`. The page contract in SPEC-001 §§5.4, 5.5 and 9.3.1, SPEC-002 R4
-and phase 3 below is proposed, not implemented. Get approval before coding.
+and phase 3 below is approved. Pages follow conversational continuations,
+not writer lifetimes. A fork starts a successor page even in the same Emacs.
+Phase 7 will publish a summary and its branch choice in one header so a crash
+cannot strand the user at a rewind. Ordinary turns share a page.
 
 The current store still shares one file and resumes the same counter twice.
 The earlier exclusive-writer proposal is superseded. An external writer was
@@ -214,17 +217,17 @@ byte-offset manifest and copying the entire transcript on each append.
 A local Emacs 31.1 probe linked a temporary file with `add-name-to-file` and
 nil overwrite. Repeating it signaled `file-already-exists`. Neither `fsync` nor
 `file-sync` was bound as a function. This checks collision behavior only.
-Approval means accepting local process-crash recovery, no power-loss guarantee,
+The approved scope covers local process-crash recovery, no power-loss guarantee,
 and inspection rather than automatic repair for even apparently torn legacy logs.
 
-#### Commits after approval
+#### Implementation commits
 
 Run these in order. Each commit starts with a failing public behavior test and
 includes its callers, docstrings and regression tests. Done means the stated
 outcome passes with the focused suites and `nix run .#lint`.
 
 1. **Round-trip a new conversation through immutable records.** Create, append,
-   rewind, close, strictly reload and continue a single sealed tip. Migrate store
+   fork onto a successor page, close, strictly reload and continue a single sealed tip. Migrate store
    callers and close simulated restarts in this commit. Exercise generated and supplied collisions,
    namespace parsing, permissions, embedded symbol newlines, bad links and gaps.
    Update the installed artifact fixture to check actual storage under XDG.
@@ -338,7 +341,8 @@ a denial.
 3. Implement `benedict-compact` as a first-party extension. Start with an explicit
    command in an idle session. Select a prefix without splitting a tool call from its
    results. Prepare the summary with bounded input and no tools. Check the original head
-   before publishing the summary branch. On failure, cancellation, or a changed head,
+   and cursor before publishing the summary header. Kill before and after the
+   link and verify either the original or complete summary, never a bare rewind. On failure, cancellation, or a changed head,
    discard the pending summary, not history. Reconstruct the suffix and active
    instructions on the next request and after restart.
 4. Start from `benedict-extension-contract-compaction-preserves-suffix-and-branches`.

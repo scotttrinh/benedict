@@ -659,7 +659,9 @@ effects, network calls, or any other tool side effect.
 
 ### 5.4 Page format and replay
 
-A conversation has one root and one page per independent writer. Resolve
+A page represents a conversational continuation. Start one on creation,
+independent writable resume, an actual fork or successful compaction. Ordinary
+turns stay on the current page. Resolve
 `benedict/sessions` under `xdg-data-home` at call time unless overridden.
 Within `<session-id>.pages/`, `root` names the initial page via its header.
 Continuation headers use `<page>.0`, events use `<page>.<n>` with consecutive
@@ -668,19 +670,35 @@ file holds exactly one `prin1` plist in `utf-8-emacs-unix`. File boundaries
 frame records, even when symbols contain newlines. Reject trailing data.
 
 ```elisp
-(:format 2 :session-id S :page P :n 0 :base CURSOR :head H)
+(:format 2 :session-id S :page P :n 0 :kind KIND :base CURSOR :head H)
 (:prev CURSOR :type entry :entry ENTRY)
-(:prev CURSOR :type head :id H)
 (:prev CURSOR :type seal)
 ```
 
 A cursor is `(page ordinal sha256-of-exact-file-bytes)` within one conversation.
-Only the root has nil base. A header pins the exact last event consumed and its
-resulting head. A successor names the immediately preceding cursor on its page.
+The base cursor pins all history consumed, including branches outside the
+starting head's path. The header kind determines how to start replay:
+
+- `root` starts empty with nil base and head, except for legacy import below.
+- `resume` inherits the selected cursor's resulting head.
+- `fork` selects an existing entry in the base or nil. Moving to the current
+  head does nothing. The header itself persists the move, even before a turn.
+- `summary` selects the parent of the replacement and includes `:entry` with
+  the summary and reconstruction metadata. Replay this entry at ordinal zero
+  after selecting its parent. The resulting head is the summary.
+
+For fork and summary, publish the new header against the writer's current
+cursor, then retire its prior page without a separate seal. The link transfers
+writing to the new namespace. Never append to the old page after this point.
+Before publication, failure leaves the previous head intact. On uncertainty
+reload rather than rolling back a possibly published transition. A `resume`
+never retires another writer. Compute tips from ancestry for all kinds: an
+intentional successor supersedes its base, never a concurrent sibling.
+
+A successor names the immediately preceding cursor on its page.
 Replay the base prefix, then local events in numeric order. An entry carries
 its original ID, parent, role, timestamp, content and metadata. Validate its
-parent against the current head, index it once and advance. A head move selects
-an existing entry or nil without deleting siblings. A seal ends the page.
+parent against the current head, index it once and advance. A seal ends the page.
 Reject unknown versions or events, missing dependencies, cycles, gaps, digest
 mismatches, duplicate IDs, impossible moves and records after seal. Strict load
 signals on damage. Inspection may show validated prefixes with diagnostics,
@@ -777,7 +795,7 @@ session ID. Exclusive publication, not randomness, establishes ownership.
 
 `core/benedict-message.el` accepts an opaque namespace on the transcript before
 minting. Stored IDs use `<session-id>-e<decimal>@<page>`. The local counter
-starts at one per page and never rewinds on fork. Parse legacy and unstored
+starts at one in each fresh namespace. A summary consumes counter one. Parse legacy and unstored
 `<session-id>-e<decimal>` separately. Keep imported IDs unchanged and reject
 namespace conflicts before writing. Core knows nothing about files or scans.
 
@@ -791,6 +809,12 @@ Compaction does not delete history. It replaces a context prefix by a new branch
    segment, or nil when the replacement starts at the root.
 3. Move `head` to the summary entry and retain the old branch, suffix entries,
    ids, and parent links unchanged.
+
+Prepare the summary off the live path. Recheck both the source cursor and
+head before publication. If either changed, discard the candidate. Publish
+one `summary` header (§5.4), never a separate rewind followed by an append.
+Store the original head, replaced range, retained suffix IDs and applicable
+note IDs in that same record. Reconstruct each retained instruction once.
 
 The original branch remains in the log and can still be navigated and rendered.
 Compaction therefore changes the active context without destroying history.
