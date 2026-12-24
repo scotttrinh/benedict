@@ -638,9 +638,10 @@ and `benedict-project-context-too-large' from snapshot attachment."
 (defun benedict-chat-for-session (session)
   "Return a chat buffer rendering SESSION, creating and mounting it if needed.
 
-MUTATES the global session-to-buffer map.  Renders whatever the session's
-transcript already holds, so this is also how a resumed session is
-displayed."
+MUTATES the global session-to-buffer map and subscribes the renderer
+idempotently.  Renders whatever the session's transcript already holds,
+so this is also how a resumed session is displayed."
+  (benedict-chat-install)
   (let* ((existing (benedict-chat-buffer-for-session session))
          (ready (and existing
                      (with-current-buffer existing

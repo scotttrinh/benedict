@@ -58,6 +58,15 @@
 (defun benedict-installed-artifacts--select-model ()
   "Load the separately installed fake provider and register a scripted model."
   (require 'benedict-distro)
+  (require 'benedict-ui)
+  (dolist (pair '((benedict-entry-start-functions . benedict-chat-on-entry-start)
+                  (benedict-entry-update-functions . benedict-chat-on-entry-update)
+                  (benedict-entry-end-functions . benedict-chat-on-entry-end)
+                  (benedict-head-change-functions . benedict-chat-on-head-change)
+                  (benedict-state-change-functions . benedict-chat-on-state-change)
+                  (benedict-tool-start-functions . benedict-chat-on-tool-start)
+                  (benedict-tool-end-functions . benedict-chat-on-tool-end)))
+    (should-not (memq (cdr pair) (symbol-value (car pair)))))
   (should-not (benedict-provider-list))
   (should (package-installed-p 'benedict-fake))
   (should-not (featurep 'benedict-fake))
@@ -65,8 +74,52 @@
   (require 'benedict-fake)
   (should (equal (mapcar #'benedict-provider-id (benedict-provider-list)) '(fake)))
   (benedict-provider-fake-model
-   (benedict-provider-fake-script '(((:text "This is **installed-bold**."))))
+   (benedict-provider-fake-script
+    '(((:type :start)
+       (:type :block-start :index 0 :block-type text)
+       (:type :block-delta :index 0 :delta "This is **installed")
+       (:type :block-delta :index 0 :delta "-bold**.")
+       (:type :block-end :index 0)
+       (:type :done :reason stop))))
    :id "installed-artifacts"))
+
+(defun benedict-installed-artifacts--send-and-check (session buffer prompt)
+  "Send PROMPT through BUFFER for SESSION and check incremental rendering."
+  (let* ((queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk) (setq queue (append queue (list thunk))))))
+    (with-current-buffer buffer (benedict-chat-send prompt))
+    (let ((marker (with-current-buffer buffer
+                    (goto-char (point-min))
+                    (should (search-forward prompt nil t))
+                    (copy-marker (match-beginning 0))))
+          (steps 0))
+      (while (and queue (< steps 100)
+                  (not (with-current-buffer buffer
+                         (string-search "This is **installed"
+                                        (buffer-substring-no-properties marker (point-max))))))
+        (funcall (pop queue))
+        (cl-incf steps))
+      (with-current-buffer buffer
+        (let ((turn (buffer-substring-no-properties marker (point-max))))
+          (should (string-search "This is **installed" turn))
+          (should-not (string-search "This is **installed-bold**." turn))))
+      (should-not (eq (benedict-session-state session) 'idle))
+      (while (and queue (< steps 100))
+        (funcall (pop queue))
+        (cl-incf steps))
+      (should-not queue)
+      (should (eq (benedict-session-state session) 'idle))
+      (should (eq 'stop (benedict-entry-meta-get
+                         (car (last (benedict-session-path session))) :stop-reason)))
+      (with-current-buffer buffer
+        (should (string-search "This is **installed-bold**."
+                               (buffer-substring-no-properties marker (point-max))))
+        (should (string-search "assistant" (buffer-string)))
+        (should (string-search "idle" header-line-format))
+        (should (equal prompt (buffer-substring-no-properties
+                               marker (+ marker (length prompt))))))
+      (set-marker marker nil))))
 
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
@@ -74,16 +127,10 @@
          (spec (benedict-models-spec model))
          (workspace (benedict-chat-new-project-session default-directory spec))
          (session (benedict-workspace-session workspace))
-         (buffer (benedict-chat-buffer-for-session session))
-         (queue nil)
-         (benedict-core-defer-function
-          (lambda (thunk) (setq queue (append queue (list thunk))))))
+         (buffer (benedict-chat-buffer-for-session session)))
     (should (eq model (benedict-session-model session)))
     (should (buffer-live-p buffer))
-    (with-current-buffer buffer (benedict-chat-send "Installed test prompt"))
-    (cl-loop repeat 100 while queue do (funcall (pop queue)))
-    (should-not queue)
-    (should (eq (benedict-session-state session) 'idle))
+    (benedict-installed-artifacts--send-and-check session buffer "Installed test prompt")
     (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
                    "This is **installed-bold**."))
     (let* ((store (benedict-store-for-session session))
@@ -113,6 +160,8 @@
       (should (search-forward "installed-bold" nil t))
       (should (memq 'markdown-ts-bold
                     (ensure-list (get-text-property (match-beginning 0) 'face)))))
+    (benedict-installed-artifacts--send-and-check
+     session (benedict-chat-buffer-for-session session) "Resumed test prompt")
     (benedict-workspace-close workspace)
     (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
            (left (benedict-store-continue tip))

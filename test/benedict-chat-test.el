@@ -58,7 +58,7 @@
     :sync t
     :handler (lambda (invocation)
                (benedict-tool-result
-                :content (benedict-tool-arg invocation :text))))))
+                :content (concat "tool result: " (benedict-tool-arg invocation :text)))))))
 
 (defun benedict-chat-test--faces-on (buffer string)
   "Return the `face' property where STRING first occurs in BUFFER, or nil."
@@ -200,19 +200,18 @@ and deterministic -- no timing, no threshold, nothing machine-dependent."
   "A tool call and the result answering it both reach the buffer."
   (benedict-test-with-clean-registries
     (benedict-chat-test--echo-tool)
-    (benedict-chat-test--installed
-      (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
-            (benedict-test-session
-             '(((:tool-call benedict-chat-test-echo (:text "pong")))
-               ((:text "It said pong.")))
-             :tools '(benedict-chat-test-echo))
-          (benedict-session-submit session "call it")
-          (benedict-test-drain)
-          (let ((text (benedict-chat-test--text buffer)))
-            (should (string-match-p "benedict-chat-test-echo" text))
-            (should (string-match-p "pong" text))
-            (should (string-match-p "It said pong." text))))))))
+    (benedict-test-with-manual-defer
+      (benedict-chat-test--with-buffer
+          (benedict-test-session
+           '(((:tool-call benedict-chat-test-echo (:text "pong")))
+             ((:text "It said pong.")))
+           :tools '(benedict-chat-test-echo))
+        (benedict-session-submit session "call it")
+        (benedict-test-drain)
+        (let ((text (benedict-chat-test--text buffer)))
+          (should (string-match-p "benedict-chat-test-echo" text))
+          (should (string-match-p "tool result: pong" text))
+          (should (string-match-p "It said pong." text)))))))
 
 (ert-deftest benedict-chat-renders-an-aborted-turn ()
   "Aborting mid-stream leaves a terminal entry visible in the buffer."
@@ -424,6 +423,52 @@ style the rest of the message as code until its partner turned up."
               (should-not (benedict-chat-test--faces-on buffer "plain")))))))))
 
 ;;;; Installation is idempotent
+
+(ert-deftest benedict-chat-open-reuses-live-stream-and-ignores-headless-sessions ()
+  "Reopening a streaming chat preserves it and never attaches headless sessions."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((headless (benedict-test-session '(((:text "headless reply"))))))
+        (should-not (memq #'benedict-chat-on-entry-update
+                          benedict-entry-update-functions))
+        (benedict-session-submit headless "headless prompt")
+        (benedict-test-drain)
+        (should-not (benedict-chat-buffer-for-session headless))
+        (benedict-chat-test--with-buffer
+            (benedict-test-session
+             '(((:type :start)
+                (:type :block-start :index 0 :block-type text)
+                (:type :block-delta :index 0 :delta "Live")
+                (:type :block-delta :index 0 :delta " reply")
+                (:type :block-end :index 0)
+                (:type :done :reason stop))))
+          (benedict-session-submit session "visible prompt")
+          (should (benedict-test-run-until
+                   (lambda () (string-search "Live" (benedict-chat-test--text buffer)))))
+          (let ((marker (with-current-buffer buffer
+                          (goto-char (point-min))
+                          (should (search-forward "visible prompt" nil t))
+                          (copy-marker (match-beginning 0)))))
+            (dotimes (_ 3) (should (eq buffer (benedict-chat-for-session session))))
+            (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-entry-update))
+                                    benedict-entry-update-functions)))
+            (benedict-test-drain)
+            (let ((other (benedict-test-session '(((:text "other headless reply"))))))
+              (benedict-session-submit other "other headless prompt")
+              (benedict-test-drain)
+              (should-not (benedict-chat-buffer-for-session other))
+              (should (equal "other headless reply"
+                             (benedict-entry-text
+                              (car (last (benedict-session-path other)))))))
+            (let ((text (benedict-chat-test--text buffer)))
+              (should (string-search "Live reply" text))
+              (should-not (string-search "other headless reply" text))
+              (should-not (string-search "headless reply" text)))
+            (with-current-buffer buffer
+              (should (equal "visible prompt"
+                             (buffer-substring-no-properties marker (+ marker 14)))))
+            (should-not (benedict-chat-buffer-for-session headless))
+            (set-marker marker nil)))))))
 
 (ert-deftest benedict-chat-install-is-idempotent ()
   "Installing twice subscribes each handler once, per SPEC-001 9.2."
