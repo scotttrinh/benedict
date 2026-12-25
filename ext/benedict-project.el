@@ -135,12 +135,16 @@ descendant, so later entries have more specific precedence.  Signal
        session benedict-project--instructions-key
        (list :scope nil :active nil))))
 
+(defun benedict-project--instruction-text (record)
+  "Return the provider-facing note text for instruction RECORD."
+  (format "Project instructions from %s:\n\n%s"
+          (plist-get record :path) (plist-get record :text)))
+
 (defun benedict-project--instruction-note (session record)
   "Append RECORD as an active instruction note to SESSION."
   (benedict-session-note
    session
-   (format "Project instructions from %s:\n\n%s"
-           (plist-get record :path) (plist-get record :text))
+   (benedict-project--instruction-text record)
    (list :context t
          :source 'benedict-project
          :benedict-project-instruction
@@ -209,6 +213,41 @@ PATH may be a file or the requested directory of a search.  Signal
                             (list "Session has no captured project root")))))
       (benedict-project-refresh-instructions
        session (if (benedict-project--path-in-root-p path root) path root)))))
+
+(defun benedict-project-check-mutation (session path)
+  "Refresh SESSION on a rules mismatch and return a reconsideration plist.
+
+PATH is the final canonical target.  Outside-root targets use only root rules.
+On mismatch, select the applicable scope for the next request; do not mutate
+PATH.  Return nil when discovery is unattached or the sent rules match.  Signal
+`benedict-project-error' if the captured project root is unavailable."
+  (when (benedict-session-get session benedict-project--instructions-key)
+    (let* ((root (or (benedict-session-get session :benedict-project-root)
+                     (signal 'benedict-project-error
+                             (list "Session has no captured project root"))))
+           (scope (if (benedict-project--path-in-root-p path root) path root))
+           (records (mapcar #'benedict-project--read-instruction
+                            (benedict-project--instruction-files root scope)))
+           (expected
+            (mapcar (lambda (record)
+                      (list (plist-get record :path) (plist-get record :identity)
+                            (benedict-project--instruction-text record)))
+                    records))
+           (run (benedict-session-run session))
+           (sent (and run
+                      (delq nil
+                            (mapcar (lambda (entry)
+                                      (when-let* (((benedict-entry-context-p entry))
+                                                  (origin (benedict-project--instruction-origin entry)))
+                                        (list (plist-get origin :path)
+                                              (plist-get origin :identity)
+                                              (benedict-entry-text entry))))
+                                    (benedict-run-request-entries run))))))
+      (unless (and run (equal expected sent))
+        (benedict-project-refresh-instructions session scope)
+        (list :status 'instructions-changed :path path
+              :instruction-paths (mapcar (lambda (record) (plist-get record :path)) records)
+              :action "Reconsider the mutation after reading the project instructions in this request.")))))
 
 (defun benedict-project-active-instructions (session &optional path)
   "Return active instruction records for SESSION, refreshing when PATH is given.

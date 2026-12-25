@@ -33,7 +33,10 @@
   "Smallest diff budget that can show old/new text and a truncation marker.")
 
 (defvar benedict-files--before-write-function nil
-  "Internal test seam called after the final check and before a disk write.")
+  "Internal test seam called after preparation and before the final checks.")
+
+(defvar benedict-files--before-commit-guard nil
+  "Dynamically bound instruction guard for a structured mutation.")
 
 (defvar benedict-files--after-search-preflight-function nil
   "Internal test seam called after search size preflight and before source read.")
@@ -263,6 +266,8 @@ benedict-files-error as documented by benedict-files--assert-writable."
   (benedict-files--validate-encoding content coding path)
   (when benedict-files--before-write-function
     (funcall benedict-files--before-write-function path))
+  (when benedict-files--before-commit-guard
+    (funcall benedict-files--before-commit-guard path))
   ;; The test seam and all fallible preparation precede these final guards.
   ;; Nothing that consults disk or visitors may occur between the byte compare
   ;; and the committing write.
@@ -502,6 +507,24 @@ line, and total text.  Signal benedict-files-error for invalid input or
                                        (plist-get result :path))
        result))))
 
+(defun benedict-files--mutation-result (path thunk)
+  "Check PATH's request instructions, then call THUNK with its canonical target."
+  (condition-case error
+      (let* ((canonical (benedict-files--path path))
+             (tag (make-symbol "instruction-mismatch"))
+             (guard (lambda (target)
+                      (when-let* ((reconsider
+                                   (benedict-project-check-mutation
+                                    benedict-current-session target)))
+                        (throw tag (benedict-tool-result-error
+                                    (prin1-to-string reconsider) reconsider))))))
+        (catch tag
+          (funcall guard canonical)
+          (let ((benedict-files--before-commit-guard guard))
+            (benedict-files--tool-result (lambda () (funcall thunk canonical))))))
+    (error (benedict-tool-result-error (error-message-string error)
+                                       (list :condition (car error))))))
+
 (benedict-deftool read-file :label "Read file"
   :description "Read an absolute path/range. Returns source-text and exact disk-byte identities, unsaved-buffer status, and truncation."
   :parameters '((path :type string :required t) (start_line :type integer) (end_line :type integer) (max_characters :type integer))
@@ -509,11 +532,11 @@ line, and total text.  Signal benedict-files-error for invalid input or
 (benedict-deftool write-file :label "Write file"
   :description "Replace a file preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers. If the identity is stale, read the file again and reconsider the change before retrying."
   :parameters '((path :type string :required t) (content :type string :required t) (expected_identity :type string :required t))
-  :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-write (benedict-tool-arg i :path) (benedict-tool-arg i :content) (benedict-tool-arg i :expected_identity))))))
+  :sync t :handler (lambda (i) (benedict-files--mutation-result (benedict-tool-arg i :path) (lambda (path) (benedict-files-write path (benedict-tool-arg i :content) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool edit-file :label "Edit file"
   :description "Replace one unique literal anchor preserving coding/EOL. Requires disk_identity and returns changed paths and localized diff. If the identity is stale, read the file again and reconsider the edit before retrying."
   :parameters '((path :type string :required t) (old_text :type string :required t) (new_text :type string :required t) (expected_identity :type string :required t))
-  :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-edit (benedict-tool-arg i :path) (benedict-tool-arg i :old_text) (benedict-tool-arg i :new_text) (benedict-tool-arg i :expected_identity))))))
+  :sync t :handler (lambda (i) (benedict-files--mutation-result (benedict-tool-arg i :path) (lambda (path) (benedict-files-edit path (benedict-tool-arg i :old_text) (benedict-tool-arg i :new_text) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool search :label "Search files"
   :description "Fully bounded regexp search of an existing absolute path. Reports truncation reasons and unsaved-buffer matches."
   :parameters '((path :type string :required t) (pattern :type string :required t) (max_results :type integer) (max_file_size :type integer) (max_files :type integer) (max_match_characters :type integer) (max_output_characters :type integer))

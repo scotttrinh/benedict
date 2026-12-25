@@ -148,6 +148,10 @@ until the stream terminates.")
           :documentation "Copied scalar origin plist for the active request.
 Values come from the final filtered request and are not read from a mutable
 session model after dispatch.")
+  (request-entries nil
+                   :documentation "Entries sent on the active request, in order.
+Entries are immutable; the list is copied at final provider dispatch and remains
+available through every tool call produced by that request.")
   (offered-tools nil
                  :documentation "Borrowed read-only tool objects offered by the
 active request, normalized first-wins by id.")
@@ -689,6 +693,7 @@ keeps one error path rather than two."
                                 (if (stringp id) (copy-sequence id) id)))))
     (when (benedict-core--request-owned-p session run generation)
       (setf (benedict-run-origin run) origin
+            (benedict-run-request-entries run) (copy-sequence (plist-get request :entries))
             (benedict-run-offered-tools run) tools)
       (let ((cancel
              (benedict-provider-stream
