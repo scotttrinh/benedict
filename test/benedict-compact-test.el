@@ -118,9 +118,11 @@
       (benedict-test-with-manual-defer
         (let* ((root (make-temp-file "benedict-compact-instructions-" t))
                (skill-dir (expand-file-name ".agents/skills/helper" root))
-               (script (benedict-provider-fake-script '(((:text "ok")) ((:text "again")))))
+               (script (benedict-provider-fake-script '(((:thinking "reasoning") (:text "summary"))
+                                                        ((:text "ok")) ((:text "again")))))
                (model (benedict-provider-fake-model script :id "compact-instructions"))
-               workspace)
+               (benedict-compact-preserve-entries 1)
+               workspace status)
           (unwind-protect
               (progn
                 (write-region "PROJECT RULE" nil (expand-file-name "AGENTS.md" root) nil 'silent)
@@ -131,18 +133,12 @@
                 (setq workspace (benedict-distro-new-project-session
                                  :directory root :model model :tool-profile 'compact-test))
                 (let* ((session (benedict-workspace-session workspace))
-                       (store (benedict-store-for-session session))
                        (id (benedict-session-id session)))
                   (benedict-skills-load session "helper")
                   (benedict-compact-test--append session 'user "old conversation")
-                  (let* ((path (benedict-session-path session))
-                         (notes (seq-filter (lambda (entry)
-                                              (and (benedict-entry-note-p entry)
-                                                   (benedict-entry-context-p entry))) path)))
-                    (benedict-store-publish-summary
-                     store (copy-tree (benedict-store-cursor store)) (benedict-session-head session)
-                     (mapcar #'benedict-entry-id path) nil (mapcar #'benedict-entry-id notes)
-                     (benedict-entry-create :role 'note :content "summary" :meta '(:context t))))
+                  (benedict-compact-start session (lambda (value) (setq status value)))
+                  (benedict-test-drain)
+                  (should (eq (car status) 'success))
                   (dolist (prompt '("now" "resumed"))
                     (when (equal prompt "resumed")
                       (benedict-workspace-close workspace)
@@ -457,6 +453,188 @@
                                     (benedict-session-model session))) :entries)))
           (should (equal (mapcar #'benedict-entry-id (butlast entries))
                          (list (benedict-entry-id entry)))))))))
+
+(ert-deftest benedict-compact-manual-publishes-and-resumes ()
+  "The public manual operation summarizes without tools and retains a suffix."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-manual-" t))
+               (script (benedict-provider-fake-script '(((:text "short summary")) ((:text "continued")))))
+               (model (benedict-provider-fake-model script :id "manual")) workspace result)
+          (unwind-protect
+              (progn
+                (benedict-workspace-register-tool-profile 'compact-test (lambda () nil))
+                (setq workspace (benedict-distro-new-project-session
+                                 :directory root :model model :tool-profile 'compact-test))
+                (let* ((session (benedict-workspace-session workspace))
+                       (id (benedict-session-id session))
+                       (old (benedict-compact-test--append session 'user "old"))
+                       (note (benedict-compact-test--append session 'note "remember" '(:context t)))
+                       (tail (benedict-compact-test--append session 'user "recent"))
+                       (benedict-compact-preserve-entries 1))
+                  (benedict-compact-start session (lambda (status) (setq result status)))
+                  (should-not (plist-get (benedict-provider-fake-last-request script) :tools))
+                  (benedict-test-drain)
+                  (should (eq (car result) 'success))
+                  (let ((summary-id (benedict-session-head session)))
+                    (should-not (equal summary-id (benedict-entry-id tail)))
+                    (should (benedict-session-entry session (benedict-entry-id old)))
+                    (benedict-workspace-close workspace)
+                    (setq workspace (benedict-distro-resume-project-session id)
+                          session (benedict-workspace-session workspace))
+                    (benedict-session-submit session "next")
+                    (benedict-test-drain)
+                    (let ((entries (plist-get (benedict-provider-fake-last-request script) :entries)))
+                      (should (equal (seq-take (mapcar #'benedict-entry-id entries) 3)
+                                     (list summary-id (benedict-entry-id note) (benedict-entry-id tail))))))))
+            (when workspace (benedict-workspace-close workspace))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-compact-manual-cancel-failure-and-stale-reply ()
+  "Cancellation, provider failure and stale results leave a usable branch."
+  (dolist (case '(cancel stale cursor failure tool-call oversized))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-store-dir store-dir
+        (benedict-test-with-manual-defer
+          (let* ((root (make-temp-file "benedict-manual-failure-" t))
+                 (turn (pcase case
+                         ('failure '((:error :reason error :message "failure")))
+                         ('tool-call '((:tool-call dangerous nil)))
+                         ('oversized (list (list :text (make-string 50000 ?x))))
+                         (_ '((:text "summary")))))
+                 (script (benedict-provider-fake-script (list turn '((:text "continued")))))
+                 (model (benedict-provider-fake-model script :id "manual-failure"))
+                 (benedict-compact-preserve-entries 1)
+                 workspace result handler)
+            (unwind-protect
+                (progn
+                  (benedict-workspace-register-tool-profile 'compact-test (lambda () nil))
+                  (setq workspace (benedict-distro-new-project-session
+                                   :directory root :model model :tool-profile 'compact-test))
+                  (let* ((session (benedict-workspace-session workspace))
+                         (old (benedict-compact-test--append session 'user "old"))
+                         (tail (benedict-compact-test--append session 'user "tail"))
+                         (original (symbol-function 'benedict-provider-stream)))
+                    (cl-letf (((symbol-function 'benedict-provider-stream)
+                               (lambda (m r h) (setq handler h) (funcall original m r h))))
+                      (benedict-compact-start session (lambda (status) (setq result status))))
+                    (pcase case
+                      ('cancel (should (benedict-compact-cancel session)))
+                      ('stale (setq tail (benedict-compact-test--append session 'user "new head")))
+                      ('cursor (benedict-session-fork session (benedict-entry-id old))
+                               (benedict-session-fork session (benedict-entry-id tail))))
+                    (benedict-test-drain)
+                    (when (eq case 'cancel)
+                      (funcall handler '(:type :block-start :index 0 :block-type text))
+                      (funcall handler '(:type :block-delta :index 0 :delta "late"))
+                      (funcall handler '(:type :done :reason stop)))
+                    (should (eq (car result) (if (eq case 'cancel) 'cancelled 'error)))
+                    (should (equal (benedict-session-head session) (benedict-entry-id tail)))
+                    (should (benedict-session-entry session (benedict-entry-id old)))
+                    (benedict-session-submit session "continue")
+                    (benedict-test-drain)
+                    (should (= 2 (length (benedict-provider-fake-requests script))))))
+              (when workspace (benedict-workspace-close workspace))
+              (delete-directory root t))))))))
+
+(ert-deftest benedict-compact-manual-bounded-prefix-and-pairs ()
+  "An oversized history uses a smaller prefix and leaves tool pairs intact."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-manual-bounded-" t))
+               (script (benedict-provider-fake-script '(((:text "summary")))))
+               (model (benedict-provider-fake-model script :id "bounded"))
+               (benedict-compact-preserve-entries 1)
+               (benedict-compact-input-limit 250) workspace status)
+          (unwind-protect
+              (progn
+                (benedict-workspace-register-tool-profile 'compact-test (lambda () nil))
+                (setq workspace (benedict-distro-new-project-session
+                                 :directory root :model model :tool-profile 'compact-test))
+                (let* ((session (benedict-workspace-session workspace))
+                       (_old (benedict-compact-test--append session 'user "old"))
+                       (call (benedict-compact-test--append session 'assistant
+                              (list (benedict-block-tool-call "pair" 'tool nil))))
+                       (result (benedict-compact-test--append session 'tool-result
+                                (list (benedict-block-tool-result "pair" 'tool "ok"))))
+                       (large (benedict-compact-test--append session 'user (make-string 500 ?x)))
+                       (_tail (benedict-compact-test--append session 'user "tail")))
+                  (benedict-compact-start session (lambda (value) (setq status value)))
+                  (benedict-test-drain)
+                  (should (eq (car status) 'success))
+                  (let* ((metadata (benedict-entry-meta-get (cadr status) :benedict-store-compaction))
+                         (suffix (plist-get metadata :suffix-ids)))
+                    (should (member (benedict-entry-id large) suffix))
+                    (should (eq (and (member (benedict-entry-id call) suffix) t)
+                                (and (member (benedict-entry-id result) suffix) t))))))
+            (when workspace (benedict-workspace-close workspace))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-compact-manual-repeated-does-not-resummarize-inherited-suffix ()
+  "A later summary excludes the old suffix which reconstruction retains."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-manual-repeat-" t))
+               (script (benedict-provider-fake-script '(((:text "first summary"))
+                                                         ((:text "second summary")))))
+               (model (benedict-provider-fake-model script :id "repeat-manual"))
+               (benedict-compact-preserve-entries 1) workspace status)
+          (unwind-protect
+              (progn
+                (benedict-workspace-register-tool-profile 'compact-test (lambda () nil))
+                (setq workspace (benedict-distro-new-project-session
+                                 :directory root :model model :tool-profile 'compact-test))
+                (let* ((session (benedict-workspace-session workspace))
+                       (_old (benedict-compact-test--append session 'user "old"))
+                       (suffix (benedict-compact-test--append session 'user "RETAINED SUFFIX")))
+                  (benedict-compact-start session (lambda (value) (setq status value)))
+                  (benedict-test-drain)
+                  (should (eq (car status) 'success))
+                  (benedict-compact-test--append session 'user "later")
+                  (benedict-compact-start session (lambda (value) (setq status value)))
+                  (let ((input (benedict-entry-text
+                                (car (plist-get (benedict-provider-fake-last-request script) :entries)))))
+                    (should (string-match-p "first summary" input))
+                    (should-not (string-match-p "RETAINED SUFFIX" input)))
+                  (benedict-test-drain)
+                  (should (eq (car status) 'success))
+                  (should (member (benedict-entry-id suffix)
+                                  (mapcar #'benedict-entry-id (benedict-compact-context-path session))))))
+            (when workspace (benedict-workspace-close workspace))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-compact-chat-command-and-abort ()
+  "The chat key starts compaction and the ordinary abort cancels it."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-chat-compact-" t))
+               (script (benedict-provider-fake-script '(((:text "summary")))))
+               (model (benedict-provider-fake-model script :id "chat-compact"))
+               (benedict-compact-preserve-entries 1) workspace buffer)
+          (unwind-protect
+              (progn
+                (should (eq (lookup-key benedict-chat-mode-map (kbd "C-c C-k"))
+                            #'benedict-chat-compact))
+                (benedict-workspace-register-tool-profile 'compact-test (lambda () nil))
+                (setq workspace (benedict-distro-new-project-session
+                                 :directory root :model model :tool-profile 'compact-test))
+                (let* ((session (benedict-workspace-session workspace))
+                       (_old (benedict-compact-test--append session 'user "old"))
+                       (tail (benedict-compact-test--append session 'user "tail")))
+                  (setq buffer (benedict-chat-for-session session))
+                  (with-current-buffer buffer
+                    (call-interactively (key-binding (kbd "C-c C-k")))
+                    (benedict-chat-abort))
+                  (benedict-test-drain)
+                  (should (equal (benedict-entry-id tail) (benedict-session-head session)))
+                  (should-not (benedict-session-get session :benedict-compact-cancel))))
+            (when (buffer-live-p buffer) (kill-buffer buffer))
+            (when workspace (benedict-workspace-close workspace))
+            (delete-directory root t)))))))
 
 (provide 'benedict-compact-test)
 ;;; benedict-compact-test.el ends here

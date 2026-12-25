@@ -296,6 +296,7 @@
           (should (= 1 (length (benedict-provider-fake-requests
                                 (benedict-provider-fake-script-of model)))))
           (should (string-match-p "Context estimate:.*warning:.*fresh session" (funcall collect)))
+          (should (string-match-p "benedict-chat-compact" (funcall collect)))
           (should (benedict-budget-session-estimate session)))
         (benedict-headless-uninstall)))))
 

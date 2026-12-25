@@ -66,6 +66,7 @@
 (require 'benedict-message)
 (require 'benedict-session)
 (require 'benedict-core)
+(require 'benedict-compact)
 (require 'benedict-retry)
 (require 'benedict-models)
 (require 'benedict-project)
@@ -708,6 +709,7 @@ is unsafe or unavailable, or the line is past the end of the file."
     (define-key map (kbd "C-c C-s") #'benedict-chat-send)
     (define-key map (kbd "C-c C-c") #'benedict-chat-abort)
     (define-key map (kbd "C-c C-r") #'benedict-chat-retry)
+    (define-key map (kbd "C-c C-k") #'benedict-chat-compact)
     (define-key map (kbd "C-c C-o") #'benedict-chat-open-reference)
     (define-key map (kbd "C-c C-m") #'benedict-chat-switch-model)
     (define-key map (kbd "C-c C-n") #'benedict-chat-next-sibling)
@@ -1122,12 +1124,28 @@ Interactively, prompt only for recovery categories currently present.  Signal
 
 ;;;###autoload
 (defun benedict-chat-abort ()
-  "Abort this buffer's session and cancel any pending automatic retry.
-Idempotent when the session is idle without a pending retry."
+  "Abort this buffer's session and cancel pending compaction and retry.
+Idempotent when the session is idle without pending work."
   (interactive)
   (let ((session (benedict-chat--session-or-error)))
+    (benedict-compact-cancel session)
     (benedict-retry-cancel session)
     (benedict-session-abort session)))
+
+;;;###autoload
+(defun benedict-chat-compact ()
+  "Summarize an idle chat's older history without removing its old branch.
+Use \\[benedict-chat-abort] to cancel while the summary is being generated.
+Signal `benedict-compact-error' when the session cannot be compacted."
+  (interactive)
+  (let ((session (benedict-chat--session-or-error)))
+    (benedict-compact-start
+     session (lambda (result)
+               (pcase (car result)
+                 ('success (message "Benedict compaction complete"))
+                 ('cancelled (message "Benedict compaction cancelled"))
+                 ('error (message "Benedict compaction failed: %S" (cadr result))))))
+    (message "Benedict compaction started; C-c C-c cancels")))
 
 ;;;###autoload
 (defun benedict-chat-retry ()

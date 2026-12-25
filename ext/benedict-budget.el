@@ -152,14 +152,14 @@ Signal `benedict-budget-exhausted' after a visible note when over budget."
         (benedict-session-note session reason)
         (signal 'benedict-budget-exhausted (list reason))))
      ((> total window)
-      (let ((reason (concat description "; context limit reached; start a fresh session or select a larger model")))
+      (let ((reason (concat description "; context limit reached; compact the idle session, start a fresh session or select a larger model")))
         (benedict-session-note session reason)
         (signal 'benedict-budget-context-exhausted (list reason))))
      (t
       (benedict-session-note
        session (concat description
                        (when (>= total (* benedict-budget-soft-ratio window))
-                         "; warning: start a fresh session before reaching the limit")))
+                         "; warning: compact the idle session with M-x benedict-chat-compact or start a fresh session before reaching the limit")))
       (funcall next request))))
   nil)
 

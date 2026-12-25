@@ -49,6 +49,7 @@
 (autoload 'benedict-chat-open-reference "benedict-chat" nil t)
 (autoload 'benedict-chat-send "benedict-chat" nil t)
 (autoload 'benedict-chat-abort "benedict-chat" nil t)
+(autoload 'benedict-chat-compact "benedict-chat" nil t)
 (autoload 'benedict-chat-retry "benedict-chat" nil t)
 (autoload 'benedict-chat-switch-model "benedict-chat" nil t)
 (autoload 'benedict-chat-set-model-control "benedict-chat" nil t)
