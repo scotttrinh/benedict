@@ -133,11 +133,14 @@ one the transcript actually holds."
 
 (defun benedict-headless-on-run-end (session)
   "Notify SESSION's sink that the run finished.  Return nil.
+Render a non-nil stop reason before calling the completion callback.
 
 Intended for `benedict-run-end-functions', whose calling convention is
 \(SESSION) and whose return value is ignored.  Fires however the run
 ended, so the callback must read `benedict-session-stop-reason' to tell
 a finished run from a vetoed, errored, or aborted one."
+  (when-let* ((reason (benedict-session-stop-reason session)))
+    (benedict-headless--emit session (format "[stopped: %s]\n" reason)))
   (when-let* ((sink (benedict-headless--sink session))
               (on-finish (plist-get sink :on-finish)))
     (funcall on-finish session))

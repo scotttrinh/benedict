@@ -46,6 +46,9 @@
      :feature benedict-fake
      :files ("providers/benedict-provider-fake.el" "providers/benedict-fake.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-budget
+     :feature benedict-budget :files ("ext/benedict-budget.el")
+     :requires ((emacs "29.1") (benedict "0.1.0")))
     (benedict-eval
      :feature benedict-eval :files ("ext/benedict-eval.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
@@ -114,7 +117,8 @@
      :feature benedict-distro :files ("distro/benedict-distro.el")
      :requires ((emacs "31.1") (benedict "0.1.0")
                 (benedict-approvals "0.1.0")
-                (benedict-artifacts "0.1.0") (benedict-eval "0.1.0")
+                (benedict-artifacts "0.1.0") (benedict-budget "0.1.0")
+                (benedict-eval "0.1.0")
                 (benedict-files "0.1.0") (benedict-introspect "0.1.0")
                 (benedict-models "0.1.0")
                 (benedict-process "0.1.0") (benedict-recovery "0.1.0")

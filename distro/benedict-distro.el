@@ -2,7 +2,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "31.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-artifacts "0.1.0") (benedict-eval "0.1.0") (benedict-files "0.1.0") (benedict-introspect "0.1.0") (benedict-models "0.1.0") (benedict-process "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-skills "0.1.0") (benedict-store "0.1.0") (benedict-workspace "0.1.0") (benedict-ui "0.1.0") (benedict-headless "0.1.0"))
+;; Package-Requires: ((emacs "31.1") (benedict "0.1.0") (benedict-approvals "0.1.0") (benedict-artifacts "0.1.0") (benedict-budget "0.1.0") (benedict-eval "0.1.0") (benedict-files "0.1.0") (benedict-introspect "0.1.0") (benedict-models "0.1.0") (benedict-process "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-skills "0.1.0") (benedict-store "0.1.0") (benedict-workspace "0.1.0") (benedict-ui "0.1.0") (benedict-headless "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -13,6 +13,7 @@
 (require 'cl-lib)
 (require 'benedict-artifacts)
 (require 'benedict-approvals)
+(require 'benedict-budget)
 (require 'benedict-eval)
 (require 'benedict-files)
 (require 'benedict-introspect)
@@ -65,6 +66,7 @@ project context and persistence are intrinsic to `benedict-workspace-create'.")
 (defun benedict-distro--assemble (workspace)
   "Attach distro runtime context to WORKSPACE and return it."
   (let ((session (benedict-workspace-session workspace)))
+    (benedict-budget-attach session)
     (when (and (not (benedict-session-get session :benedict-eval-context))
                (cl-some (lambda (tool) (eq (benedict-tool-id tool) 'eval-elisp))
                         (benedict-session-tool-list session)))
@@ -83,8 +85,11 @@ SYSTEM-PROMPT defaults to
 `benedict-distro-default-system-prompt'; an explicit value, including nil,
 replaces it.  The selected tools determine whether a project-root eval context
 is attached.  The default visibly assembles project/store recovery, retry,
-structured files and introspection, processes, approvals, model controls, and
-Agent Skills from milestones A1--B1."
+structured files and introspection, processes, approvals, model controls, Agent
+Skills, and the finite `benedict-budget-tool-turn-limit'.  After a budget stop,
+submit new user input to continue; a nil-input retry does not replenish it.
+Signal `benedict-error' when the configured tool-turn limit is invalid."
+  (benedict-budget-limit)
   (benedict-retry-http-install)
   (benedict-distro--assemble
    (benedict-workspace-create
@@ -96,8 +101,12 @@ Agent Skills from milestones A1--B1."
   "Resume SESSION-ID after installing the distro's runtime policy.
 DIRECTORY selects the store and TIP selects a snapshot position.  Live
 workspaces take precedence over TIP.  Restore the recorded prompt and attach
-project-root eval context when eval is selected.  Preserve an existing context
-on a live workspace.  Propagate workspace and store conditions."
+project-root eval context when eval is selected.  Attach the configurable
+`benedict-budget-tool-turn-limit' even to workspaces created before the policy;
+its count follows the selected transcript branch.  Preserve an existing eval
+context on a live workspace.  Signal `benedict-error' for an invalid tool-turn
+limit; propagate workspace and store conditions."
+  (benedict-budget-limit)
   (benedict-retry-http-install)
   (benedict-distro--assemble
    (benedict-workspace-resume session-id :directory directory :tip tip)))

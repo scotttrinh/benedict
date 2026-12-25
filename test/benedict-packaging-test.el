@@ -119,6 +119,9 @@
             (benedict-packaging-test--installed-child
              root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
           (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-http-retry))
+          (benedict-packaging-test--installed-child
+           root `(progn (setq treesit-extra-load-path ',treesit-extra-load-path)
+                        (benedict-installed-artifacts-budget)))
           (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-start))
           (benedict-packaging-test--installed-child
            root `(benedict-installed-artifacts-resume ',treesit-extra-load-path))

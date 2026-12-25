@@ -626,6 +626,57 @@
             (switch-to-buffer buffer)))
       (when-let ((visited (get-file-buffer target))) (kill-buffer visited)))))
 
+(defun benedict-installed-artifacts-budget ()
+  "Exercise the installed distro's budget through chat, then resume headlessly."
+  (let* ((model (benedict-installed-artifacts--select-model))
+         (benedict-budget-tool-turn-limit 1)
+         (script (benedict-provider-fake-script
+                  '(((:tool-call installed-budget-tool nil)) ((:text "continued")))))
+         (queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk) (setq queue (append queue (list thunk)))))
+         workspace)
+    (setcar (cdr (memq :script (benedict-model-meta model))) script)
+    (benedict-deftool installed-budget-tool :parameters nil :sync t
+      :handler (lambda (_) (benedict-tool-result :content "ok")))
+    (benedict-workspace-register-tool-profile 'installed-budget
+                                              (lambda () '(installed-budget-tool)))
+    (setq workspace (benedict-distro-new-project-session
+                     :directory default-directory :model model :tool-profile 'installed-budget))
+    (let* ((session (benedict-workspace-session workspace))
+           (id (benedict-session-id session))
+           (buffer (benedict-chat-for-session session)))
+      (with-current-buffer buffer (benedict-chat-send "go"))
+      (let ((steps 0))
+        (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
+        (should-not queue))
+      (should (= 1 (length (benedict-provider-fake-requests script))))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (should (search-forward "Deny" nil t))
+        (button-activate (button-at (match-beginning 0))))
+      (let ((steps 0))
+        (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
+        (should-not queue))
+      (with-current-buffer buffer
+        (should (string-match-p "tool turn limit.*submit new user input" header-line-format)))
+      (benedict-workspace-close workspace)
+      (setq workspace (benedict-distro-resume-project-session id))
+      (setq session (benedict-workspace-session workspace))
+      (let ((collect (benedict-headless-run session nil)))
+        (let ((steps 0))
+          (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
+          (should-not queue))
+        (should (= 1 (length (benedict-provider-fake-requests script))))
+        (should (string-match-p "submit new user input" (funcall collect))))
+      (benedict-session-submit session "continue")
+      (let ((steps 0))
+        (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
+        (should-not queue))
+      (should (= 2 (length (benedict-provider-fake-requests script))))
+      (benedict-workspace-close workspace))
+    (benedict-installed-artifacts--path 'benedict-budget)))
+
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
   (let* ((model (benedict-installed-artifacts--select-model))
