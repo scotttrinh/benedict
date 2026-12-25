@@ -262,6 +262,23 @@
     (should (string-match-p "y" diff))
     (should (string-match-p "\\[truncated\\]" diff))))
 
+(ert-deftest benedict-files-write-keeps-full-tool-diff-format ()
+  "A small file result retains the existing full diff format."
+  (benedict-files-test--with-file "old"
+    (let* ((benedict-files-max-diff-characters 20000)
+           (identity (plist-get (benedict-files-read path) :disk-identity))
+           (diff (plist-get (benedict-files-write path "new" identity) :diff)))
+      (should (equal diff (format "--- %s\n+++ %s\n@@ character 0 @@\n-old\n+new"
+                                  (file-truename path) (file-truename path)))))))
+
+(ert-deftest benedict-files-write-keeps-truncated-tool-diff-format ()
+  "A large file result retains the existing truncated diff format."
+  (benedict-files-test--with-file "xxxxxxxxxxxxxxxxxxxx"
+    (let* ((benedict-files-max-diff-characters 16)
+           (identity (plist-get (benedict-files-read path) :disk-identity))
+           (diff (plist-get (benedict-files-write path "yyyyyyyyyyyyyyyyyyyy" identity) :diff)))
+      (should (equal diff "-x\n+y[truncated]")))))
+
 (ert-deftest benedict-files-search-clean-stale-buffer-preflights-current-disk ()
   (benedict-files-test--with-file "x"
     (let ((buffer (find-file-noselect path)) (calls 0)

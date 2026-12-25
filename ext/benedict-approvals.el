@@ -22,6 +22,8 @@
 (require 'benedict-core)
 (require 'benedict-recovery)
 
+(declare-function benedict-files-review "benedict-files" (invocation))
+
 (define-error 'benedict-approvals-error "Benedict approval error" 'benedict-error)
 
 (defconst benedict-approvals--property :benedict-approvals
@@ -41,7 +43,7 @@
 
 (cl-defstruct (benedict-approvals--state
                (:constructor benedict-approvals--state-create) (:copier nil))
-  root policy grants pending records presenter next-id)
+  root policy grants pending records presenter next-id pending-file-grant execution-check)
 
 (defun benedict-approvals--canonical (path)
   "Return canonical absolute PATH, resolving existing symlinks and ancestors."
@@ -105,13 +107,21 @@
 
 (defun benedict-approvals--fingerprint (invocation category target)
   "Return an identity for exact final INVOCATION, CATEGORY, and TARGET."
-  (secure-hash
-   'sha256
-   (prin1-to-string
-    (list (benedict-invocation-name invocation)
-          (and (benedict-invocation-tool invocation)
-               (benedict-tool-id (benedict-invocation-tool invocation)))
-          (benedict-invocation-arguments invocation) category target))))
+  (let ((print-length nil) (print-level nil) (print-circle t)
+        (print-quoted t) (print-gensym t) (print-continuous-numbering nil)
+        (print-number-table nil) (print-symbols-bare nil)
+        (print-integers-as-characters nil) (print-charset-text-property t)
+        (print-unreadable-function nil)
+        (print-escape-newlines t) (print-escape-control-characters t)
+        (print-escape-nonascii nil) (print-escape-multibyte nil)
+        (float-output-format nil))
+    (secure-hash
+     'sha256
+     (prin1-to-string
+      (list (benedict-invocation-name invocation)
+            (and (benedict-invocation-tool invocation)
+                 (benedict-tool-id (benedict-invocation-tool invocation)))
+            (benedict-invocation-arguments invocation) category target)))))
 
 (defun benedict-approvals--policy (state category)
   "Return STATE's action for CATEGORY."
@@ -142,6 +152,72 @@
     (error
      (benedict-session-abort session)
      (signal (car condition) (cdr condition)))))
+
+(defun benedict-approvals--file-valid-p (invocation)
+  "Return non-nil if INVOCATION's structured file version is still writable."
+  (if (and (memq (benedict-approvals--effective-name invocation) '(write-file edit-file))
+           (benedict-tool-arg invocation :expected_identity))
+      (condition-case nil (progn (benedict-files-review invocation) t) (error nil))
+    t))
+
+(defun benedict-approvals--inspect-current-p (session state id pending)
+  "Return non-nil if SESSION's PENDING ID in STATE still matches its fingerprint."
+  (and (eq state (benedict-session-get session benedict-approvals--property))
+       (eq pending (gethash id (benedict-approvals--state-pending state)))
+       (condition-case nil
+           (equal (plist-get pending :fingerprint)
+                  (benedict-approvals--fingerprint
+                   (plist-get pending :invocation)
+                   (plist-get pending :category) (plist-get pending :target)))
+         (error nil))
+       (eq state (benedict-session-get session benedict-approvals--property))
+       (eq pending (gethash id (benedict-approvals--state-pending state)))
+       (benedict-approvals--run-current-p
+        session (plist-get pending :run) (plist-get pending :generation))))
+
+(defun benedict-approvals-inspect (session request)
+  "Return a private review of SESSION's pending REQUEST, or nil if inactive.
+REQUEST is the request object supplied to the trusted local presenter, or its id.
+The returned plist can contain complete commands, forms, and file contents; do
+not put it in records, diagnostics, or the conversation.  `:grant-scope' gives
+category, base category, and target.  Process reviews contain `:cwd', `:argv',
+and `:shell'; eval reviews contain `:form' and `:authority'.  File reviews
+contain a complete `:diff', zero-based character `:offset', and exact `:removed'
+and `:inserted' strings, or `:unavailable' if the checked edit cannot run.
+The diff uses quoted Emacs Lisp strings, where `\\n' marks a newline.  Return
+nil if the invocation no longer matches its pending fingerprint.  The review
+itself does not authorize execution."
+  (let* ((state (benedict-session-get session benedict-approvals--property))
+         (id (if (benedict-approval-request-p request)
+                 (benedict-approval-request-id request) request))
+         (pending (and state (gethash id (benedict-approvals--state-pending state))))
+         (shown (plist-get pending :request)))
+    (when (and pending (or (not (benedict-approval-request-p request))
+                           (eq request shown))
+               (benedict-approvals--inspect-current-p session state id pending))
+      (let* ((invocation (plist-get pending :invocation))
+             (name (benedict-approvals--effective-name invocation))
+             (target (plist-get pending :target))
+             (review
+              (append (list :tool name :target (copy-sequence target)
+                            :grant-scope (list :category (plist-get pending :category)
+                                               :base-category (plist-get pending :base-category)
+                                               :target (copy-sequence target)))
+                      (pcase name
+                        ('process-start
+                         (list :cwd (copy-sequence (benedict-tool-arg invocation :cwd))
+                               :argv (mapcar #'copy-sequence (benedict-tool-arg invocation :argv))
+                               :shell (when-let ((shell (benedict-tool-arg invocation :shell)))
+                                        (copy-sequence shell))))
+                        ('eval-elisp
+                         (list :form (when-let ((form (benedict-tool-arg invocation :form)))
+                                       (copy-sequence form))
+                               :authority "Runs with the authority of the current Emacs image"))
+                        ((or 'write-file 'edit-file)
+                         (condition-case nil (benedict-files-review invocation)
+                           (error (list :unavailable t))))))))
+        (when (benedict-approvals--inspect-current-p session state id pending)
+          review)))))
 
 (defun benedict-approvals--dispatch (invocation next)
   "Authorize final INVOCATION asynchronously, then call NEXT once."
@@ -180,7 +256,8 @@
                             :child-id (benedict-session-get session :benedict-child-id)
                             :tool (and (benedict-invocation-tool invocation)
                                        (benedict-tool-id (benedict-invocation-tool invocation)))
-                            :category category :target target :fingerprint fingerprint
+                            :category category :target (copy-sequence target)
+                            :fingerprint (copy-sequence fingerprint)
                             :summary (format "%s requests %s on %s"
                                              (or (and (benedict-invocation-tool invocation)
                                                       (benedict-tool-id
@@ -204,6 +281,7 @@
                                (equal fingerprint
                                       (benedict-approvals--fingerprint
                                        reviewed category target)))
+                              (file-valid (benedict-approvals--file-valid-p reviewed))
                               (valid
                                (and active
                                     (gethash id
@@ -217,12 +295,17 @@
                              (setq active nil)
                              (remhash id (benedict-approvals--state-pending state))
                              (let* ((approved
-                                     (and target-matches fingerprint-matches
+                                     (and target-matches fingerprint-matches file-valid
+                                          (not (and (eq decision 'allow-session)
+                                                    (memq (benedict-approvals--effective-name reviewed)
+                                                          '(write-file edit-file))
+                                                    (not (benedict-tool-arg reviewed :expected_identity))))
                                           (memq decision '(allow-once allow-session))))
                                     (outcome
                                      (cond ((not target-matches) 'deny-target-changed)
                                            ((not fingerprint-matches)
                                             'deny-invocation-changed)
+                                           ((not file-valid) 'deny-file-changed)
                                            (approved decision)
                                            (t 'deny))))
                                (condition-case condition
@@ -233,11 +316,39 @@
                                   (signal (car condition) (cdr condition))))
                                (when (benedict-approvals--run-current-p session run generation)
                                  (benedict-approvals--guard session reviewed)
+                                 (when (and approved
+                                            (benedict-approvals--run-current-p session run generation))
+                                   (setq target-matches
+                                         (or (null path-key)
+                                             (condition-case nil
+                                                 (equal target (benedict-approvals--canonical raw-path))
+                                               (error nil)))
+                                         fingerprint-matches
+                                         (equal fingerprint (benedict-approvals--fingerprint
+                                                             reviewed category target))
+                                         file-valid (benedict-approvals--file-valid-p reviewed))
+                                   (unless (and target-matches fingerprint-matches file-valid)
+                                     (setq approved nil
+                                           outcome (cond ((not target-matches) 'deny-target-changed)
+                                                         ((not fingerprint-matches) 'deny-invocation-changed)
+                                                         (t 'deny-file-changed)))
+                                     (when (benedict-approvals--run-current-p session run generation)
+                                       (condition-case condition
+                                           (benedict-recovery-record-if-enabled
+                                            session 'approval id outcome)
+                                         (error (benedict-session-abort session)
+                                                (signal (car condition) (cdr condition)))))))
                                  (when (benedict-approvals--run-current-p session run generation)
-                                   (when (and approved (eq decision 'allow-session))
-                                     (puthash grant-key t
-                                              (benedict-approvals--state-grants state)))
+                                   (when (and approved (eq decision 'allow-session)
+                                              (memq (benedict-approvals--effective-name reviewed)
+                                                    '(write-file edit-file)))
+                                     (setf (benedict-approvals--state-pending-file-grant state)
+                                           (list reviewed run generation grant-key)))
                                    (benedict-approvals--record state request outcome)
+                                   (when approved
+                                     (setf (benedict-approvals--state-execution-check state)
+                                           (list reviewed raw-path path-key target fingerprint
+                                                 category request run generation decision grant-key)))
                                    (if approved
                                        (funcall next reviewed)
                                      (funcall
@@ -249,10 +360,15 @@
                                          "Approved target changed before execution")
                                         ((not fingerprint-matches)
                                          "Approved invocation changed before execution")
+                                        ((not file-valid)
+                                         "Approved file changed before execution")
                                         (t "Approval denied")))))))))))))))
              (benedict-recovery-record-if-enabled session 'approval id 'pending)
-             (puthash id (list :request request :cancel nil :invalidate
-                               (lambda () (setq active nil)))
+             (puthash id (list :request request :cancel nil :invocation reviewed
+                               :fingerprint (copy-sequence fingerprint)
+                               :category category :target (copy-sequence target)
+                               :run run :generation generation :base-category base-category
+                               :invalidate (lambda () (setq active nil)))
                       (benedict-approvals--state-pending state))
              (if-let ((presenter (benedict-approvals--state-presenter state)))
                  (let ((cancel (funcall presenter request respond)))
@@ -281,9 +397,53 @@
       (when-let ((cancel (plist-get request :cancel)))
         (funcall cancel)))))
 
+(defun benedict-approvals--execution-guard (session invocation)
+  "Revalidate SESSION's approved INVOCATION immediately before its handler."
+  (when-let* ((state (benedict-session-get session benedict-approvals--property))
+              (check (benedict-approvals--state-execution-check state)))
+    (when (eq invocation (car check))
+      (pcase-let* ((`(,_ ,raw ,key ,target ,fingerprint ,category ,request
+                         ,run ,generation ,decision ,grant-key) check)
+                   (target-ok (or (null key)
+                                  (condition-case nil
+                                      (equal target (benedict-approvals--canonical raw))
+                                    (error nil))))
+                   (invocation-ok (equal fingerprint
+                                         (benedict-approvals--fingerprint
+                                          invocation category target)))
+                   (file-ok (benedict-approvals--file-valid-p invocation)))
+        (setf (benedict-approvals--state-execution-check state) nil)
+        (when (and (eq state (benedict-session-get session benedict-approvals--property))
+                   (benedict-approvals--run-current-p session run generation))
+          (if (and target-ok invocation-ok file-ok)
+              (when (and (eq decision 'allow-session)
+                         (not (memq (benedict-approvals--effective-name invocation)
+                                    '(write-file edit-file))))
+                (puthash grant-key t (benedict-approvals--state-grants state)))
+            (let ((outcome (cond ((not target-ok) 'deny-target-changed)
+                                 ((not invocation-ok) 'deny-invocation-changed)
+                                 (t 'deny-file-changed))))
+              (benedict-approvals--record state request outcome)
+              (unwind-protect
+                  (benedict-recovery-record-if-enabled
+                   session 'approval (benedict-approval-request-id request) outcome)
+                (benedict-session-abort session)))))))))
+
+(defun benedict-approvals--tool-end (session invocation result)
+  "Install SESSION's pending file grant when INVOCATION yields a successful RESULT."
+  (when-let* ((state (benedict-session-get session benedict-approvals--property))
+              (grant (benedict-approvals--state-pending-file-grant state)))
+    (when (eq invocation (nth 0 grant))
+      (setf (benedict-approvals--state-pending-file-grant state) nil)
+      (when (and (not (benedict-tool-result-value-error-p result))
+                 (benedict-approvals--run-current-p session (nth 1 grant) (nth 2 grant)))
+        (puthash (nth 3 grant) t (benedict-approvals--state-grants state))))))
+
 (defun benedict-approvals--run-end (session)
-  "Remove each pending approval request for SESSION after run termination."
+  "Remove pending approvals and unearned file grants for SESSION."
   (when-let ((state (benedict-session-get session benedict-approvals--property)))
+    (setf (benedict-approvals--state-pending-file-grant state) nil
+          (benedict-approvals--state-execution-check state) nil)
     (benedict-approvals--cancel-pending session state)))
 
 (defun benedict-approvals--state-change (session _old new)
@@ -304,6 +464,9 @@ Without a presenter an asked operation receives an immediate structured denial.
 In a durable workspace, pending requests and terminal decisions are published as
 inert notes before presentation and execution.  Grants are image-local and
 are never restored on resume; a publication failure prevents authorization.
+A structured file session grant becomes effective only after the approved file
+operation succeeds.  A trusted presenter may call `benedict-approvals-inspect'
+while the request is pending; it must not persist or log the private review.
 
 Arbitrary eval and shell grants trust the executed program; they do not confine
 it.  Signal `benedict-approvals-error' for invalid configuration."
@@ -323,6 +486,10 @@ it.  Signal `benedict-approvals-error' for invalid configuration."
     (benedict-session-set-terminal-hook
      session 'benedict-tool-dispatch-functions #'benedict-approvals--dispatch)
     (benedict-session-put session benedict-approvals--property state)
+    (benedict-session-add-hook session 'benedict-tool-execution-guard-functions
+                               #'benedict-approvals--execution-guard most-positive-fixnum)
+    (benedict-session-add-hook session 'benedict-tool-end-functions
+                               #'benedict-approvals--tool-end most-positive-fixnum)
     (benedict-session-add-hook session 'benedict-run-end-functions
                                #'benedict-approvals--run-end most-positive-fixnum)
     (benedict-session-add-hook session 'benedict-state-change-functions
@@ -332,9 +499,15 @@ it.  Signal `benedict-approvals-error' for invalid configuration."
 (defun benedict-approvals-detach (session &optional _root _settings)
   "Detach approval policy from SESSION, cancel pending requests, and return t."
   (when-let ((state (benedict-session-get session benedict-approvals--property)))
-    (benedict-approvals--cancel-pending session state))
+    (benedict-approvals--cancel-pending session state)
+    (when (benedict-approvals--state-execution-check state)
+      (benedict-session-abort session)))
   (benedict-session-clear-terminal-hook
    session 'benedict-tool-dispatch-functions #'benedict-approvals--dispatch)
+  (benedict-session-remove-hook session 'benedict-tool-execution-guard-functions
+                                #'benedict-approvals--execution-guard)
+  (benedict-session-remove-hook session 'benedict-tool-end-functions
+                                #'benedict-approvals--tool-end)
   (benedict-session-remove-hook session 'benedict-run-end-functions
                                 #'benedict-approvals--run-end)
   (benedict-session-remove-hook session 'benedict-state-change-functions

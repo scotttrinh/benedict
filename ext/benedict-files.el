@@ -203,35 +203,82 @@ benedict-files-stale for disagreement, or benedict-files-error for a bad target.
   (unless (and (stringp expected) (equal expected (benedict-files--disk-identity path)))
     (signal 'benedict-files-stale (list "Disk bytes changed; read again and retry" path))))
 
+(defun benedict-files--change (old new)
+  "Return (OFFSET REMOVED INSERTED) for replacing OLD with NEW."
+  (let ((prefix 0) (suffix 0) (ol (length old)) (nl (length new)))
+    (while (and (< prefix ol) (< prefix nl) (eq (aref old prefix) (aref new prefix)))
+      (cl-incf prefix))
+    (while (and (< suffix (- ol prefix)) (< suffix (- nl prefix))
+                (eq (aref old (- ol suffix 1)) (aref new (- nl suffix 1))))
+      (cl-incf suffix))
+    (list prefix (substring old prefix (- ol suffix))
+          (substring new prefix (- nl suffix)))))
+
 (defun benedict-files--diff (old new path)
   "Return a bounded localized hunk showing OLD changing to NEW at PATH."
   (if (equal old new) ""
-    (let ((prefix 0) (ol (length old)) (nl (length new)))
-      (while (and (< prefix ol) (< prefix nl) (eq (aref old prefix) (aref new prefix)))
-        (cl-incf prefix))
-      (let ((suffix 0))
-        (while (and (< suffix (- ol prefix)) (< suffix (- nl prefix))
-                    (eq (aref old (- ol suffix 1)) (aref new (- nl suffix 1))))
-          (cl-incf suffix))
-        (let* ((old-change (substring old prefix (- ol suffix)))
-               (new-change (substring new prefix (- nl suffix)))
-               (core (concat "-" old-change "\n+" new-change))
-               (header (format "--- %s\n+++ %s\n@@ character %d @@\n"
-                               path path prefix))
-               (limit benedict-files-max-diff-characters)
-               (marker "[truncated]")
-               (full (concat header core)))
-          (cond
-           ((<= (length full) limit) full)
-           ((<= (length core) limit) core)
-           (t
-            (let* ((available (max 0 (- limit (length marker) 3)))
-                   (old-budget (/ available 2))
-                   (new-budget (- available old-budget))
-                   (bounded (concat "-" (substring old-change 0 (min old-budget (length old-change)))
-                                    "\n+" (substring new-change 0 (min new-budget (length new-change)))
-                                    marker)))
-              (substring bounded 0 (min limit (length bounded)))))))))))
+    (pcase-let* ((`(,prefix ,old-change ,new-change) (benedict-files--change old new))
+                 (core (concat "-" old-change "\n+" new-change))
+                 (header (format "--- %s\n+++ %s\n@@ character %d @@\n"
+                                 path path prefix))
+                 (limit benedict-files-max-diff-characters)
+                 (marker "[truncated]")
+                 (full (concat header core)))
+      (cond
+       ((<= (length full) limit) full)
+       ((<= (length core) limit) core)
+       (t
+        (let* ((available (max 0 (- limit (length marker) 3)))
+               (old-budget (/ available 2))
+               (new-budget (- available old-budget))
+               (bounded (concat "-" (substring old-change 0 (min old-budget (length old-change)))
+                                "\n+" (substring new-change 0 (min new-budget (length new-change)))
+                                marker)))
+          (substring bounded 0 (min limit (length bounded)))))))))
+
+(defun benedict-files-review (invocation)
+  "Return a complete private review of structured file INVOCATION.
+The plist includes `:target', zero-based character `:offset', exact `:removed'
+and `:inserted' strings, and `:diff'.  The diff uses quoted Emacs Lisp strings;
+its `\\n' escapes mark newlines, including a final newline when present.
+The disk identity and all visiting buffers are checked against the operation's
+expected version.  Signal `benedict-files-error', `benedict-files-stale',
+`benedict-files-dirty-buffer', or `benedict-files-ambiguous' if it cannot run.
+The returned plist contains private file content and is for local review only."
+  (let* ((name (benedict-tool-id (benedict-invocation-tool invocation)))
+         (path (benedict-files--path (benedict-tool-arg invocation :path)))
+         (expected (benedict-tool-arg invocation :expected_identity))
+         (snapshot (benedict-files--disk-text path))
+         (old (or (car snapshot) ""))
+         (bytes (nth 2 snapshot))
+         (new (pcase name
+                ('write-file (benedict-tool-arg invocation :content))
+                ('edit-file
+                 (let* ((anchor (benedict-tool-arg invocation :old_text))
+                        (replacement (benedict-tool-arg invocation :new_text)))
+                   (unless (and snapshot (stringp anchor) (not (string-empty-p anchor))
+                                (stringp replacement))
+                     (signal 'benedict-files-error (list "Invalid edit")))
+                   (let* ((first (string-search anchor old))
+                          (second (and first (string-search anchor old (1+ first)))))
+                     (unless (and first (null second))
+                       (signal 'benedict-files-ambiguous (list "Edit anchor is not unique")))
+                     (concat (substring old 0 first) replacement
+                             (substring old (+ first (length anchor)))))))
+                (_ (signal 'benedict-files-error (list "Not a file mutation"))))))
+    (unless (stringp new) (signal 'benedict-files-error (list "Invalid content")))
+    (benedict-files--assert-writable path expected)
+    (unless (equal expected (if bytes (benedict-files--identity bytes) "missing"))
+      (signal 'benedict-files-stale (list "File changed during review")))
+    (benedict-files--validate-encoding new (or (nth 1 snapshot) 'utf-8-unix) path)
+    (pcase-let* ((`(,offset ,removed ,inserted) (benedict-files--change old new))
+                 (removed (substring-no-properties removed))
+                 (inserted (substring-no-properties inserted))
+                 (print-length nil) (print-level nil)
+                 (print-escape-newlines t) (print-escape-control-characters t)
+                 (diff (format "Strings use Emacs Lisp escapes; \\n marks newline.\n--- %S\n+++ %S\n@@ character %d @@\n- %S\n+ %S\n"
+                               path path offset removed inserted)))
+      (list :target path :offset offset :removed removed :inserted inserted :diff diff))))
 
 (defun benedict-files--validate-diff-limit ()
   "Signal `benedict-files-error' when the configured diff budget is unusable."

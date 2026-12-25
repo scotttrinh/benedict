@@ -344,6 +344,95 @@
                           (benedict-approvals--state-grants
                            (benedict-session-get session :benedict-approvals)))))))))))
 
+(ert-deftest benedict-approvals-inspection-rejects-temporarily-mutated-argv ()
+  "Inspection cannot show changed nested argv even if it is later restored."
+  (benedict-test-with-clean-registries
+    (let (shared-argv shown respond received)
+      (benedict-deftool process-start :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (copy-sequence (benedict-tool-arg invocation :argv)))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let ((session (benedict-approvals-test--session
+                        'process-start root
+                        `(((:tool-call process-start
+                                       (:cwd ,root :argv ("safe" "original"))))
+                          ((:text "done"))))))
+          (benedict-session-add-hook
+           session 'benedict-tool-dispatch-functions
+           (lambda (invocation next)
+             (setq shared-argv (benedict-tool-arg invocation :argv))
+             (funcall next invocation)) 10)
+          (benedict-approvals-attach
+           session root nil (lambda (request callback)
+                              (setq shown request respond callback) nil))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (should (equal (plist-get (benedict-approvals-inspect session shown) :argv)
+                           '("safe" "original")))
+            (setcar (cdr shared-argv) "changed")
+            (should-not (benedict-approvals-inspect session shown))
+            (setcar (cdr shared-argv) "original")
+            (should (equal (plist-get (benedict-approvals-inspect session shown) :argv)
+                           '("safe" "original")))
+            (let ((copy (symbol-function 'copy-sequence)) changed)
+              (cl-letf (((symbol-function 'copy-sequence)
+                         (lambda (value)
+                           (let ((result (funcall copy value)))
+                             (when (and (not changed) (eq value (car shared-argv)))
+                               (setq changed t)
+                               (setcar shared-argv "changed during inspection"))
+                             result))))
+                (should-not (benedict-approvals-inspect session shown))
+                (should changed)))
+            (setcar shared-argv "safe")
+            (funcall respond (benedict-approval-request-id shown) 'allow-once)
+            (benedict-test-drain)
+            (should (equal received '("safe" "original")))))))))
+
+(ert-deftest benedict-approvals-fingerprint-ignores-ambient-print-limits ()
+  "Print limits neither hide a changed argv nor invalidate an unchanged one."
+  (benedict-test-with-clean-registries
+    (let (shared-argv shown respond received)
+      (benedict-deftool process-start :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (copy-sequence (benedict-tool-arg invocation :argv)))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (dolist (case '(changed unchanged))
+          (setq shared-argv nil shown nil respond nil received nil)
+          (benedict-test-with-manual-defer
+            (let ((session (benedict-approvals-test--session
+                            'process-start root
+                            `(((:tool-call process-start
+                                           (:cwd ,root :argv ,(list "safe" "original\nλ") :limit 65)))
+                              ((:text "done"))))))
+              (benedict-session-add-hook
+               session 'benedict-tool-dispatch-functions
+               (lambda (invocation next)
+                 (setq shared-argv (benedict-tool-arg invocation :argv))
+                 (funcall next invocation)) 10)
+              (benedict-approvals-attach
+               session root nil (lambda (request callback)
+                                  (setq shown request respond callback) nil))
+              (let ((print-length 1) (print-level 1)
+                    (print-escape-newlines nil) (print-escape-multibyte t)
+                    (print-integers-as-characters t)
+                    (print-quoted nil) (print-gensym nil))
+                (benedict-session-submit session "go") (benedict-test-drain))
+              (if (eq case 'changed)
+                  (progn
+                    (setcar (cdr shared-argv) "changed")
+                    (let ((print-length 1) (print-level 1))
+                      (funcall respond (benedict-approval-request-id shown) 'allow-session))
+                    (benedict-test-drain)
+                    (should-not received)
+                    (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
+                                'deny-invocation-changed)))
+                (funcall respond (benedict-approval-request-id shown) 'allow-once)
+                (benedict-test-drain)
+                (should (equal received '("safe" "original\nλ")))))))))))
+
 (ert-deftest benedict-approvals-executes-canonical-reviewed-path ()
   "The handler receives the canonical target shown for approval."
   (benedict-test-with-clean-registries
