@@ -41,8 +41,25 @@
 Structured files and introspection register ordinary tools when loaded;
 project context and persistence are intrinsic to `benedict-workspace-create'.")
 
+(defconst benedict-distro-coding-tools
+  '(artifact-read describe edit-file list-skills load-skill process-cancel
+    process-inspect process-start process-wait read-file read-skill-resource
+    search write-file)
+  "Explicit tool IDs offered by the `coding' profile.")
+
+(defun benedict-distro--coding-tools ()
+  "Return the tools in the coding profile."
+  (copy-sequence benedict-distro-coding-tools))
+
+(defun benedict-distro--coding-with-eval-tools ()
+  "Return the coding profile tools plus `eval-elisp'."
+  (cons 'eval-elisp (benedict-distro--coding-tools)))
+
+(benedict-workspace-register-tool-profile 'coding #'benedict-distro--coding-tools)
+(benedict-workspace-register-tool-profile 'coding-with-eval #'benedict-distro--coding-with-eval-tools)
+
 (defconst benedict-distro-default-system-prompt
-  "You work inside a live Emacs image.  eval-elisp evaluates in that image.  Use introspection tools to learn the live API.  Changes can live in the session, the image, or on disk; choose the appropriate scope for the task."
+  "You work inside a live Emacs image.  eval-elisp evaluates in that image.  Use introspection tools to learn the live API.  Changes can live in the session, the image, or on disk; choose the appropriate scope for the task.  Inspect relevant code and rules, preserve user edits, prefer structured tools, verify changes, and report what remains unverified."
   "Default instruction for a new distro project session.")
 
 (defun benedict-distro--assemble (workspace)
@@ -56,12 +73,13 @@ project context and persistence are intrinsic to `benedict-workspace-create'.")
 
 ;;;###autoload
 (cl-defun benedict-distro-new-project-session
-    (&key directory model (tool-profile 'all)
+    (&key directory model (tool-profile 'coding)
           (system-prompt benedict-distro-default-system-prompt))
   "Create a documented default project workspace and return it.
 
 DIRECTORY and MODEL are passed to `benedict-workspace-create'.  TOOL-PROFILE
-defaults to `all'.  SYSTEM-PROMPT defaults to
+defaults to `coding'; select `coding-with-eval' to include `eval-elisp'.
+SYSTEM-PROMPT defaults to
 `benedict-distro-default-system-prompt'; an explicit value, including nil,
 replaces it.  The selected tools determine whether a project-root eval context
 is attached.  The default visibly assembles project/store recovery, retry,

@@ -7,6 +7,14 @@
 (require 'benedict-models)
 (require 'benedict-distro)
 
+(defconst benedict-models-test--distro-tools
+  (mapcar #'benedict-tool-get benedict-distro-coding-tools)
+  "Distro tools captured before isolated tests reset the registries.")
+
+(defun benedict-models-test--register-distro-tools ()
+  "Register the actual distro tools inside a clean-registry fixture."
+  (mapc #'benedict-tool-register benedict-models-test--distro-tools))
+
 (ert-deftest benedict-models-completion-orders-available-favorites-first ()
   "Completion promotes available favorites without transport or credentials."
   (benedict-test-with-clean-registries
@@ -238,6 +246,7 @@
 (ert-deftest benedict-chat-new-project-session-uses-default-distro ()
   "The outside-facing interactive constructor assembles the default runtime."
   (benedict-test-with-clean-registries
+    (benedict-models-test--register-distro-tools)
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-default-distro-" t))
              (model (benedict-provider-fake-model
@@ -264,6 +273,7 @@
 (ert-deftest benedict-chat-resume-loads-default-distro-in-fresh-image ()
   "The chat resume autoload registers distro assemblers before reconstruction."
   (benedict-test-with-clean-registries
+    (benedict-models-test--register-distro-tools)
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-fresh-resume-" t))
              (model (benedict-provider-fake-model
@@ -398,9 +408,7 @@
 (ert-deftest benedict-models-milestone-a-offline-dogfood-checkpoint ()
   "Default assembly writes an extension, exposes its diff, switches, and resumes."
   (benedict-test-with-clean-registries
-    ;; The clean-registry fixture deliberately retains only its minimal baseline;
-    ;; reload the distro tool module as a user requiring the distro would.
-    (load "benedict-files" nil t)
+    (benedict-models-test--register-distro-tools)
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-dogfood-" t))
              (path (expand-file-name "dogfood-extension.el" root))

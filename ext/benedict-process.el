@@ -509,7 +509,7 @@ the session has no current-image handle."
                               (list :condition (car error))))
 
 (benedict-deftool process-start :label "Start process"
-  :description "Start a nonblocking process with explicit cwd. Supply argv for direct execution or shell for explicitly labelled shell mode. Returns retained output artifact ids."
+  :description "Start a nonblocking process with explicit cwd. Supply argv for direct execution or shell for explicitly labelled shell mode. Returns a job id and retained output artifact ids. Use process-wait or process-inspect to follow the job instead of starting it again."
   :parameters '((cwd :type string :required t)
                 (argv :type array :items (:type string)) (shell :type string))
   :sync t

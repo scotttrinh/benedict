@@ -399,6 +399,95 @@
   (require 'benedict-vercel)
   (ert-run-tests-batch-and-exit "^benedict-installed-artifacts-http-retry-"))
 
+(defconst benedict-installed-artifacts--coding-tools
+  '(artifact-read describe edit-file list-skills load-skill process-cancel
+    process-inspect process-start process-wait read-file read-skill-resource
+    search write-file))
+
+(defun benedict-installed-artifacts--profile-request (workspace model kind prompt)
+  "Check the outgoing request for WORKSPACE, MODEL, KIND and PROMPT."
+  (let* ((session (benedict-workspace-session workspace))
+         (buffer (benedict-chat-for-session session))
+         (script (benedict-provider-fake-script '(((:text "profile checked")))))
+         (benedict-installed-artifacts--queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk)
+            (setq benedict-installed-artifacts--queue
+                  (append benedict-installed-artifacts--queue (list thunk))))))
+    (setcar (cdr (memq :script (benedict-model-meta model))) script)
+    (with-current-buffer buffer (benedict-chat-send "Check profile"))
+    (benedict-installed-artifacts--drain)
+    (let* ((request (benedict-provider-fake-last-request script))
+           (ids (sort (mapcar #'benedict-tool-id (plist-get request :tools))
+                      (lambda (a b) (string< (symbol-name a) (symbol-name b)))))
+           (actual-prompt (plist-get request :system-prompt)))
+      (should (equal actual-prompt (benedict-session-system-prompt session)))
+      (should (equal ids (sort (append benedict-installed-artifacts--coding-tools
+                                       (when (eq kind 'eval) '(eval-elisp)))
+                               (lambda (a b) (string< (symbol-name a) (symbol-name b))))))
+      (should-not (memq 'unrelated-fixture ids))
+      (let ((start (benedict-tool-description
+                    (seq-find (lambda (tool) (eq (benedict-tool-id tool) 'process-start))
+                              (plist-get request :tools)))))
+        (dolist (term '("process-wait" "process-inspect"))
+          (should (string-search term start))))
+      (dolist (id '(edit-file write-file))
+        (let ((description (benedict-tool-description
+                            (seq-find (lambda (tool) (eq (benedict-tool-id tool) id))
+                                      (plist-get request :tools)))))
+          (dolist (term '("stale" "read" "reconsider"))
+            (should (string-search term description)))))
+      (should (eq (plist-get (benedict-workspace-configuration workspace) :tool-profile)
+                  (if (eq kind 'eval) 'coding-with-eval 'coding)))
+      (if (eq prompt 'default)
+          (progn
+            (should (stringp actual-prompt))
+            (dolist (term '("emacs" "introspection" "session" "image" "disk"
+                            "inspect" "code" "rules" "preserve" "user edits" "structured" "verif" "unverified"))
+              (should (string-match-p (regexp-quote term) (downcase actual-prompt)))))
+        (should (equal actual-prompt prompt))))))
+
+(defun benedict-installed-artifacts--profile-cases (model resume)
+  "Exercise installed profiles with MODEL; RESUME restores saved sessions."
+  (benedict-tool-register
+   (benedict-tool-create :id 'unrelated-fixture :description "Unrelated"
+                         :parameters nil :sync t :handler #'ignore))
+  (let* ((file (expand-file-name "profile-cases" user-emacs-directory))
+         (cases '((distro default) (chat default) (eval default)
+                  (distro "replacement instructions") (distro nil)))
+         (ids (when resume (with-temp-buffer (insert-file-contents file) (read (current-buffer)))))
+         saved)
+    (dolist (case cases)
+      (let* ((kind (car case)) (prompt (cadr case))
+             (record (when resume (pop ids)))
+             (workspace
+              (if resume
+                  (benedict-chat-resume-project-session (car record))
+                (pcase kind
+                  ('chat (benedict-chat-new-project-session default-directory model))
+                  ('eval (benedict-distro-new-project-session :directory default-directory
+                                                              :model model :tool-profile 'coding-with-eval))
+                  (_ (if (eq prompt 'default)
+                         (benedict-distro-new-project-session :directory default-directory :model model)
+                       (benedict-distro-new-project-session :directory default-directory :model model
+                                                           :system-prompt prompt))))))
+             (session (benedict-workspace-session workspace)))
+        (when resume
+          (should (equal (benedict-session-system-prompt session) (cdr record))))
+        (push (cons (benedict-session-id session) (benedict-session-system-prompt session)) saved)
+        (benedict-installed-artifacts--profile-request workspace model kind prompt)
+        (when (eq kind 'eval)
+          (let ((context (benedict-session-get session :benedict-eval-context)))
+            (should context)
+            (should (eq workspace (benedict-chat-resume-project-session
+                                   (benedict-session-id session))))
+            (should (eq context (benedict-session-get session :benedict-eval-context))))
+          (benedict-installed-artifacts--approved-eval
+           session (benedict-chat-for-session session) (benedict-workspace-root workspace)
+           (if resume "profile-resumed-eval" "profile-created-eval")))
+        (benedict-workspace-close workspace)))
+    (unless resume (with-temp-file file (prin1 (nreverse saved) (current-buffer))))))
+
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
   (let* ((model (benedict-installed-artifacts--select-model))
@@ -408,12 +497,9 @@
          (buffer (benedict-chat-buffer-for-session session)))
     (should (eq model (benedict-session-model session)))
     (should (buffer-live-p buffer))
-    (let ((context (benedict-session-get session :benedict-eval-context)))
-      (should context)
-      (should (eq workspace (benedict-chat-resume-project-session
-                             (benedict-session-id session))))
-      (should (eq buffer (benedict-chat-buffer-for-session session)))
-      (should (eq context (benedict-session-get session :benedict-eval-context))))
+    (should (eq workspace (benedict-chat-resume-project-session
+                           (benedict-session-id session))))
+    (should (eq buffer (benedict-chat-buffer-for-session session)))
     (benedict-installed-artifacts--send-and-check session buffer "Installed test prompt")
     (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
                    "This is **installed-bold**."))
@@ -424,8 +510,8 @@
       (should (equal prompt (plist-get (car (benedict-provider-fake-requests
                                             (benedict-provider-fake-script-of model)))
                                       :system-prompt))))
-    (benedict-installed-artifacts--approved-eval
-     session buffer (benedict-workspace-root workspace) "created-eval")
+    (benedict-installed-artifacts--profile-cases model nil)
+    (should-not (benedict-session-get session :benedict-eval-context))
     (benedict-installed-artifacts--restricted-and-prompts model (benedict-workspace-root workspace))
     (let* ((store (benedict-store-for-session session))
            (page-dir (benedict-store-file store)))
@@ -460,9 +546,7 @@
       (should (stringp prompt))
       (dolist (term '("Emacs" "eval-elisp" "introspection" "session" "image" "disk"))
         (should (string-search term prompt))))
-    (benedict-installed-artifacts--approved-eval
-     session (benedict-chat-buffer-for-session session)
-     (benedict-workspace-root workspace) "resumed-eval")
+    (benedict-installed-artifacts--profile-cases model t)
     (benedict-workspace-close workspace)
     (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
            (left (benedict-store-continue tip))

@@ -497,11 +497,11 @@ line, and total text.  Signal benedict-files-error for invalid input or
   :parameters '((path :type string :required t) (start_line :type integer) (end_line :type integer) (max_characters :type integer))
   :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-read (benedict-tool-arg i :path) :start-line (benedict-tool-arg i :start_line) :end-line (benedict-tool-arg i :end_line) :max-characters (or (benedict-tool-arg i :max_characters) benedict-files-max-read-characters))))))
 (benedict-deftool write-file :label "Write file"
-  :description "Replace a file preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers."
+  :description "Replace a file preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers. If the identity is stale, read the file again and reconsider the change before retrying."
   :parameters '((path :type string :required t) (content :type string :required t) (expected_identity :type string :required t))
   :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-write (benedict-tool-arg i :path) (benedict-tool-arg i :content) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool edit-file :label "Edit file"
-  :description "Replace one unique literal anchor preserving coding/EOL. Requires disk_identity and returns changed paths and localized diff."
+  :description "Replace one unique literal anchor preserving coding/EOL. Requires disk_identity and returns changed paths and localized diff. If the identity is stale, read the file again and reconsider the edit before retrying."
   :parameters '((path :type string :required t) (old_text :type string :required t) (new_text :type string :required t) (expected_identity :type string :required t))
   :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-edit (benedict-tool-arg i :path) (benedict-tool-arg i :old_text) (benedict-tool-arg i :new_text) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool search :label "Search files"
