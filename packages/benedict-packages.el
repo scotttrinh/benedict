@@ -46,9 +46,6 @@
      :feature benedict-fake
      :files ("providers/benedict-provider-fake.el" "providers/benedict-fake.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
-    (benedict-budget
-     :feature benedict-budget :files ("ext/benedict-budget.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")))
     (benedict-eval
      :feature benedict-eval :files ("ext/benedict-eval.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
@@ -69,6 +66,12 @@
     (benedict-store
      :feature benedict-store :files ("ext/benedict-store.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
+    (benedict-compact
+     :feature benedict-compact :files ("ext/benedict-compact.el")
+     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-store "0.1.0")))
+    (benedict-budget
+     :feature benedict-budget :files ("ext/benedict-budget.el")
+     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0")))
     (benedict-artifacts
      :feature benedict-artifacts :files ("ext/benedict-artifacts.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
@@ -79,14 +82,14 @@
                 (benedict-artifacts "0.1.0") (benedict-recovery "0.1.0")))
     (benedict-project
      :feature benedict-project :files ("ext/benedict-project.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")))
+     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0")))
     (benedict-files
      :feature benedict-files :files ("ext/benedict-files.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
                 (benedict-project "0.1.0")))
     (benedict-workspace
      :feature benedict-workspace :files ("ext/benedict-workspace.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")
+     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0")
                 (benedict-project "0.1.0") (benedict-recovery "0.1.0")
                 (benedict-retry "0.1.0") (benedict-store "0.1.0")))
     (benedict-models
@@ -96,7 +99,7 @@
     (benedict-skills
      :feature benedict-skills :files ("ext/benedict-skills.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
-                (benedict-project "0.1.0")))
+                (benedict-compact "0.1.0") (benedict-project "0.1.0")))
     (benedict-headless
      :feature benedict-headless :files ("ui/benedict-headless.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
@@ -118,7 +121,7 @@
      :requires ((emacs "31.1") (benedict "0.1.0")
                 (benedict-approvals "0.1.0")
                 (benedict-artifacts "0.1.0") (benedict-budget "0.1.0")
-                (benedict-eval "0.1.0")
+                (benedict-compact "0.1.0") (benedict-eval "0.1.0")
                 (benedict-files "0.1.0") (benedict-introspect "0.1.0")
                 (benedict-models "0.1.0")
                 (benedict-process "0.1.0") (benedict-recovery "0.1.0")

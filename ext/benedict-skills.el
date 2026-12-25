@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-project "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0") (benedict-project "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -18,6 +18,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'benedict-core)
+(require 'benedict-compact)
 (require 'benedict-project)
 (require 'benedict-session)
 (require 'benedict-tool)
@@ -250,9 +251,9 @@ Malformed entries are omitted and reported by `benedict-skills-errors'."
   (benedict-entry-meta-get entry :benedict-skill))
 
 (defun benedict-skills--selected-from-history (session)
-  "Return newest selected skill origins from SESSION's active path."
+  "Return newest applicable skill origins from SESSION's source history."
   (let (names result)
-    (dolist (entry (reverse (benedict-session-path session)))
+    (dolist (entry (reverse (benedict-compact-context-history session)))
       (when-let* ((origin (benedict-skills--origin entry))
                   (name (plist-get origin :name)))
         (unless (member name names)
@@ -358,9 +359,11 @@ file."
                       (let ((origin (benedict-skills--origin candidate)))
                         (and origin
                              (equal (benedict-skill-name skill) (plist-get origin :name))
+                             (eq (benedict-skill-source skill) (plist-get origin :source))
+                             (equal (benedict-skill-directory skill) (plist-get origin :directory))
                              (equal (benedict-skill-identity skill)
                                     (plist-get origin :identity)))))
-                    (reverse (benedict-session-path session)))))
+                    (reverse (benedict-compact-context-history session)))))
         (push entry notes)))
     (append (nreverse notes) ordinary)))
 

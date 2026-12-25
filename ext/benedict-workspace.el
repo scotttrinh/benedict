@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-project "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-store "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0") (benedict-project "0.1.0") (benedict-recovery "0.1.0") (benedict-retry "0.1.0") (benedict-store "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -17,6 +17,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'benedict-core)
+(require 'benedict-compact)
 (require 'benedict-provider)
 (require 'benedict-tool)
 (require 'benedict-project)
@@ -178,17 +179,31 @@ Signal `benedict-workspace-error' when an argument is invalid."
   (if (stringp model) model
     (format "%s/%s" (benedict-model-provider model) (benedict-model-id model))))
 
-(defun benedict-workspace--config-entry (session)
-  "Return the latest workspace configuration entry on SESSION's active path."
-  (car (last (seq-filter
-              (lambda (entry)
-                (plist-get (benedict-entry-meta entry) :benedict-workspace))
-              (benedict-session-path session)))))
+(defun benedict-workspace--configuration-from-history (transcript &optional head)
+  "Return the latest workspace configuration in validated TRANSCRIPT at HEAD.
+TRANSCRIPT must have been validated by the store.  Summary source history is
+visited before the summary so compacting a configuration does not lose it."
+  (let (configuration)
+    (dolist (entry (benedict-compact--source-path transcript head))
+      (when-let* ((config (benedict-entry-meta-get entry :benedict-workspace)))
+        (setq configuration config)))
+    (copy-tree configuration)))
 
 (defun benedict-workspace-configuration-for-session (session)
-  "Return SESSION's latest active durable workspace configuration, or nil."
-  (when-let* ((entry (benedict-workspace--config-entry session)))
-    (copy-tree (plist-get (benedict-entry-meta entry) :benedict-workspace))))
+  "Return SESSION's latest active durable workspace configuration, or nil.
+For stored sessions, reconstruct it from validated summary source history.
+Signal `benedict-store-error' for damaged published history."
+  (let ((store (and (benedict-compact-summary-candidate-p session)
+                    (benedict-store-for-session session))))
+    (if (and (benedict-store-p store)
+             (eq (benedict-store-transcript store) (benedict-session-transcript session)))
+        (benedict-workspace--configuration-from-history
+         (benedict-store-validated-transcript store) (benedict-session-head session))
+      (when-let* ((entry (car (last (seq-filter
+                                     (lambda (candidate)
+                                       (benedict-entry-meta-get candidate :benedict-workspace))
+                                     (benedict-session-path session))))))
+        (copy-tree (benedict-entry-meta-get entry :benedict-workspace))))))
 
 (defun benedict-workspace--validate-config (config)
   "Return CONFIG when its version and data shape are supported."
@@ -529,9 +544,8 @@ histories."
                           (car tips)
                         (signal 'benedict-workspace-choice-required (list tips)))))
              (transcript (benedict-store-load session-id :directory directory :tip tip))
-             (probe (benedict-session-create :transcript transcript))
              (config (benedict-workspace--validate-config
-                      (or (benedict-workspace-configuration-for-session probe)
+                      (or (benedict-workspace--configuration-from-history transcript)
                           (signal 'benedict-workspace-config-error
                                   (list "No workspace configuration" session-id)))))
              (resolved (benedict-workspace--resolve config))
@@ -709,10 +723,9 @@ unrelated logs are skipped so one damaged history does not hide the rest."
             (dolist (tip (benedict-store-snapshot-tips
                           (benedict-store-snapshot id :directory directory)))
               (condition-case nil
-                  (let* ((session (benedict-session-create
-                                   :transcript (benedict-store-load id :directory directory :tip tip)))
-                         (config (when-let* ((candidate (benedict-workspace-configuration-for-session
-                                                        session)))
+                  (let* ((transcript (benedict-store-load id :directory directory :tip tip))
+                         (config (when-let* ((candidate (benedict-workspace--configuration-from-history
+                                                        transcript)))
                                    (benedict-workspace--validate-config candidate)))
                          (root (plist-get config :root)))
                     (when (and config (or (null wanted) (equal wanted root)))

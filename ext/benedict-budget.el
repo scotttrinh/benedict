@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -14,6 +14,7 @@
 ;;; Code:
 (require 'cl-lib)
 (require 'benedict-core)
+(require 'benedict-compact)
 
 (define-error 'benedict-budget-exhausted "Benedict budget exhausted" 'benedict-error)
 (define-error 'benedict-budget-context-exhausted "Benedict context budget exhausted"
@@ -109,10 +110,11 @@ Signal `benedict-budget-exhausted' if the configured limit is invalid."
 (defun benedict-budget-tool-turn-count (session)
   "Return SESSION's tool-bearing assistant turns since its last user entry.
 Count each assistant entry once, regardless of its number of tool calls.
-Read the selected transcript branch, including after resume or a head move."
+Read the selected source history, including compacted turns, after resume or a
+head move.  Signal `benedict-store-error' for invalid stored history."
   (let ((count 0))
     (catch 'done
-      (dolist (entry (reverse (benedict-session-path session)))
+      (dolist (entry (reverse (benedict-compact-history-path session)))
         (when (eq (benedict-entry-role entry) 'user)
           (throw 'done count))
         (when (and (eq (benedict-entry-role entry) 'assistant)

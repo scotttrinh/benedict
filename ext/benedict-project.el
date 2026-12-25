@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -20,6 +20,7 @@
 (require 'benedict-message)
 (require 'benedict-session)
 (require 'benedict-core)
+(require 'benedict-compact)
 
 (define-error 'benedict-project-error "Benedict project error" 'benedict-error)
 (define-error 'benedict-project-context-too-large
@@ -163,7 +164,7 @@ descendant, so later entries have more specific precedence.  Signal
        (and origin
             (equal (plist-get origin :path) (plist-get record :path))
             (equal (plist-get origin :identity) (plist-get record :identity)))))
-   (reverse (benedict-session-path session))))
+   (reverse (benedict-compact-context-history session))))
 
 (defun benedict-project-refresh-instructions (session &optional path)
   "Refresh SESSION's instructions for PATH and return applicable records.

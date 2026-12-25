@@ -358,6 +358,16 @@ Signal `benedict-store-error' for an invalid range or reconstruction IDs."
                  (proper-list-p replaced) (proper-list-p suffix) (proper-list-p notes)
                  start (equal start (append replaced suffix)))
       (signal 'benedict-store-error (list "Invalid summary range" metadata)))
+    (let ((calls (make-hash-table :test #'equal)))
+      (dolist (entry path)
+        (let ((inside (and (member (benedict-entry-id entry) replaced) t)))
+          (dolist (block (benedict-entry-tool-calls entry))
+            (puthash (plist-get block :id) (cons inside t) calls))
+          (dolist (block (benedict-entry-tool-results entry))
+            (let* ((id (plist-get block :id)) (call (gethash id calls)))
+              (when (and call (not (eq (car call) inside)))
+                (signal 'benedict-store-error (list "Summary splits a tool pair" id)))
+              (remhash id calls))))))
     (let ((remaining replaced))
       (dolist (id notes)
         (setq remaining (member id remaining))
@@ -751,6 +761,22 @@ histories."
       (setq cursor (caar left) left (cdr left) right (cdr right)))
     (unless cursor (signal 'benedict-store-error (list "Tips have no common cursor")))
     (cons cursor (benedict-store--replay page-dir id cursor))))
+
+(defun benedict-store-validated-transcript (store)
+  "Return a fresh transcript validated against STORE's published cursor.
+Signal `benedict-store-error' if STORE or its published history is invalid.
+The result is independent of STORE's mutable in-memory transcript."
+  (unless (and (benedict-store-p store)
+               (eq (benedict-store-state store) 'active))
+    (signal 'benedict-store-error (list "Invalid store" store)))
+  (when (file-symlink-p (benedict-store-file store))
+    (signal 'benedict-store-error (list "Symlinked page directory" (benedict-store-file store))))
+  (let* ((directory (benedict-store--private-directory (benedict-store-file store)))
+         (transcript (benedict-store--replay directory (benedict-store-session-id store)
+                                             (benedict-store-cursor store))))
+    (unless (equal (benedict-transcript-head transcript) (benedict-store-last-id store))
+      (signal 'benedict-store-error (list "Store head does not match cursor" store)))
+    transcript))
 
 (cl-defun benedict-store-load (session-id &key directory tip)
   "Return SESSION-ID's read-only transcript under DIRECTORY.
