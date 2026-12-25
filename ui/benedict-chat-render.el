@@ -138,6 +138,8 @@ tree.  See this file's commentary."
      (propertize (format " %s " (benedict-session-state session))
                  'face 'benedict-chat-status)
      (when model (format " %s" (benedict-model-id model)))
+     (when-let* ((root (benedict-session-get session :benedict-project-root)))
+       (format "  project: %s" (benedict-chat-one-line root 120)))
      (or (benedict-chat--usage-label session) "")
      (when (benedict-session-queued-p session) "  (queued)")
      (when-let* ((reason (benedict-session-stop-reason session)))

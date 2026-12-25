@@ -132,6 +132,8 @@
         load-feature
       `(progn
          ,load-feature
+         (when (or (featurep 'benedict-artifacts) (benedict-tool-get 'artifact-read))
+           (error "Loading the UI unexpectedly registered artifact-read"))
          (setq treesit-extra-load-path ',treesit-extra-load-path)
          (let ((session (benedict-session-create)))
            (benedict-session-append

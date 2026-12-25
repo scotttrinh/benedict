@@ -98,7 +98,7 @@ explicitly.  Each value is itself a hash of block index to the
 `vui-stream' node rendering that block.")
 
 (defvar-local benedict-chat--active-tool nil
-  "Name of the tool currently executing, for the header line.")
+  "Safe summary of the current tool invocation, for the header line.")
 
 (defvar-local benedict-chat--approval-prompts nil
   "Hash table of active approval prompt descriptors by request id.")
@@ -176,6 +176,7 @@ Return t when SESSION had a buffer."
                      (remhash (benedict-approval-request-id request)
                               benedict-chat--approval-prompts)
                      (benedict-chat--remove-approval-prompt prompt)
+                     (benedict-chat--refresh-header benedict-chat--session)
                      (funcall respond (benedict-approval-request-id request) decision))))
         (insert "  ")))
     (insert "\n")
@@ -199,14 +200,16 @@ Return t when SESSION had a buffer."
             (puthash (benedict-approval-request-id request) prompt
                      benedict-chat--approval-prompts)
             (let ((inhibit-read-only t))
-              (benedict-chat--render-approval-prompt prompt)))
+              (benedict-chat--render-approval-prompt prompt)
+              (benedict-chat--refresh-header session)))
           (lambda ()
             (when (plist-get prompt :active)
               (setf (plist-get prompt :active) nil)
               (when-let ((live-buffer (benedict-chat-buffer-for-session session)))
                 (with-current-buffer live-buffer
                   (remhash (benedict-approval-request-id request)
-                           benedict-chat--approval-prompts)))
+                           benedict-chat--approval-prompts)
+                  (benedict-chat--refresh-header session)))
               (benedict-chat--remove-approval-prompt prompt))))
       (funcall respond (benedict-approval-request-id request) 'deny)
       nil)))
@@ -255,12 +258,28 @@ Derived by pairing on the call id rather than read off the block: a
         (when (equal (benedict-block-get block :id) call-id)
           (setq status (if (benedict-block-get block :error-p) 'error 'done)))))))
 
+(defun benedict-chat--inspect-artifact (session artifact)
+  "Display SESSION's retained ARTIFACT without launching a process."
+  (require 'benedict-artifacts)
+  (let* ((result (condition-case err
+                     (benedict-artifacts-read session artifact)
+                   (benedict-artifacts-error
+                    (user-error "Cannot read retained output: %s"
+                                (error-message-string err)))))
+         (buffer (generate-new-buffer (format "*Benedict output %s*" artifact))))
+    (with-current-buffer buffer
+      (insert (plist-get result :content))
+      (goto-char (point-min))
+      (special-mode))
+    (pop-to-buffer buffer)))
+
 (defun benedict-chat--block-vnode (session block)
   "Return the vnode for BLOCK, resolving a tool call's status against SESSION."
   (benedict-chat-block-vnode
    block
    (when (eq (benedict-block-type block) 'tool-call)
-     (benedict-chat--tool-status session (benedict-block-get block :id)))))
+     (benedict-chat--tool-status session (benedict-block-get block :id)))
+   (lambda (artifact) (benedict-chat--inspect-artifact session artifact))))
 
 (defun benedict-chat--append-entry (session entry)
   "Append ENTRY of SESSION to the stream complete, as static content.
@@ -440,6 +459,8 @@ whole rendered path has changed."
 Intended for `benedict-state-change-functions', whose calling convention
 is (SESSION OLD NEW) and whose return value is ignored."
   (benedict-chat--in-buffer session
+    (when (memq _new '(stopping idle))
+      (setq benedict-chat--active-tool nil))
     (benedict-chat--refresh-header session))
   nil)
 
@@ -451,13 +472,26 @@ return values are ignored."
     (benedict-chat--refresh-header session))
   nil)
 
+(defun benedict-chat--invocation-summary (invocation)
+  "Return a compact summary of INVOCATION without private arguments."
+  (let* ((name (benedict-invocation-name invocation))
+         (key (cond ((memq name '(read-file search write-file edit-file)) :path)
+                    ((eq name 'process-start) :cwd)
+                    ((memq name '(process-wait process-inspect process-cancel)) :job_id)))
+         (target (and key (benedict-tool-arg invocation key))))
+    (concat (format "%s" name)
+            (when (and (stringp target)
+                       (or (not (eq key :job_id))
+                           (string-match-p "\\`job-[[:alnum:]-]+\\'" target)))
+              (format " %s" (benedict-chat-one-line target 100))))))
+
 (defun benedict-chat-on-tool-start (session invocation)
   "Note that INVOCATION is running, for SESSION's header line.  Return nil.
 
 Intended for `benedict-tool-start-functions', whose calling convention is
 \(SESSION INVOCATION) and whose return value is ignored."
   (benedict-chat--in-buffer session
-    (setq benedict-chat--active-tool (benedict-invocation-name invocation))
+    (setq benedict-chat--active-tool (benedict-chat--invocation-summary invocation))
     (benedict-chat--refresh-header session))
   nil)
 
@@ -476,8 +510,11 @@ Intended for `benedict-tool-end-functions', whose calling convention is
   (setq header-line-format
         (concat (benedict-chat-header-line session)
                 (when (benedict-retry-pending-p session) "  (retry pending)")
-                (when benedict-chat--active-tool
-                  (format "  running %s" benedict-chat--active-tool))))
+                (cond ((and benedict-chat--approval-prompts
+                            (> (hash-table-count benedict-chat--approval-prompts) 0))
+                       "  awaiting approval")
+                      (benedict-chat--active-tool
+                       (format "  running %s" benedict-chat--active-tool)))))
   (force-mode-line-update))
 
 ;;;; Installation

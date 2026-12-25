@@ -488,6 +488,90 @@
         (benedict-workspace-close workspace)))
     (unless resume (with-temp-file file (prin1 (nreverse saved) (current-buffer))))))
 
+(defun benedict-installed-artifacts--failed-process (model)
+  "Inspect a real failed process through an installed default chat with MODEL."
+  (let* ((workspace (benedict-chat-new-project-session default-directory model))
+         (session (benedict-workspace-session workspace))
+         (buffer (benedict-chat-buffer-for-session session))
+         (root (benedict-workspace-root workspace))
+         (gate (expand-file-name "release-job" root))
+         (command (concat "while [ ! -f " (shell-quote-argument gate)
+                          " ]; do sleep 0.05; done; "
+                          "printf PRIVATE-COMMAND; head -c 10000 /dev/zero | tr '\\000' x; "
+                          "printf END-OF-FAILURE; exit 17"))
+         (script (benedict-provider-fake-script
+                  `(((:tool-call process-start (:cwd ,root :shell ,command)))
+                    ((:text "Started.")))))
+         (benedict-installed-artifacts--queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk)
+            (setq benedict-installed-artifacts--queue
+                  (append benedict-installed-artifacts--queue (list thunk)))))
+         (original-make-process (symbol-function 'make-process))
+         (launches 0) inspected)
+    (unwind-protect
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (cl-incf launches)
+                     (apply original-make-process args))))
+          (setcar (cdr (memq :script (benedict-model-meta model))) script)
+          (with-current-buffer buffer
+            (should (string-search root header-line-format))
+            (should (string-search (benedict-model-id model) header-line-format))
+            (benedict-chat-send "Run the command"))
+          (benedict-installed-artifacts--drain)
+          (with-current-buffer buffer
+            (should (string-search "awaiting approval" header-line-format))
+            (should-not (string-search "PRIVATE-COMMAND" (buffer-string)))
+            (goto-char (point-min))
+            (should (search-forward "Approve once" nil t))
+            (button-activate (button-at (match-beginning 0))))
+          (benedict-installed-artifacts--drain)
+          (should (= launches 1))
+          (let* ((result (seq-find (lambda (block) (eq (plist-get block :name) 'process-start))
+                                   (apply #'append (mapcar #'benedict-entry-tool-results
+                                                           (benedict-session-path session)))))
+                 (job (plist-get (car (read-from-string (plist-get result :content))) :job-id)))
+            (should (stringp job))
+            (should (eq (plist-get (benedict-process-inspect session job) :status) 'running))
+            (setq script (benedict-provider-fake-script
+                          `(((:tool-call process-wait (:job_id ,job)))
+                            ((:text "Finished.")))))
+            (setcar (cdr (memq :script (benedict-model-meta model))) script)
+            (with-current-buffer buffer (benedict-chat-send "Wait for the job"))
+            (benedict-installed-artifacts--drain)
+            (with-current-buffer buffer
+              (should (string-search "running process-wait" header-line-format))
+              (should (string-search job header-line-format))
+              (should-not (string-search "PRIVATE-COMMAND" (buffer-string))))
+            (with-temp-file gate (insert "go"))
+            (let ((steps 0))
+              (while (and (< steps 200) (not (eq (benedict-session-state session) 'idle)))
+                (accept-process-output nil 0.05)
+                (benedict-installed-artifacts--drain)
+                (cl-incf steps)))
+            (should (eq (benedict-session-state session) 'idle))
+            (with-current-buffer buffer
+              (should (string-search "exit 17" (buffer-string)))
+              (should-not (string-search "END-OF-FAILURE" (buffer-string)))
+              (goto-char (point-min))
+              (should (search-forward "✗ process-wait" nil t))
+              (let ((vui-render-delay nil)) (should (vui-activate (match-beginning 0))))
+              (should (string-search ":exit-status 17" (buffer-string)))
+              (should (string-search ":stdout-truncated t" (buffer-string)))
+              (goto-char (point-min))
+              (should (search-forward "View full stdout" nil t))
+              (cl-letf (((symbol-function 'pop-to-buffer)
+                         (lambda (target &rest _) (setq inspected target))))
+                (let ((vui-render-delay nil)) (should (vui-activate (match-beginning 0))))))
+            (should (buffer-live-p inspected))
+            (with-current-buffer inspected
+              (should (string-search "END-OF-FAILURE" (buffer-string))))
+            (should (= launches 1))))
+      (when (buffer-live-p inspected) (kill-buffer inspected))
+      (benedict-workspace-close workspace)
+      (when (file-exists-p gate) (delete-file gate)))))
+
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
   (let* ((model (benedict-installed-artifacts--select-model))
@@ -511,6 +595,7 @@
                                             (benedict-provider-fake-script-of model)))
                                       :system-prompt))))
     (benedict-installed-artifacts--profile-cases model nil)
+    (benedict-installed-artifacts--failed-process model)
     (should-not (benedict-session-get session :benedict-eval-context))
     (benedict-installed-artifacts--restricted-and-prompts model (benedict-workspace-root workspace))
     (let* ((store (benedict-store-for-session session))

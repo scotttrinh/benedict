@@ -53,7 +53,7 @@
   :group 'benedict-chat)
 
 (defcustom benedict-chat-max-block-length 20000
-  "Characters of a single block rendered before eliding the remainder."
+  "Characters rendered before elision, except for expandable tool results."
   :type 'integer
   :group 'benedict-chat)
 
@@ -188,30 +188,74 @@ structure; anything else is printed rather than dropped."
      "\n"))
    (t (prin1-to-string content))))
 
-(vui-defcomponent benedict-chat-tool-result-block (name content error-p)
+(defun benedict-chat--process-result (name text)
+  "Return structured process inspection from NAME and TEXT, or nil."
+  (when (and (memq name '(process-start process-wait process-inspect process-cancel))
+             (string-prefix-p "(:job-id " text))
+    (condition-case nil
+        (let* ((read-eval nil)
+               (read-circle nil)
+               (parsed (read-from-string text))
+               (value (car parsed)))
+          (when (and (= (cdr parsed) (length text))
+                     (proper-list-p value) (cl-evenp (length value))
+                     (cl-loop for (key _value) on value by #'cddr
+                              always (keywordp key))
+                     (stringp (plist-get value :job-id)))
+            value))
+      (error nil))))
+
+(vui-defcomponent benedict-chat-tool-result-block (name content error-p inspect-artifact)
   "Render a tool result for NAME, collapsed by default.
 
-CONTENT is the payload and ERROR-P selects the failure face.  There is no
-status prop beyond ERROR-P because SPEC-001 gives a result no status
-field: whether a call succeeded is exactly whether its result was flagged
-an error."
+CONTENT is the payload and ERROR-P marks a failed tool invocation.
+A process result can also report a nonzero job exit despite a successful tool
+invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
   :render
-  (let ((text (benedict-chat--result-text content)))
+  (let* ((text (benedict-chat--result-text content))
+         (process (benedict-chat--process-result name text))
+         (exit-status (plist-get process :exit-status))
+         (job-id (plist-get process :job-id))
+         (status (plist-get process :status))
+         (process-tool (memq name '(process-start process-wait process-inspect process-cancel)))
+         (failed (or error-p (and (integerp exit-status) (not (zerop exit-status))))))
     (vui-collapsible
      :title (format "%s %s — %s"
-                    (if error-p "✗" "→")
-                    name
-                    (benedict-chat-one-line
-                     text benedict-chat-tool-result-summary-width))
-     :title-face (if error-p 'benedict-chat-error 'benedict-chat-tool)
+                    (if failed "✗" "→") name
+                    (if process-tool
+                        (if process
+                            (format "%s %s%s"
+                                    (if (and (stringp job-id)
+                                             (string-match-p "\\`job-[[:alnum:]-]+\\'" job-id))
+                                        (benedict-chat-one-line job-id 80) "job")
+                                    (if (memq status '(running exited signaled cancelled))
+                                        status 'unknown)
+                                    (if (integerp exit-status)
+                                        (format " exit %d" exit-status) ""))
+                          "result")
+                      (benedict-chat-one-line text benedict-chat-tool-result-summary-width)))
+     :title-face (if failed 'benedict-chat-error 'benedict-chat-tool)
      :initially-expanded nil
-     (vui-text (benedict-chat-truncate text benedict-chat-max-block-length)
-               :face (and error-p 'benedict-chat-error)))))
+     (vui-text text :face (and failed 'benedict-chat-error))
+     (when (and inspect-artifact process)
+       (apply #'vui-fragment
+              (delq nil
+                    (mapcar
+                     (lambda (stream)
+                       (let ((id (plist-get process (cdr stream))))
+                         (when (and (stringp id)
+                                    (string-match-p "\\`[A-Za-z0-9][A-Za-z0-9._-]*\\'" id))
+                           (vui-fragment
+                            (vui-newline)
+                            (vui-button (format "View full %s" (car stream))
+                              :on-click (lambda () (funcall inspect-artifact id)))))))
+                     '(("stdout" . :stdout-artifact) ("stderr" . :stderr-artifact)))))))))
 
 ;;;; Dispatch
 
-(defun benedict-chat-block-vnode (block &optional status)
+(defun benedict-chat-block-vnode (block &optional status inspect-artifact)
   "Return the vnode rendering BLOCK, with STATUS for a `tool-call'.
+INSPECT-ARTIFACT, when non-nil, displays a retained artifact by id.
 
 The result is a CONTENT vnode for a `text' block and a COMPONENT vnode
 for the rest; `benedict-chat-block-streams-p' is the predicate that tells
@@ -233,7 +277,8 @@ callers which they are holding without re-dispatching on the type."
      (vui-component 'benedict-chat-tool-result-block
        :name (benedict-block-get block :name)
        :content (benedict-block-get block :content)
-       :error-p (benedict-block-get block :error-p)))
+       :error-p (benedict-block-get block :error-p)
+       :inspect-artifact inspect-artifact))
     (_ (vui-text (format "[unrenderable block: %s]"
                          (benedict-block-type block))
                  :face 'benedict-chat-badge))))

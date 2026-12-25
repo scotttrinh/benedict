@@ -480,5 +480,162 @@ style the rest of the message as code until its partner turned up."
       (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-retry-pending-change))
                               benedict-retry-pending-change-functions))))))
 
+(ert-deftest benedict-chat-shows-provider-approval-tool-and-stop ()
+  "Show each stage of a dispatch without disclosing private arguments."
+  (benedict-test-with-clean-registries
+    (let ((root (make-temp-file "benedict-chat-project-" t)) done)
+      (unwind-protect
+          (progn
+            (benedict-tool-register
+             (benedict-tool-create
+              :id 'process-wait :description "Wait" :sync nil
+              :parameters '((job_id :type string :required t)
+                            (secret :type string :required t))
+              :handler (lambda (_invocation callback) (setq done callback))))
+            (benedict-test-with-manual-defer
+              (let* ((session (benedict-test-session
+                               '(((:tool-call process-wait
+                                   (:job_id "job-123" :secret "PRIVATE-COMMAND")))
+                                 ((:text "finished")))
+                               :tools '(process-wait)))
+                     (model-id (benedict-model-id (benedict-session-model session)))
+                     buffer)
+                (benedict-session-put session :benedict-project-root root)
+                (benedict-approvals-attach session root '((read . ask)))
+                (unwind-protect
+                    (progn
+                      (setq buffer (benedict-chat-for-session session))
+                      (with-current-buffer buffer
+                        (should (string-search root header-line-format))
+                        (should (string-search model-id header-line-format)))
+                      (benedict-session-submit session "go")
+                      (should (benedict-test-run-until
+                               (lambda () (eq (benedict-session-state session)
+                                              'provider-wait))))
+                      (with-current-buffer buffer
+                        (should (string-search "provider" header-line-format)))
+                      (benedict-test-drain)
+                      (with-current-buffer buffer
+                        (should (string-search "approval" (downcase header-line-format)))
+                        (should-not (string-search "PRIVATE-COMMAND" header-line-format))
+                        (goto-char (point-min))
+                        (should (search-forward "Approve once" nil t))
+                        (button-activate (button-at (match-beginning 0))))
+                      (benedict-test-drain)
+                      (should done)
+                      (with-current-buffer buffer
+                        (should (string-search "running process-wait" header-line-format))
+                        (should (string-search "job-123" header-line-format))
+                        (should-not (string-search "PRIVATE-COMMAND" header-line-format)))
+                      (benedict-session-abort session)
+                      (benedict-test-drain)
+                      (with-current-buffer buffer
+                        (should (string-search "stopped: aborted" header-line-format))))
+                  (when (buffer-live-p buffer) (kill-buffer buffer))))))
+        (delete-directory root t)))))
+
+(ert-deftest benedict-chat-expands-the-complete-failure-result ()
+  "A long failure stays compact until expanded, without invoking the tool again."
+  (benedict-test-with-clean-registries
+    (let ((calls 0)
+          (output (concat (make-string 21000 ?x) " END-OF-OUTPUT exit-status: 17")))
+      (benedict-tool-register
+       (benedict-tool-create
+        :id 'benedict-chat-test-fail :description "Fail" :parameters nil :sync t
+        :handler (lambda (_invocation)
+                   (cl-incf calls)
+                   (benedict-tool-result-error output))))
+      (benedict-test-with-manual-defer
+        (benedict-chat-test--with-buffer
+            (benedict-test-session
+             '(((:tool-call benedict-chat-test-fail nil)) ((:text "done")))
+             :tools '(benedict-chat-test-fail))
+          (benedict-session-submit session "go")
+          (benedict-test-drain)
+          (should (= calls 1))
+          (with-current-buffer buffer
+            (should-not (string-search "END-OF-OUTPUT" (buffer-string)))
+            (goto-char (point-min))
+            (should (search-forward "✗ benedict-chat-test-fail —" nil t))
+            (let ((vui-render-delay nil))
+              (should (vui-activate (match-beginning 0))))
+            (should (string-search "END-OF-OUTPUT exit-status: 17" (buffer-string)))
+            (should (= calls 1))))))))
+
+(ert-deftest benedict-chat-process-result-opens-retained-output ()
+  "A successful process-wait tool can report a failed job and retained output."
+  (require 'benedict-artifacts)
+  (benedict-test-with-clean-registries
+    (let* ((benedict-artifacts-directory (make-temp-file "benedict-chat-artifacts-" t))
+           (session (benedict-test-session nil))
+           (artifact (concat (make-temp-name "job-") "-stdout.log"))
+           (notes (generate-new-buffer (format "*Benedict output %s*" artifact)))
+           buffer inspected)
+      (unwind-protect
+          (progn
+            (with-current-buffer notes
+              (text-mode)
+              (insert "Unsaved personal notes")
+              (set-buffer-modified-p t)
+              (setq buffer-read-only t))
+            (benedict-artifacts-create session artifact)
+            (benedict-artifacts-append session artifact "prefix END-OF-RETAINED-OUTPUT")
+            (benedict-session-append
+             session
+             (benedict-entry-create
+              :role 'tool-result
+              :content (benedict-block-tool-result
+                        "call-1" 'process-wait
+                        (prin1-to-string
+                         (list :job-id "job-123" :status 'exited :exit-status 17
+                               :stdout "prefix" :stdout-truncated t
+                               :stdout-artifact artifact)))))
+            (setq buffer (benedict-chat-for-session session))
+            (with-current-buffer buffer
+              (should-not (string-search "END-OF-RETAINED-OUTPUT" (buffer-string)))
+              (goto-char (point-min))
+              (should (search-forward "process-wait" nil t))
+              (let ((vui-render-delay nil)) (should (vui-activate (match-beginning 0))))
+              (should (string-search ":exit-status 17" (buffer-string)))
+              (goto-char (point-min))
+              (should (search-forward "View full stdout" nil t))
+              (cl-letf (((symbol-function 'pop-to-buffer)
+                         (lambda (target &rest _) (setq inspected target))))
+                (let ((vui-render-delay nil)) (should (vui-activate (match-beginning 0))))))
+            (with-current-buffer notes
+              (should (equal (buffer-string) "Unsaved personal notes"))
+              (should (eq major-mode 'text-mode))
+              (should (buffer-modified-p))
+              (should buffer-read-only))
+            (should (buffer-live-p inspected))
+            (should-not (eq inspected notes))
+            (with-current-buffer inspected
+              (should (string-search "END-OF-RETAINED-OUTPUT" (buffer-string)))))
+        (when (buffer-live-p inspected)
+          (with-current-buffer inspected (set-buffer-modified-p nil))
+          (kill-buffer inspected))
+        (when (buffer-live-p notes)
+          (with-current-buffer notes (set-buffer-modified-p nil))
+          (kill-buffer notes))
+        (when (buffer-live-p buffer) (kill-buffer buffer))
+        (delete-directory benedict-artifacts-directory t)))))
+
+(ert-deftest benedict-chat-process-summaries-exclude-private-details ()
+  "Process summaries never echo command, output, or malformed result details."
+  (dolist (case '((process-start . "(:job-id \"PRIVATE-COMMAND\" :status running)")
+                  (process-wait . "(:job-id \"job-123\" :status \"PRIVATE-COMMAND\")")
+                  (process-inspect . "PRIVATE-COMMAND in an error")))
+    (benedict-test-with-clean-registries
+      (let ((session (benedict-test-session nil)) buffer)
+        (unwind-protect
+            (progn
+              (benedict-session-append
+               session (benedict-entry-create
+                        :role 'tool-result
+                        :content (benedict-block-tool-result "call" (car case) (cdr case))))
+              (setq buffer (benedict-chat-for-session session))
+              (should-not (string-search "PRIVATE-COMMAND" (benedict-chat-test--text buffer))))
+          (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
 (provide 'benedict-chat-test)
 ;;; benedict-chat-test.el ends here

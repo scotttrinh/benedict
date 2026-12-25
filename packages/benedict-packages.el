@@ -104,7 +104,7 @@
              "ui/benedict-chat-render.el" "ui/benedict-chat.el"
              "ui/benedict-ui.el")
      :requires ((emacs "31.1") (benedict "0.1.0")
-                (benedict-approvals "0.1.0")
+                (benedict-approvals "0.1.0") (benedict-artifacts "0.1.0")
                 (benedict-models "0.1.0")
                 (benedict-project "0.1.0") (benedict-retry "0.1.0")
                 (benedict-skills "0.1.0")
