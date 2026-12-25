@@ -280,7 +280,8 @@ On an error or quit, retire STORE because publication may be uncertain."
 
 (defun benedict-store-append (store entry)
   "Publish ENTRY to STORE and return ENTRY, mutating STORE's cursor.
-A repeated notification of the same entry object is ignored.  Signal
+A repeated notification of the same entry object is ignored.  The metadata key
+`:benedict-store-compaction' is reserved for summary headers.  Signal
 `benedict-store-error' on invalid entries or an unwritable store."
   (benedict-store--with-write
    store
@@ -293,6 +294,9 @@ A repeated notification of the same entry object is ignored.  Signal
                       (> (or (benedict-entry-id-counter id) 0) 0)
                       (numberp (benedict-entry-timestamp entry))
                       (memq (benedict-entry-role entry) benedict-entry-roles)
+                      (proper-list-p (benedict-entry-meta entry))
+                      (cl-evenp (length (benedict-entry-meta entry)))
+                      (not (benedict-entry-meta-member entry :benedict-store-compaction))
                       (equal (benedict-entry-parent entry) (benedict-store-last-id store)))
            (signal 'benedict-store-error (list "Entry does not extend this page" id)))
          (benedict-store--write-event
@@ -306,9 +310,11 @@ A repeated notification of the same entry object is ignored.  Signal
   "Return a new 128-bit lowercase hexadecimal page name."
   (mapconcat (lambda (_) (format "%02x" (random 256))) (number-sequence 1 16) ""))
 
-(defun benedict-store--fresh-page (store kind head &optional link-state)
+(defun benedict-store--fresh-page (store kind head &optional link-state entry-function)
   "Publish a successor for STORE with KIND and HEAD; return its cursor.
-LINK-STATE tracks uncertain publication.  The caller owns STORE's writer state."
+LINK-STATE tracks uncertain publication.  ENTRY-FUNCTION, when non-nil,
+receives the chosen page and returns the entry form for the header.
+The caller owns STORE's writer state."
   (let ((transcript (benedict-store-transcript store))
         (attempts 0) cursor)
     (while (and (not cursor) (< attempts 128))
@@ -323,15 +329,98 @@ LINK-STATE tracks uncertain publication.  The caller owns STORE's writer state."
           (condition-case nil
               (setq cursor
                     (benedict-store--publish
-                     file (list :format benedict-store-page-format-version
-                                :session-id (benedict-store-session-id store)
-                                :page page :n 0 :kind kind
-                                :base (benedict-store-cursor store) :head head)
+                     file (append (list :format benedict-store-page-format-version
+                                        :session-id (benedict-store-session-id store)
+                                        :page page :n 0 :kind kind
+                                        :base (benedict-store-cursor store) :head head)
+                                  (when entry-function
+                                    (list :entry (funcall entry-function page))))
                      page 0 link-state))
             (benedict-store-page-collision nil)))))
     (unless cursor
       (signal 'benedict-store-error (list "Could not reserve a fresh page")))
     cursor))
+
+(defun benedict-store--summary-parent (transcript metadata)
+  "Validate METADATA against TRANSCRIPT's current path and return its parent.
+Signal `benedict-store-error' for an invalid range or reconstruction IDs."
+  (unless (benedict-store--record-keys-p
+           metadata '(:source-head :replaced-ids :suffix-ids :note-ids))
+    (signal 'benedict-store-error (list "Invalid summary metadata" metadata)))
+  (let* ((source (plist-get metadata :source-head))
+         (replaced (plist-get metadata :replaced-ids))
+         (suffix (plist-get metadata :suffix-ids))
+         (notes (plist-get metadata :note-ids))
+         (path (benedict-transcript-path transcript))
+         (ids (mapcar #'benedict-entry-id path))
+         (start (and (consp replaced) (member (car replaced) ids))))
+    (unless (and (equal source (benedict-transcript-head transcript))
+                 (proper-list-p replaced) (proper-list-p suffix) (proper-list-p notes)
+                 start (equal start (append replaced suffix)))
+      (signal 'benedict-store-error (list "Invalid summary range" metadata)))
+    (let ((remaining replaced))
+      (dolist (id notes)
+        (setq remaining (member id remaining))
+        (let ((entry (benedict-transcript-entry transcript id)))
+          (unless (and remaining entry (benedict-entry-note-p entry)
+                       (benedict-entry-context-p entry))
+            (signal 'benedict-store-error (list "Invalid summary note" id))))
+        (setq remaining (cdr remaining))))
+    (benedict-entry-parent (benedict-transcript-entry transcript (car replaced)))))
+
+(defun benedict-store-publish-summary (store source-cursor source-head replaced-ids suffix-ids note-ids summary)
+  "Mutate STORE and its transcript by atomically publishing SUMMARY; return it.
+Mutation occurs only after publication.  SOURCE-CURSOR and SOURCE-HEAD must
+match the current writer and transcript.  REPLACED-IDS is a
+nonempty contiguous range on that path; SUFFIX-IDS is the complete remaining
+suffix.  NOTE-IDS lists applicable context notes from the range, in order.
+SUMMARY is an unassigned entry; its metadata must not already contain
+`:benedict-store-compaction'.  Its content and metadata trees are copied,
+but their strings and other non-cons objects are shared.  The returned entry
+records the source head and all three ID lists under that reserved key.
+Signal `benedict-store-error' for a stale source, invalid candidate, or an
+unwritable store.  On uncertain publication the writer is retired; reload."
+  (unless (and (proper-list-p replaced-ids) (proper-list-p suffix-ids)
+               (proper-list-p note-ids))
+    (signal 'benedict-store-error (list "Invalid summary IDs")))
+  (let* ((transcript (benedict-store-transcript store))
+         (metadata (list :source-head source-head :replaced-ids (copy-sequence replaced-ids)
+                         :suffix-ids (copy-sequence suffix-ids) :note-ids (copy-sequence note-ids))))
+    (unless (and (eq (benedict-store-state store) 'active)
+                 (equal source-cursor (benedict-store-cursor store))
+                 (equal source-head (benedict-store-last-id store))
+                 (equal source-head (benedict-transcript-head transcript))
+                 (benedict-entry-p summary) (null (benedict-entry-id summary))
+                 (null (benedict-entry-parent summary))
+                 (numberp (benedict-entry-timestamp summary))
+                 (memq (benedict-entry-role summary) benedict-entry-roles)
+                 (proper-list-p (benedict-entry-meta summary))
+                 (cl-evenp (length (benedict-entry-meta summary)))
+                 (not (benedict-entry-meta-member summary :benedict-store-compaction)))
+      (signal 'benedict-store-error (list "Stale source or invalid summary")))
+    (let ((parent (benedict-store--summary-parent transcript metadata)) entry)
+      (benedict-store--with-write
+       store
+       (lambda ()
+         (let ((cursor
+                (benedict-store--fresh-page
+                 store 'summary parent nil
+                 (lambda (page)
+                   (setq entry
+                         (benedict-entry-with
+                          summary :id (benedict-entry-mint-id
+                                       (benedict-store-session-id store) 1 page)
+                          :parent parent
+                          :meta (plist-put (copy-tree (benedict-entry-meta summary))
+                                           :benedict-store-compaction metadata)))
+                   (benedict-store-entry->form entry)))))
+           (benedict-transcript-set-namespace transcript (car cursor))
+           (benedict-transcript-insert transcript entry)
+           (setf (benedict-transcript-head transcript) (benedict-entry-id entry)
+                 (benedict-store-cursor store) cursor
+                 (benedict-store-last-id store) (benedict-entry-id entry)
+                 (benedict-store-last-entry store) entry))))
+      entry)))
 
 (defun benedict-store-set-head (store id)
   "Publish a fork moving STORE's head to ID, and return ID.
@@ -458,7 +547,10 @@ invalid links, cycles, unsupported events, or malformed headers."
         (if (zerop ordinal)
             (progn
               (unless (and (benedict-store--record-keys-p
-                            record '(:format :session-id :page :n :kind :base :head))
+                            record (if (and (proper-list-p record)
+                                            (eq (plist-get record :kind) 'summary))
+                                       '(:format :session-id :page :n :kind :base :head :entry)
+                                     '(:format :session-id :page :n :kind :base :head)))
                            (eql (plist-get record :format) benedict-store-page-format-version)
                            (equal (plist-get record :session-id) session-id)
                            (equal (plist-get record :page) page)
@@ -467,7 +559,7 @@ invalid links, cycles, unsupported events, or malformed headers."
                                (and (eq (plist-get record :kind) 'root)
                                     (null (plist-get record :base))
                                     (null (plist-get record :head)))
-                             (and (memq (plist-get record :kind) '(fork resume))
+                             (and (memq (plist-get record :kind) '(fork resume summary))
                                   (benedict-store--valid-cursor-p (plist-get record :base)))))
                 (signal 'benedict-store-format-error (list "Invalid page header" path)))
               (setq previous (plist-get record :base)))
@@ -481,6 +573,30 @@ invalid links, cycles, unsupported events, or malformed headers."
         (push (cons cursor record) positions)
         (setq cursor previous)))
     positions))
+
+(defun benedict-store--replay-entry (transcript form session-id page at &optional summary)
+  "Validate and insert FORM at AT into TRANSCRIPT for SESSION-ID and PAGE.
+SUMMARY is non-nil only for an ordinal-zero summary header."
+  (unless (benedict-store--record-keys-p
+           form '(:id :parent :role :timestamp :content :meta))
+    (signal 'benedict-store-error (list "Invalid entry" at)))
+  (let ((id (plist-get form :id)))
+    (unless (and (numberp (plist-get form :timestamp))
+                 (equal (benedict-entry-id-session id) session-id)
+                 (equal (benedict-entry-id-namespace id) page)
+                 (> (or (benedict-entry-id-counter id) 0) 0)
+                 (proper-list-p (plist-get form :meta))
+                 (cl-evenp (length (plist-get form :meta)))
+                 (or summary (not (plist-member (plist-get form :meta)
+                                               :benedict-store-compaction)))
+                 (equal (plist-get form :parent) (benedict-transcript-head transcript)))
+      (signal 'benedict-store-error (list "Invalid entry" at)))
+    (condition-case err
+        (let ((entry (benedict-store-form->entry form)))
+          (benedict-transcript-insert transcript entry)
+          (setf (benedict-transcript-head transcript) id))
+      ((benedict-entry-error benedict-transcript-error)
+       (signal 'benedict-store-error (list "Invalid entry" at err))))))
 
 (defun benedict-store--replay (directory session-id cursor)
   "Replay CURSOR in DIRECTORY for SESSION-ID and return its transcript.
@@ -500,25 +616,24 @@ Signal `benedict-store-error' for malformed entries or impossible moves."
                  (when (or (equal head (benedict-transcript-head transcript))
                            (and head (not (benedict-transcript-entry transcript head))))
                    (signal 'benedict-store-error (list "Invalid fork head" at head)))
-                 (benedict-transcript-fork transcript head))))
-          (let ((form (plist-get record :entry)))
-            (unless (benedict-store--record-keys-p
-                     form '(:id :parent :role :timestamp :content :meta))
-              (signal 'benedict-store-error (list "Invalid entry" at)))
-            (let ((id (plist-get form :id)))
-              (unless (and (numberp (plist-get form :timestamp))
-                           (equal (benedict-entry-id-session id) session-id)
-                           (equal (benedict-entry-id-namespace id) page)
-                           (> (or (benedict-entry-id-counter id) 0) 0)
-                           (equal (plist-get form :parent)
-                                  (benedict-transcript-head transcript)))
-                (signal 'benedict-store-error (list "Invalid entry" at)))
-              (condition-case err
-                  (let ((entry (benedict-store-form->entry form)))
-                    (benedict-transcript-insert transcript entry)
-                    (setf (benedict-transcript-head transcript) id))
-                ((benedict-entry-error benedict-transcript-error)
-                 (signal 'benedict-store-error (list "Invalid entry" at err)))))))))
+                 (benedict-transcript-fork transcript head)))
+              ('summary
+               (let* ((form (plist-get record :entry))
+                      (_ (unless (and (benedict-store--record-keys-p
+                                       form '(:id :parent :role :timestamp :content :meta))
+                                      (proper-list-p (plist-get form :meta))
+                                      (cl-evenp (length (plist-get form :meta))))
+                           (signal 'benedict-store-error (list "Invalid summary entry" at))))
+                      (metadata (plist-get (plist-get form :meta) :benedict-store-compaction))
+                      (parent (benedict-store--summary-parent transcript metadata)))
+                 (unless (and (equal parent (plist-get record :head))
+                              (equal parent (plist-get form :parent))
+                              (eql (benedict-entry-id-counter (plist-get form :id)) 1))
+                   (signal 'benedict-store-error (list "Invalid summary header" at)))
+                 (benedict-transcript-fork transcript parent)
+                 (benedict-store--replay-entry transcript form session-id page at t))))
+          (benedict-store--replay-entry transcript (plist-get record :entry)
+                                        session-id page at))))
     transcript))
 
 (defun benedict-store--page-tips (directory session-id page-dir)

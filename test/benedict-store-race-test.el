@@ -286,5 +286,71 @@
                                    (unless published (benedict-entry-id base))))))
               (benedict-store-race-test--stop worker))))))))
 
+(ert-deftest benedict-store-race-killed-during-summary-publication ()
+  "A crash publishes either the old head or a complete summary, never a rewind."
+  (dolist (case '(("summary-before-link" nil t)
+                  ("summary-after-link" t t)
+                  ("summary-before-ack" t nil)))
+    (pcase-let ((`(,mode ,published ,staged) case))
+      (benedict-test-with-store-dir directory
+        (let* ((source (benedict-store-open "race" :directory directory))
+               (base (benedict-store-race-test--append source "base"))
+               (page-dir (benedict-store-file source)))
+          (benedict-store-close source)
+          (let ((worker (benedict-store-race-test--start directory mode "summary")))
+            (unwind-protect
+                (progn
+                  (should (eq (benedict-store-race-test--receive worker) 'ready))
+                  (benedict-store-race-test--release worker)
+                  (should (equal (benedict-store-race-test--receive worker) '(barrier nil)))
+                  (should (eq (not (null (directory-files
+                                          page-dir nil "\\`\\.benedict-stage-"))) staged))
+                  (benedict-store-race-test--stop worker)
+                  (let* ((tips (benedict-store-snapshot-tips
+                                (benedict-store-snapshot "race" :directory directory)))
+                         (loaded (benedict-store-load "race" :directory directory))
+                         (head (benedict-transcript-entry loaded (benedict-transcript-head loaded))))
+                    (should (= 1 (length tips)))
+                    (should (benedict-transcript-entry loaded (benedict-entry-id base)))
+                    (should (equal (benedict-entry-text head) (if published "summary" "base")))
+                    (when published
+                      (should-not (benedict-entry-parent head))
+                      (should (equal (plist-get (benedict-entry-meta-get
+                                                 head :benedict-store-compaction)
+                                                :source-head)
+                                     (benedict-entry-id base))))))
+              (benedict-store-race-test--stop worker))))))))
+
+(ert-deftest benedict-store-race-uncertain-summary-retires-writer ()
+  "A publication error retires the writer, whether or not the link succeeded."
+  (dolist (case '((before-link nil) (after-link t) (before-ack t)))
+    (pcase-let ((`(,mode ,published) case))
+      (benedict-test-with-store-dir directory
+        (let* ((store (benedict-store-open "race" :directory directory))
+               (base (benedict-store-race-test--append store "base"))
+               (head (benedict-entry-id base))
+               (cursor (copy-tree (benedict-store-cursor store)))
+               (summary (benedict-entry-create :role 'note :content "summary"))
+               (real-link (symbol-function 'add-name-to-file))
+               (real-publish (symbol-function 'benedict-store--publish)))
+          (cl-letf (((symbol-function 'add-name-to-file)
+                     (lambda (&rest args)
+                       (when (eq mode 'before-link) (signal 'file-error '("injected")))
+                       (prog1 (apply real-link args)
+                         (when (eq mode 'after-link) (signal 'file-error '("injected"))))))
+                    ((symbol-function 'benedict-store--publish)
+                     (lambda (&rest args)
+                       (prog1 (apply real-publish args)
+                         (when (eq mode 'before-ack) (signal 'file-error '("injected")))))))
+            (should-error (benedict-store-publish-summary store cursor head (list head) nil nil summary)
+                          :type 'file-error))
+          (should (eq (benedict-store-state store) 'failed))
+          (should (equal (benedict-transcript-head (benedict-store-transcript store)) head))
+          (should-error (benedict-store-publish-summary store cursor head (list head) nil nil summary)
+                        :type 'benedict-store-error)
+          (let* ((loaded (benedict-store-load "race" :directory directory))
+                 (active (benedict-transcript-entry loaded (benedict-transcript-head loaded))))
+            (should (equal (benedict-entry-text active) (if published "summary" "base")))))))))
+
 (provide 'benedict-store-race-test)
 ;;; benedict-store-race-test.el ends here

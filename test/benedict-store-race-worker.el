@@ -47,8 +47,11 @@
    (t
     (let* ((store (benedict-store-continue tip))
            (fork (string-prefix-p "fork-" mode))
-           (barrier (if fork (substring mode 5) mode))
-           (entry (unless fork
+           (summary (string-prefix-p "summary-" mode))
+           (barrier (cond (fork (substring mode 5))
+                          (summary (substring mode 8))
+                          (t mode)))
+           (entry (unless (or fork summary)
                     (benedict-transcript-append
                      (benedict-store-transcript store)
                      (benedict-entry-create :role 'user :content "uncertain"))))
@@ -69,7 +72,13 @@
                    (prog1 (apply real-publish args)
                      (when (equal barrier "before-ack")
                        (benedict-store-race-worker--signal (list 'barrier id)))))))
-        (if fork (benedict-store-set-head store nil)
-          (benedict-store-append store entry)))))))
+        (cond
+         (fork (benedict-store-set-head store nil))
+         (summary
+          (benedict-store-publish-summary
+           store (copy-tree (benedict-store-cursor store)) (benedict-store-last-id store)
+           (list (benedict-store-last-id store)) nil nil
+           (benedict-entry-create :role 'note :content "summary" :meta '(:context t))))
+         (t (benedict-store-append store entry))))))))
 
 ;;; benedict-store-race-worker.el ends here
