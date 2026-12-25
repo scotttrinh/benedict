@@ -196,6 +196,20 @@ Signal `benedict-project-error' for a missing session root or out-of-root PATH."
     (benedict-session-put session benedict-project--instructions-key state)
     records))
 
+(defun benedict-project-record-access (session path)
+  "Update SESSION's instruction scope for a structured access to PATH.
+
+If project instructions are not attached, leave SESSION unchanged.  An access
+outside the captured root selects only the root scope, never outside rules.
+PATH may be a file or the requested directory of a search.  Signal
+`benedict-project-error' if the captured project root is unavailable."
+  (when (benedict-session-get session benedict-project--instructions-key)
+    (let ((root (or (benedict-session-get session :benedict-project-root)
+                    (signal 'benedict-project-error
+                            (list "Session has no captured project root")))))
+      (benedict-project-refresh-instructions
+       session (if (benedict-project--path-in-root-p path root) path root)))))
+
 (defun benedict-project-active-instructions (session &optional path)
   "Return active instruction records for SESSION, refreshing when PATH is given.
 

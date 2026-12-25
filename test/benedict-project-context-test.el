@@ -8,6 +8,11 @@
 
 (require 'test-helper)
 (require 'flymake)
+(require 'benedict-files)
+
+(defconst benedict-project-context-test--file-tools
+  (mapcar #'benedict-tool-get '(read-file search))
+  "Production file tools captured before registry isolation.")
 
 (defun benedict-project-context-test--write (path text)
   "Write TEXT to PATH, creating its parent directory."
@@ -46,6 +51,73 @@
     (should (integerp (plist-get meta :revision)))
     (should (= (plist-get meta :bytes) (string-bytes text)))
     (should (equal (plist-get meta :identity) (secure-hash 'sha256 text)))))
+
+(ert-deftest benedict-project-model-file-access-selects-next-request-scope ()
+  "Real read and search calls select canonical rules, not matching siblings."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (benedict-project-context-test--with-project outside
+        (dolist (entry '(("AGENTS.md" "root rule")
+                         ("src/AGENTS.md" "src rule")
+                         ("src/lib/AGENTS.md" "lib rule")
+                         ("docs/AGENTS.md" "docs rule")
+                         ("src/lib/code.el" "needle")
+                         ("docs/code.el" "needle")))
+          (benedict-project-context-test--write
+           (expand-file-name (car entry) root) (cadr entry)))
+        (benedict-project-context-test--write
+         (expand-file-name "AGENTS.md" outside) "outside rule")
+        (benedict-project-context-test--write
+         (expand-file-name "secret.el" outside) "needle")
+        (make-symbolic-link (expand-file-name "src/lib" root)
+                            (expand-file-name "alias" root))
+        (make-symbolic-link outside (expand-file-name "escape" root))
+        (make-directory (expand-file-name "linked" root))
+        (make-symbolic-link (expand-file-name "AGENTS.md" outside)
+                            (expand-file-name "linked/AGENTS.md" root))
+        (benedict-project-context-test--write
+         (expand-file-name "linked/file.el" root) "needle")
+        (let* ((cases `((read-file "alias/code.el" ("root rule" "src rule" "lib rule"))
+                        (read-file "docs/code.el" ("root rule" "docs rule"))
+                        (search "." ("root rule"))
+                        (search "src" ("root rule" "src rule"))
+                        (search "alias/code.el" ("root rule" "src rule" "lib rule"))
+                        (read-file "linked/file.el" ("root rule"))
+                        (read-file "escape/secret.el" ("root rule"))))
+               (turns (append
+                       (mapcar (lambda (case)
+                                 (list (list :tool-call (car case)
+                                             (append (list :path (expand-file-name
+                                                                  (cadr case) root))
+                                                     (when (eq (car case) 'search)
+                                                       (list :pattern "needle"))))))
+                               cases)
+                       '(((:text "done")))))
+               (script (benedict-provider-fake-script turns))
+               (session (benedict-session-create
+                         :model (benedict-provider-fake-model script)
+                         :tools benedict-project-context-test--file-tools)))
+          (benedict-session-put session :benedict-project-root root)
+          (benedict-project-attach-instructions session root)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "inspect files")
+            (benedict-test-drain))
+          (should-not (benedict-session-last-error session))
+          (let ((requests (benedict-provider-fake-requests script)))
+            (should (= (length requests) (1+ (length cases))))
+            (cl-loop for case in cases for request in (cdr requests) do
+                     (let* ((texts (benedict-project-context-test--instruction-texts
+                                    request))
+                            (result-entry (car (last (seq-filter
+                                                     #'benedict-entry-tool-result-p
+                                                     (plist-get request :entries)))))
+                            (result (car (benedict-entry-tool-results result-entry))))
+                       (should result)
+                       (should-not (plist-get result :error-p))
+                       (should (string-match-p "needle" (plist-get result :content)))
+                       (should (= (length texts) (length (caddr case))))
+                       (cl-loop for text in texts for rule in (caddr case) do
+                                (should (string-suffix-p (concat "\n\n" rule) text)))))))))))
 
 (ert-deftest benedict-project-instructions-follow-path-precedence ()
   "Only root and ancestor instructions apply, ordered least to most specific."

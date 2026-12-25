@@ -2,7 +2,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-project "0.1.0"))
 ;; Keywords: tools, files, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -14,6 +14,7 @@
 (require 'subr-x)
 (require 'benedict)
 (require 'benedict-tool)
+(require 'benedict-project)
 
 (define-error 'benedict-files-error "Benedict file error" 'benedict-error)
 (define-error 'benedict-files-stale "Benedict file content is stale" 'benedict-files-error)
@@ -492,10 +493,19 @@ line, and total text.  Signal benedict-files-error for invalid input or
     (error (benedict-tool-result-error (error-message-string error)
                                        (list :condition (car error))))))
 
+(defun benedict-files--access-result (thunk)
+  "Call THUNK and register its successful structured access with the session."
+  (benedict-files--tool-result
+   (lambda ()
+     (let ((result (funcall thunk)))
+       (benedict-project-record-access benedict-current-session
+                                       (plist-get result :path))
+       result))))
+
 (benedict-deftool read-file :label "Read file"
   :description "Read an absolute path/range. Returns source-text and exact disk-byte identities, unsaved-buffer status, and truncation."
   :parameters '((path :type string :required t) (start_line :type integer) (end_line :type integer) (max_characters :type integer))
-  :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-read (benedict-tool-arg i :path) :start-line (benedict-tool-arg i :start_line) :end-line (benedict-tool-arg i :end_line) :max-characters (or (benedict-tool-arg i :max_characters) benedict-files-max-read-characters))))))
+  :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-read (benedict-tool-arg i :path) :start-line (benedict-tool-arg i :start_line) :end-line (benedict-tool-arg i :end_line) :max-characters (or (benedict-tool-arg i :max_characters) benedict-files-max-read-characters))))))
 (benedict-deftool write-file :label "Write file"
   :description "Replace a file preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers. If the identity is stale, read the file again and reconsider the change before retrying."
   :parameters '((path :type string :required t) (content :type string :required t) (expected_identity :type string :required t))
@@ -507,7 +517,7 @@ line, and total text.  Signal benedict-files-error for invalid input or
 (benedict-deftool search :label "Search files"
   :description "Fully bounded regexp search of an existing absolute path. Reports truncation reasons and unsaved-buffer matches."
   :parameters '((path :type string :required t) (pattern :type string :required t) (max_results :type integer) (max_file_size :type integer) (max_files :type integer) (max_match_characters :type integer) (max_output_characters :type integer))
-  :sync t :handler (lambda (i) (benedict-files--tool-result (lambda () (benedict-files-search (benedict-tool-arg i :path) (benedict-tool-arg i :pattern) :max-results (or (benedict-tool-arg i :max_results) benedict-files-max-search-results) :max-file-size (or (benedict-tool-arg i :max_file_size) benedict-files-max-search-file-size) :max-files (or (benedict-tool-arg i :max_files) benedict-files-max-search-files) :max-match-characters (or (benedict-tool-arg i :max_match_characters) benedict-files-max-search-match-characters) :max-output-characters (or (benedict-tool-arg i :max_output_characters) benedict-files-max-search-output-characters))))))
+  :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-search (benedict-tool-arg i :path) (benedict-tool-arg i :pattern) :max-results (or (benedict-tool-arg i :max_results) benedict-files-max-search-results) :max-file-size (or (benedict-tool-arg i :max_file_size) benedict-files-max-search-file-size) :max-files (or (benedict-tool-arg i :max_files) benedict-files-max-search-files) :max-match-characters (or (benedict-tool-arg i :max_match_characters) benedict-files-max-search-match-characters) :max-output-characters (or (benedict-tool-arg i :max_output_characters) benedict-files-max-search-output-characters))))))
 
 (provide 'benedict-files)
 ;;; benedict-files.el ends here
