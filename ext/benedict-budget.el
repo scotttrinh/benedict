@@ -15,7 +15,81 @@
 (require 'cl-lib)
 (require 'benedict-core)
 
-(define-error 'benedict-budget-exhausted "Benedict tool turn budget exhausted" 'benedict-error)
+(define-error 'benedict-budget-exhausted "Benedict budget exhausted" 'benedict-error)
+(define-error 'benedict-budget-context-exhausted "Benedict context budget exhausted"
+  'benedict-budget-exhausted)
+
+(defcustom benedict-budget-context-fallback-window 32768
+  "Token budget used when the prepared model has no known context window."
+  :type 'integer :group 'benedict)
+
+(defcustom benedict-budget-output-reserve 4096
+  "Tokens reserved for output within the context window.
+This is an accounting reserve, not a provider output limit."
+  :type 'integer :group 'benedict)
+
+(defcustom benedict-budget-soft-ratio 0.7
+  "Fraction of the context window at which to warn, including output reserve."
+  :type 'number :group 'benedict)
+
+(defun benedict-budget-estimate (request)
+  "Estimate canonical REQUEST's context use and return a plist.
+`:input' is one token per UTF-8 byte of a printed representation of the
+system prompt, tool IDs, descriptions and schemas, and entry roles and content,
+plus 32 tokens per tool or entry.  This deliberately excludes executable
+handlers and session state.  `:reserve' is the output allowance, `:window' is
+the selected model's window or `benedict-budget-context-fallback-window', and
+`:unknown' says the fallback was used.  `:total' is input plus reserve.
+The estimate is not a provider token count, particularly for images and
+provider-specific framing.  Signal `benedict-budget-exhausted' for invalid
+settings, or `benedict-tool-unknown' for an unregistered tool ID."
+  (unless (and (integerp benedict-budget-context-fallback-window)
+               (> benedict-budget-context-fallback-window 0)
+               (integerp benedict-budget-output-reserve)
+               (>= benedict-budget-output-reserve 0)
+               (numberp benedict-budget-soft-ratio)
+               (> benedict-budget-soft-ratio 0)
+               (<= benedict-budget-soft-ratio 1))
+    (signal 'benedict-budget-exhausted (list "Invalid context budget settings")))
+  (let* ((model (plist-get request :model))
+         (known (benedict-model-context-window model))
+         (window (if (and (integerp known) (> known 0))
+                     known benedict-budget-context-fallback-window))
+         (tools (benedict-tool-resolve (plist-get request :tools)))
+         (entries (plist-get request :entries))
+         (contents (list (plist-get request :system-prompt)
+                         (mapcar (lambda (tool)
+                                   (list (benedict-tool-id tool)
+                                         (benedict-tool-description tool)
+                                         (benedict-tool-schema tool)))
+                                 tools)
+                         (mapcar (lambda (entry)
+                                   (list (benedict-entry-role entry)
+                                         (benedict-entry-content entry)))
+                                 entries)))
+         (print-length nil)
+         (print-level nil)
+         (print-circle nil)
+         (print-text-properties nil)
+         (print-escape-multibyte nil)
+         (print-escape-newlines t)
+         (input (+ (string-bytes (encode-coding-string (prin1-to-string contents) 'utf-8))
+                   (* 32 (+ (length tools) (length entries))))))
+    (list :input input :reserve benedict-budget-output-reserve
+          :total (+ input benedict-budget-output-reserve)
+          :window window :unknown (not (and (integerp known) (> known 0))))))
+
+(defun benedict-budget-session-estimate (session)
+  "Return SESSION's most recent prepared context estimate, or nil.
+The plist has the fields documented by `benedict-budget-estimate'."
+  (copy-sequence (benedict-session-get session :benedict-budget-estimate)))
+
+(defun benedict-budget--context-description (estimate)
+  "Format ESTIMATE for frontends."
+  (format "Context estimate: %d input + %d output reserve = %d / %d tokens%s"
+          (plist-get estimate :input) (plist-get estimate :reserve)
+          (plist-get estimate :total) (plist-get estimate :window)
+          (if (plist-get estimate :unknown) " (window unknown; fallback)" "")))
 
 (defcustom benedict-budget-tool-turn-limit 20
   "Maximum tool-bearing assistant turns between delivered user submissions.
@@ -26,10 +100,10 @@ submit new user input to continue.  A nil-input retry does not reset it."
 
 (defun benedict-budget-limit ()
   "Return the configured positive tool-turn limit.
-Signal `benedict-error' if `benedict-budget-tool-turn-limit' is invalid."
+Signal `benedict-budget-exhausted' if the configured limit is invalid."
   (unless (and (integerp benedict-budget-tool-turn-limit)
                (> benedict-budget-tool-turn-limit 0))
-    (signal 'benedict-error (list "Tool turn limit must be a positive integer")))
+    (signal 'benedict-budget-exhausted (list "Tool turn limit must be a positive integer")))
   benedict-budget-tool-turn-limit)
 
 (defun benedict-budget-tool-turn-count (session)
@@ -64,23 +138,39 @@ Read the selected transcript branch, including after resume or a head move."
 (defun benedict-budget--prepare (request next _fail)
   "Guard REQUEST before dispatch, passing it to NEXT when within budget.
 Signal `benedict-budget-exhausted' after a visible note when over budget."
-  (let ((session (plist-get request :session)))
-    (if (benedict-budget--exhausted-p session)
-        (let ((reason (benedict-budget--reason)))
-          (benedict-session-note session reason)
-          (signal 'benedict-budget-exhausted (list reason)))
-      (funcall next request)))
+  (let* ((session (plist-get request :session))
+         (estimate (benedict-budget-estimate request))
+         (description (benedict-budget--context-description estimate))
+         (total (plist-get estimate :total))
+         (window (plist-get estimate :window)))
+    (benedict-session-put session :benedict-budget-estimate estimate)
+    (cond
+     ((benedict-budget--exhausted-p session)
+      (let ((reason (benedict-budget--reason)))
+        (benedict-session-note session reason)
+        (signal 'benedict-budget-exhausted (list reason))))
+     ((> total window)
+      (let ((reason (concat description "; context limit reached; start a fresh session or select a larger model")))
+        (benedict-session-note session reason)
+        (signal 'benedict-budget-context-exhausted (list reason))))
+     (t
+      (benedict-session-note
+       session (concat description
+                       (when (>= total (* benedict-budget-soft-ratio window))
+                         "; warning: start a fresh session before reaching the limit")))
+      (funcall next request))))
   nil)
 
 (defun benedict-budget-attach (session)
-  "Mutate SESSION by attaching the tool-turn budget idempotently; return SESSION.
-Signal `benedict-error' for an invalid configured limit.  The policy reads the
-current limit on each check; new user input, not a nil retry, resets the count."
+  "Mutate SESSION by attaching budget policy idempotently; return SESSION.
+Signal `benedict-error' for an invalid configured tool-turn limit.  The policy
+reads current settings on each check.  New user input, not a nil retry, resets
+the tool-turn count.  The terminal preparation hook checks the final request."
   (benedict-budget-limit)
   (benedict-session-add-hook session 'benedict-continue-predicate-functions
                              #'benedict-budget--continue)
-  (benedict-session-add-hook session 'benedict-request-prepare-functions
-                             #'benedict-budget--prepare)
+  (benedict-session-set-terminal-hook session 'benedict-request-prepare-functions
+                                     #'benedict-budget--prepare)
   session)
 
 (provide 'benedict-budget)

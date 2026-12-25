@@ -675,6 +675,27 @@
         (should-not queue))
       (should (= 2 (length (benedict-provider-fake-requests script))))
       (benedict-workspace-close workspace))
+    (let* ((benedict-budget-output-reserve 10)
+           (blocked-script (benedict-provider-fake-script '(((:text "unexpected")))))
+           (small (benedict-provider-fake-model blocked-script :id "installed-small"
+                                               :context-window 100))
+           (blocked (benedict-distro-new-project-session
+                     :directory default-directory :model small :tool-profile 'installed-budget))
+           (session (benedict-workspace-session blocked))
+           (buffer (benedict-chat-for-session session)))
+      (with-current-buffer buffer (benedict-chat-send (make-string 500 ?x)))
+      (let ((steps 0))
+        (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
+        (should-not queue))
+      (should-not (benedict-provider-fake-requests blocked-script))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (should (search-forward "Context estimate:" nil t))
+        (should (search-forward "fresh session" nil t)))
+      (should (eq 'benedict-budget-context-exhausted
+                  (car (benedict-session-last-error session))))
+      (should-not (benedict-retry-pending-p session))
+      (benedict-workspace-close blocked))
     (benedict-installed-artifacts--path 'benedict-budget)))
 
 (defun benedict-installed-artifacts-start ()

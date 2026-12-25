@@ -1,5 +1,39 @@
 #+title: Extending Benedict
 
+* Context and tool budgets
+
+Distro project sessions stop after 20 consecutive tool-bearing assistant turns
+without delivered user input.  A new submission, including delivered steering,
+resets that count; tool results and retries do not.  Submit new input to continue
+a tool-turn stop.  This does not override the context limit.
+
+Before every provider dispatch, after request preparation, the installed budget
+estimates the final prompt, tool names, descriptions and schemas, and retained
+entries.  It counts one estimated token per UTF-8 byte of their printed canonical
+representation, plus 32 per tool or entry.  It reserves 4096 tokens for output,
+warns at 70% of the model window, and stops when the estimate plus reserve
+exceeds that window.  An unknown model window is labeled and uses 32768 tokens.
+The reserve is accounting only, not a provider output cap.  Estimates are not
+provider token counts, especially for images and protocol-specific framing;
+they cannot guarantee a request fits.  Chat displays the estimate; headless
+callers can inspect =benedict-budget-session-estimate= and
+=benedict-session-last-error=.  A local budget stop is not automatically retried.
+Until manual compaction exists, start a fresh session or choose a larger model
+when the context limit is reached.
+
+Change defaults in your Emacs configuration, for example:
+
+#+begin_src emacs-lisp
+(setq benedict-budget-tool-turn-limit 30
+      benedict-budget-context-fallback-window 65536
+      benedict-budget-output-reserve 8192
+      benedict-budget-soft-ratio 0.7)
+#+end_src
+
+These settings apply to subsequent checks, including existing distro sessions.
+Use positive integers for the tool limit and fallback window, a nonnegative
+integer for the reserve, and a ratio greater than zero and at most one.
+
 * Why extend Benedict
 
 Benedict is deliberately tiny.  Its core runs conversations, tools, providers,

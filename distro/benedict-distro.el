@@ -86,8 +86,12 @@ SYSTEM-PROMPT defaults to
 replaces it.  The selected tools determine whether a project-root eval context
 is attached.  The default visibly assembles project/store recovery, retry,
 structured files and introspection, processes, approvals, model controls, Agent
-Skills, and the finite `benedict-budget-tool-turn-limit'.  After a budget stop,
-submit new user input to continue; a nil-input retry does not replenish it.
+Skills, and the finite `benedict-budget-tool-turn-limit'.  After a tool-turn
+stop, submit new user input; a nil-input retry does not replenish it.  The
+context budget also checks each prepared request; start a fresh session or
+select a larger model if it is exhausted.  See `benedict-budget-estimate',
+`benedict-budget-output-reserve', `benedict-budget-context-fallback-window',
+and `benedict-budget-soft-ratio' for the estimate and overrides.
 Signal `benedict-error' when the configured tool-turn limit is invalid."
   (benedict-budget-limit)
   (benedict-retry-http-install)

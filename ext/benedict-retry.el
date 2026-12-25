@@ -170,7 +170,10 @@ Return non-nil when a retry was pending."
 
 (defun benedict-retry--on-run-end (session)
   "Schedule SESSION when its terminal assistant entry satisfies policy."
-  (if (benedict-retry-eligible-p session)
+  (if (and (benedict-retry-eligible-p session)
+           (not (memq 'benedict-budget-exhausted
+                      (get (car-safe (benedict-session-last-error session))
+                           'error-conditions))))
       (let* ((entry (benedict-retry--head-entry session))
              (state (or (gethash session benedict-retry--states)
                         (list :attempt 0)))

@@ -208,5 +208,176 @@
               (when workspace (benedict-workspace-close workspace))
               (delete-directory root t))))))))
 
+(ert-deftest benedict-budget-context-checks-final-prepared-request ()
+  "Late preparation is included before the first provider call."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((benedict-budget-context-fallback-window 500)
+             (benedict-budget-output-reserve 10)
+             (session (benedict-test-session '(((:text "unexpected"))) :tools nil))
+             (script (benedict-provider-fake-script-of (benedict-session-model session))))
+        (setf (benedict-model-context-window (benedict-session-model session)) nil)
+        (benedict-budget-attach session)
+        (benedict-session-add-hook
+         session 'benedict-request-prepare-functions
+         (lambda (request next _fail)
+           (funcall next (plist-put request :system-prompt (make-string 1000 ?x)))
+           nil))
+        (let ((collect (benedict-headless-run session "go")))
+          (benedict-test-drain)
+          (should-not (benedict-provider-fake-requests script))
+          (should (eq 'benedict-budget-context-exhausted
+                      (car (benedict-session-last-error session))))
+          (should (string-match-p "unknown" (funcall collect)))
+          (should (string-match-p "fresh session" (funcall collect)))
+          (should-not (benedict-retry-pending-p session)))
+        (benedict-headless-uninstall)))))
+
+(ert-deftest benedict-budget-context-checks-late-model-rewrite ()
+  "The window comes from the prepared model, not the session's prior model."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((benedict-budget-output-reserve 10)
+             (session (benedict-test-session '(((:text "unexpected"))) :tools nil))
+             (script (benedict-provider-fake-script-of (benedict-session-model session)))
+             (small (benedict-provider-fake-model script :id "late-small" :context-window 100)))
+        (benedict-budget-attach session)
+        (benedict-session-add-hook
+         session 'benedict-request-prepare-functions
+         (lambda (request next _fail)
+           (funcall next (plist-put request :model small)) nil))
+        (benedict-session-submit session (make-string 200 ?x))
+        (benedict-test-drain)
+        (should-not (benedict-provider-fake-requests script))
+        (should (eq 'benedict-budget-context-exhausted
+                    (car (benedict-session-last-error session))))))))
+
+(ert-deftest benedict-budget-context-estimate-components-and-thresholds ()
+  "Prompt, tool schemas and retained entries increase estimates monotonically."
+  (let* ((benedict-budget-output-reserve 10)
+         (model (benedict-provider-fake-model (benedict-provider-fake-script nil)
+                                              :context-window 10000))
+         (tool (benedict-tool-create :id 'budget-schema :description (make-string 100 ?d)
+                                     :parameters '((value :type string :description "schema words"))
+                                     :handler (lambda (_) nil) :sync t))
+         (base (list :model model :system-prompt "" :tools nil :entries nil))
+         (estimate (lambda (request) (plist-get (benedict-budget-estimate request) :input)))
+         (baseline (funcall estimate base)))
+    (should (> (funcall estimate (plist-put (copy-sequence base) :system-prompt "hello")) baseline))
+    (should (> (funcall estimate (plist-put (copy-sequence base) :tools (list tool))) baseline))
+    (let* ((large-capture (make-string 50000 ?h))
+           (other (benedict-tool-create
+                   :id 'budget-schema :description (make-string 100 ?d)
+                   :parameters '((value :type string :description "schema words"))
+                   :handler (lambda (_) large-capture) :sync t)))
+      (should (= (funcall estimate (plist-put (copy-sequence base) :tools (list tool)))
+                 (funcall estimate (plist-put (copy-sequence base) :tools (list other))))))
+    (should (> (funcall estimate (plist-put (copy-sequence base) :entries
+                                           (list (benedict-entry-create :role 'user :content "history"))))
+               baseline))))
+
+(ert-deftest benedict-budget-context-soft-warning-and-print-settings ()
+  "The warning is visible at 70%, and ambient printer limits cannot shrink estimates."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((benedict-budget-output-reserve 10)
+             (session (benedict-test-session '(((:text "ok"))) :tools nil))
+             (model (benedict-session-model session))
+             (request (list :model model :system-prompt (make-string 120 ?p)
+                            :tools nil :entries nil))
+             (normal (benedict-budget-estimate request)))
+        (let ((print-length 1) (print-level 1))
+          (should (equal normal (benedict-budget-estimate request))))
+        (setf (benedict-session-system-prompt session) (make-string 120 ?p)
+              (benedict-model-context-window model) 250)
+        (benedict-budget-attach session)
+        (let ((collect (benedict-headless-run session "go")))
+          (benedict-test-drain)
+          (should (= 1 (length (benedict-provider-fake-requests
+                                (benedict-provider-fake-script-of model)))))
+          (should (string-match-p "Context estimate:.*warning:.*fresh session" (funcall collect)))
+          (should (benedict-budget-session-estimate session)))
+        (benedict-headless-uninstall)))))
+
+(ert-deftest benedict-budget-context-boundaries ()
+  "Warn at the soft boundary and block only above the hard boundary."
+  (dolist (case '((below-soft nil nil) (soft t nil)
+                  (hard t nil) (over-hard nil t)))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((benedict-budget-output-reserve 0)
+               (benedict-budget-soft-ratio 0.7)
+               (session (benedict-test-session '(((:text "ok"))) :tools nil))
+               (model (benedict-session-model session))
+               (script (benedict-provider-fake-script-of model))
+               (entry (benedict-entry-create :role 'user :content "go"))
+               (estimate (benedict-budget-estimate
+                          (list :model model :entries (list entry) :tools nil)))
+               (total (plist-get estimate :total)))
+          (setf (benedict-model-context-window model)
+                (pcase (car case)
+                  ('below-soft (* total 2))
+                  ('soft (* total 2))
+                  ('hard total)
+                  ('over-hard (1- total))))
+          (when (eq (car case) 'soft)
+            (setq benedict-budget-soft-ratio 0.5))
+          (benedict-budget-attach session)
+          (let ((collect (benedict-headless-run session "go")))
+            (benedict-test-drain)
+            (should (eq (nth 1 case) (and (string-match-p "warning:" (funcall collect)) t)))
+            (should (eq (nth 2 case) (null (benedict-provider-fake-requests script)))))
+          (benedict-headless-uninstall))))))
+
+(ert-deftest benedict-budget-context-steering-cannot-bypass-hard-limit ()
+  "Queued steering is checked in the next request even though it resets tool turns."
+  (dolist (method '(steer follow-up))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((benedict-budget-output-reserve 10)
+               (session (benedict-test-session '(((:tool-call budget-context-tool nil))
+                                                ((:text "unexpected"))) :tools nil))
+               (model (benedict-session-model session))
+               (script (benedict-provider-fake-script-of model)))
+          (benedict-deftool budget-context-tool :parameters nil :sync t
+            :handler (lambda (_) (benedict-tool-result :content "ok")))
+          (setf (benedict-model-context-window model) 500
+                (benedict-session-tool-selection session) '(budget-context-tool))
+          (benedict-budget-attach session)
+          (benedict-session-submit session "go")
+          (if (eq method 'steer)
+              (benedict-session-steer session (make-string 1000 ?s))
+            (benedict-session-follow-up session (make-string 1000 ?s)))
+          (benedict-test-drain)
+          (should (= 1 (length (benedict-provider-fake-requests script))))
+          (should (eq 'benedict-budget-context-exhausted
+                      (car (benedict-session-last-error session)))))))))
+
+(ert-deftest benedict-budget-context-switch-and-custom-retry ()
+  "A smaller switched model blocks dispatch and never schedules local retries."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((benedict-budget-output-reserve 10)
+             (benedict-retry-policy-function (lambda (&rest _) 1))
+             (session (benedict-test-session '(((:text "ok")) ((:text "unexpected"))) :tools nil))
+             (large (benedict-session-model session))
+             (script (benedict-provider-fake-script-of large))
+             (small (benedict-provider-fake-model script :id "small-window" :context-window 100)))
+        (benedict-retry-install)
+        (unwind-protect
+            (progn
+              (benedict-budget-attach session)
+              (benedict-session-submit session (make-string 150 ?x))
+              (benedict-test-drain)
+              (should (= 1 (length (benedict-provider-fake-requests script))))
+              (benedict-headless-switch-model session small)
+              (benedict-session-submit session "continue")
+              (benedict-test-drain)
+              (should (= 1 (length (benedict-provider-fake-requests script))))
+              (should (eq 'benedict-budget-context-exhausted
+                          (car (benedict-session-last-error session))))
+              (should-not (benedict-retry-pending-p session)))
+          (benedict-retry-uninstall))))))
+
 (provide 'benedict-budget-test)
 ;;; benedict-budget-test.el ends here
