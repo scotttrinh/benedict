@@ -97,6 +97,168 @@
   (should (eq (lookup-key benedict-chat-mode-map (kbd "C-c C-r"))
               #'benedict-chat-retry)))
 
+(ert-deftest benedict-chat-navigates-completed-stream-and-redraw-safely ()
+  "Follow only safe assistant references, using the captured project root."
+  (let* ((root (make-temp-file "benedict-nav-root-" t))
+         (outside (make-temp-file "benedict-nav-outside-" t))
+         (target (expand-file-name "src/file.el" root))
+         (external (expand-file-name "secret.el" outside))
+         (visited nil))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory target) t)
+          (with-temp-file target (insert "one\ntwo\nthree\n"))
+          (with-temp-file external (insert "outside\n"))
+          (make-symbolic-link external (expand-file-name "link.el" root))
+          (benedict-test-with-clean-registries
+            (benedict-chat-test--installed
+              (benedict-test-with-manual-defer
+                (benedict-chat-test--with-buffer
+                    (benedict-test-session
+                     '(((:type :start)
+                        (:type :block-start :index 0 :block-type text)
+                        (:type :block-delta :index 0 :delta "See src/fi")
+                        (:type :block-delta :index 0 :delta "le.el:2 missing.el:1 ../secret.el:1 link.el:1 /ssh:host:/secret:1 src/file.el:999999999999999999999")
+                        (:type :block-end :index 0)
+                        (:type :done :reason stop))))
+                  (benedict-session-put session :benedict-project-root root)
+                  (with-current-buffer buffer (setq default-directory outside))
+                  (let ((original (symbol-function 'find-file)))
+                    (cl-letf (((symbol-function 'find-file)
+                               (lambda (&rest args) (push (car args) visited)
+                                 (apply original args))))
+                      (benedict-session-submit session "User src/file.el:2")
+                      (benedict-test-drain)
+                      (should-not visited)
+                      (should-not (get-file-buffer target))
+                      (save-window-excursion
+                        (switch-to-buffer buffer)
+                        (dolist (redraw '(nil t))
+                          (when redraw
+                            (benedict-chat-revert)
+                            (should (= (length visited) 1)))
+                          (goto-char (point-min))
+                          (search-forward "See src/file.el:2")
+                          (backward-char 2)
+                          (call-interactively (key-binding (kbd "C-c C-o")))
+                          (should (equal (file-truename buffer-file-name)
+                                         (file-truename target)))
+                          (should (= (line-number-at-pos) 2))
+                          (if redraw
+                              (progn
+                                (should (buffer-modified-p))
+                                (should (save-excursion
+                                          (goto-char (point-min))
+                                          (looking-at "modified one"))))
+                            (goto-char (point-min))
+                            (insert "modified ")
+                            (goto-char (point-min))
+                            (forward-line 2)
+                            (narrow-to-region (point) (point-max)))
+                          (switch-to-buffer buffer))
+                        (dolist (reference '("missing.el:1" "../secret.el:1"
+                                             "link.el:1" "/ssh:host:/secret:1"
+                                             "src/file.el:999999999999999999999"))
+                          (goto-char (point-min))
+                          (search-forward reference)
+                          (backward-char 1)
+                          (should-error (call-interactively (key-binding (kbd "C-c C-o")))
+                                        :type 'user-error))
+                        (goto-char (point-min))
+                        (search-forward "User src/file.el:2")
+                        (backward-char 1)
+                        (should-error (call-interactively (key-binding (kbd "C-c C-o")))
+                                      :type 'user-error)
+                        (should (= (length visited) 2))))))))))
+      (when-let* ((buffer (get-file-buffer target)))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer))
+      (delete-directory root t)
+      (delete-directory outside t))))
+
+(ert-deftest benedict-chat-reference-large-and-absent-lines ()
+  "Large valid lines work; absent lines and bignums signal `user-error'."
+  (let* ((root (make-temp-file "benedict-nav-lines-" t))
+         (target (expand-file-name "large.txt" root))
+         (visits 0))
+    (unwind-protect
+        (progn
+          (with-temp-file target (insert (make-string 1000000 ?\n) "last"))
+          (benedict-test-with-clean-registries
+            (let ((session (benedict-session-create)))
+              (benedict-session-put session :benedict-project-root root)
+              (benedict-session-append
+               session (benedict-entry-create
+                        :role 'assistant
+                        :content (concat "large.txt:1000001 large.txt:1000002 "
+                                         "large.txt:999999999999999999999")))
+              (let ((buffer (benedict-chat-for-session session))
+                    (original (symbol-function 'find-file)))
+                (unwind-protect
+                    (cl-letf (((symbol-function 'find-file)
+                               (lambda (&rest args)
+                                 (cl-incf visits)
+                                 (apply original args))))
+                      (save-window-excursion
+                        (switch-to-buffer buffer)
+                        (goto-char (point-min))
+                        (search-forward "large.txt:1000001")
+                        (backward-char 1)
+                        (call-interactively (key-binding (kbd "C-c C-o")))
+                        (should (= (line-number-at-pos (point) t) 1000001))
+                        (should (looking-at "last"))
+                        (switch-to-buffer buffer)
+                        (goto-char (point-min))
+                        (search-forward "large.txt:1000002")
+                        (backward-char 1)
+                        (should-error (call-interactively (key-binding (kbd "C-c C-o")))
+                                      :type 'user-error)
+                        (switch-to-buffer buffer)
+                        (goto-char (point-min))
+                        (search-forward "large.txt:999999999999999999999")
+                        (backward-char 1)
+                        (should-error (call-interactively (key-binding (kbd "C-c C-o")))
+                                      :type 'user-error)
+                        (should (= visits 2))))
+                  (benedict-chat-detach session)
+                  (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+      (when-let* ((buffer (get-file-buffer target))) (kill-buffer buffer))
+      (delete-directory root t))))
+
+(ert-deftest benedict-chat-reference-target-boundaries ()
+  "Resolve only existing local project files, including safe internal links."
+  (let* ((root (make-temp-file "benedict-nav-table-" t))
+         (outside (make-temp-file "benedict-nav-other-" t))
+         (file (expand-file-name "nested/file.el" root)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory file) t)
+          (with-temp-file file (insert "data"))
+          (with-temp-file (expand-file-name "file.el" outside) (insert "secret"))
+          (make-symbolic-link file (expand-file-name "inside.el" root))
+          (make-symbolic-link outside (expand-file-name "escape" root))
+          (dolist (case `(("nested/file.el" . t) ("./nested/file.el" . t)
+                          ("inside.el" . t) ("missing.el" . nil)
+                          ("nested" . nil) ("escape/file.el" . nil)
+                          ("../file.el" . nil) ("nested/../../file.el" . nil)
+                          ("nested/../nested/file.el" . nil)
+                          (,file . nil) ("~/file.el" . nil)
+                          ("/ssh:host:/file.el" . nil)
+                          ("/sudo::/file.el" . nil) ("foo:bar" . nil)))
+            (ert-info ((format "reference %S" (car case)))
+              (should (eq (not (null (benedict-chat--reference-target root (car case))))
+                          (cdr case)))))
+          (cl-letf (((symbol-function 'file-truename)
+                     (lambda (&rest _) (error "Remote name reached file access")))
+                    ((symbol-function 'file-regular-p)
+                     (lambda (&rest _) (error "Remote name reached file access"))))
+            (dolist (case `((,root . "/ssh:host:/file.el")
+                            ("/ssh:host:/root" . "file.el")
+                            (,root . "../file.el")))
+              (should-not (benedict-chat--reference-target (car case) (cdr case))))))
+      (delete-directory root t)
+      (delete-directory outside t))))
+
 ;;;; Exit criterion: streaming renders incrementally
 
 (ert-deftest benedict-chat-streams-a-partial-message-before-it-completes ()

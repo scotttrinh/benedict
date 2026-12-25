@@ -46,6 +46,7 @@
   (locate-file "extending-benedict.org" load-path))
 
 (autoload 'benedict-chat-revert "benedict-chat" nil t)
+(autoload 'benedict-chat-open-reference "benedict-chat" nil t)
 (autoload 'benedict-chat-send "benedict-chat" nil t)
 (autoload 'benedict-chat-abort "benedict-chat" nil t)
 (autoload 'benedict-chat-retry "benedict-chat" nil t)

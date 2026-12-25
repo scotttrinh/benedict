@@ -572,6 +572,45 @@
       (benedict-workspace-close workspace)
       (when (file-exists-p gate) (delete-file gate)))))
 
+(defun benedict-installed-artifacts--navigation (session buffer model root)
+  "Follow a streamed reference in installed SESSION and BUFFER at ROOT using MODEL."
+  (let* ((target (expand-file-name "installed-nav.el" root))
+         (script (benedict-provider-fake-script
+                  '(((:type :start)
+                     (:type :block-start :index 0 :block-type text)
+                     (:type :block-delta :index 0 :delta "See installed-")
+                     (:type :block-delta :index 0 :delta "nav.el:2")
+                     (:type :block-end :index 0)
+                     (:type :done :reason stop)))))
+         (queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk) (setq queue (append queue (list thunk)))))
+         (steps 0))
+    (with-temp-file target (insert "first\nsecond\n"))
+    (setcar (cdr (memq :script (benedict-model-meta model))) script)
+    (with-current-buffer buffer
+      (setq default-directory temporary-file-directory)
+      (benedict-chat-send "Find the file"))
+    (while (and queue (< steps 100))
+      (funcall (pop queue))
+      (cl-incf steps))
+    (should-not queue)
+    (should (eq (benedict-session-state session) 'idle))
+    (should-not (get-file-buffer target))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buffer)
+          (dolist (redraw '(nil t))
+            (when redraw (benedict-chat-revert))
+            (goto-char (point-min))
+            (should (search-forward "installed-nav.el:2" nil t))
+            (backward-char 1)
+            (call-interactively (key-binding (kbd "C-c C-o")))
+            (should (file-equal-p buffer-file-name target))
+            (should (= (line-number-at-pos) 2))
+            (switch-to-buffer buffer)))
+      (when-let ((visited (get-file-buffer target))) (kill-buffer visited)))))
+
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
   (let* ((model (benedict-installed-artifacts--select-model))
@@ -594,6 +633,7 @@
       (should (equal prompt (plist-get (car (benedict-provider-fake-requests
                                             (benedict-provider-fake-script-of model)))
                                       :system-prompt))))
+    (benedict-installed-artifacts--navigation session buffer model (benedict-workspace-root workspace))
     (benedict-installed-artifacts--profile-cases model nil)
     (benedict-installed-artifacts--failed-process model)
     (should-not (benedict-session-get session :benedict-eval-context))

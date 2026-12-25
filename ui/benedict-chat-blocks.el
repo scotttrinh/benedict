@@ -59,8 +59,9 @@
 
 ;;;; Text
 
-(defun benedict-chat-text-vnode (block)
+(defun benedict-chat-text-vnode (block &optional assistant)
   "Return a content vnode for a finished `text' BLOCK.
+Mark ASSISTANT text as eligible for project-reference navigation.
 
 Plain content rather than a component, deliberately: this is the block
 that streams, and only a content node gets `vui-stream-append-to''s
@@ -69,9 +70,11 @@ O(delta) append.
 Fontified as Markdown, so it is for a block that never streamed or has
 finished streaming.  While it is still arriving,
 `benedict-chat-streaming-text-vnode' is the one to use."
-  (benedict-chat-body-text
-   (benedict-chat-truncate (or (benedict-block-get block :text) "")
-                           benedict-chat-max-block-length)))
+  (let ((text (substring-no-properties
+               (benedict-chat-truncate (or (benedict-block-get block :text) "")
+                                       benedict-chat-max-block-length))))
+    (benedict-chat-body-text
+     (if assistant (propertize text 'benedict-chat-assistant-text t) text))))
 
 (defun benedict-chat-streaming-text-vnode (block)
   "Return a content vnode for a `text' BLOCK that has not closed yet.
@@ -253,15 +256,16 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
 
 ;;;; Dispatch
 
-(defun benedict-chat-block-vnode (block &optional status inspect-artifact)
+(defun benedict-chat-block-vnode (block &optional status inspect-artifact assistant)
   "Return the vnode rendering BLOCK, with STATUS for a `tool-call'.
 INSPECT-ARTIFACT, when non-nil, displays a retained artifact by id.
+ASSISTANT marks completed assistant text for project-reference navigation.
 
 The result is a CONTENT vnode for a `text' block and a COMPONENT vnode
 for the rest; `benedict-chat-block-streams-p' is the predicate that tells
 callers which they are holding without re-dispatching on the type."
   (pcase (benedict-block-type block)
-    ('text (benedict-chat-text-vnode block))
+    ('text (benedict-chat-text-vnode block assistant))
     ('image (benedict-chat-image-vnode block))
     ('thinking
      (vui-component 'benedict-chat-thinking-block

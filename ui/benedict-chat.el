@@ -273,13 +273,14 @@ Derived by pairing on the call id rather than read off the block: a
       (special-mode))
     (pop-to-buffer buffer)))
 
-(defun benedict-chat--block-vnode (session block)
-  "Return the vnode for BLOCK, resolving a tool call's status against SESSION."
+(defun benedict-chat--block-vnode (session block &optional assistant)
+  "Return BLOCK's vnode for SESSION; ASSISTANT marks completed assistant text."
   (benedict-chat-block-vnode
    block
    (when (eq (benedict-block-type block) 'tool-call)
      (benedict-chat--tool-status session (benedict-block-get block :id)))
-   (lambda (artifact) (benedict-chat--inspect-artifact session artifact))))
+   (lambda (artifact) (benedict-chat--inspect-artifact session artifact))
+   assistant))
 
 (defun benedict-chat--append-entry (session entry)
   "Append ENTRY of SESSION to the stream complete, as static content.
@@ -291,7 +292,8 @@ opened, so nothing needs finalizing."
                      (benedict-chat-entry-header-vnode session entry))
   (dolist (block (benedict-entry-content entry))
     (vui-stream-append benedict-chat--handle
-                       (benedict-chat--block-vnode session block))))
+                       (benedict-chat--block-vnode
+                        session block (benedict-entry-assistant-p entry)))))
 
 (defun benedict-chat--rebuild (session)
   "Rebuild this buffer's transcript from SESSION's current path.
@@ -413,7 +415,8 @@ plain while streaming, then fontified once when the entry ends."
        (when (>= index 0)
          (when-let* ((block (nth index blocks)))
            (when (benedict-chat-block-streams-p block)
-             (vui-stream-update node (benedict-chat-text-vnode block))))))
+             (vui-stream-update node (benedict-chat-text-vnode
+                                      block (benedict-entry-assistant-p entry)))))))
      table)))
 
 (defun benedict-chat-on-entry-end (session entry)
@@ -554,11 +557,80 @@ Does not detach any session or kill any buffer."
 
 ;;;; Commands
 
+(defun benedict-chat--reference-at-point ()
+  "Return the complete assistant reference at point as (PATH . LINE), or nil."
+  (when (get-text-property (point) 'benedict-chat-assistant-text)
+    (let ((pos (point)) found)
+      (save-excursion
+        (beginning-of-line)
+        (while (and (not found)
+                    (re-search-forward "[^][(){}<>\"'` \t\n\r]+" (line-end-position) t))
+          (when (and (<= (match-beginning 0) pos) (< pos (match-end 0))
+                     (get-text-property (match-beginning 0) 'benedict-chat-assistant-text)
+                     (not (text-property-not-all (match-beginning 0) (match-end 0)
+                                                 'benedict-chat-assistant-text t)))
+            (let ((token (match-string-no-properties 0)))
+              (when (string-match "\\`\\([^:]+\\):\\([0-9]+\\)[.,;!?]*\\'" token)
+                (setq found (cons (match-string 1 token)
+                                  (string-to-number (match-string 2 token)))))))))
+      found)))
+
+(defun benedict-chat--reference-target (root path)
+  "Return the safe canonical file for PATH under ROOT, or nil.
+Do not invoke file-name handlers while resolving symlinks."
+  (when (and (stringp root) (file-name-absolute-p root)
+             (not (file-remote-p root))
+             (not (find-file-name-handler root 'file-exists-p))
+             (stringp path) (not (file-remote-p path))
+             (not (file-name-absolute-p path))
+             (not (string-prefix-p "~" path))
+             (not (string-match-p "[:\0\n\r]" path))
+             (not (member ".." (split-string path "/" t))))
+    (condition-case nil
+        (let ((target
+               (let* ((file-name-handler-alist nil)
+                      (base (file-name-as-directory (file-truename root)))
+                      (file (file-truename (expand-file-name path base))))
+                 (when (and (file-in-directory-p file base)
+                            (file-regular-p file))
+                   file))))
+          (when (and target (not (file-remote-p target))
+                     (not (find-file-name-handler target 'insert-file-contents)))
+            target))
+      (file-error nil))))
+
+;;;###autoload
+(defun benedict-chat-open-reference ()
+  "Visit the existing project-relative assistant path:line at point.
+Use the session's captured project root, not `default-directory'.
+Lines must be positive fixnums and exist in the visited file.  Widen an
+existing narrowed buffer if necessary to reach the absolute line, without
+changing its contents.  Signal `user-error' if the reference or its target
+is unsafe or unavailable, or the line is past the end of the file."
+  (interactive)
+  (let* ((reference (benedict-chat--reference-at-point))
+         (root (and benedict-chat--session
+                    (benedict-session-get benedict-chat--session :benedict-project-root)))
+         (target (and reference (fixnump (cdr reference)) (> (cdr reference) 0)
+                      (benedict-chat--reference-target root (car reference)))))
+    (unless target (user-error "No safe project reference at point"))
+    (find-file target)
+    (let ((position (save-restriction
+                      (widen)
+                      (goto-char (point-min))
+                      (unless (and (zerop (forward-line (1- (cdr reference))))
+                                   (bolp))
+                        (user-error "Project reference line is past end of file"))
+                      (point))))
+      (unless (<= (point-min) position (point-max)) (widen))
+      (goto-char position))))
+
 (defvar benedict-chat-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "C-c C-s") #'benedict-chat-send)
     (define-key map (kbd "C-c C-c") #'benedict-chat-abort)
     (define-key map (kbd "C-c C-r") #'benedict-chat-retry)
+    (define-key map (kbd "C-c C-o") #'benedict-chat-open-reference)
     (define-key map (kbd "C-c C-m") #'benedict-chat-switch-model)
     (define-key map (kbd "C-c C-n") #'benedict-chat-next-sibling)
     (define-key map (kbd "C-c C-p") #'benedict-chat-previous-sibling)
@@ -575,7 +647,9 @@ Does not detach any session or kill any buffer."
 
 The buffer is read-only: input goes through \\[benedict-chat-send], which
 reads in the minibuffer.  Sending during a run is not an error -- the
-kernel queues it as steering -- so one binding covers both cases."
+kernel queues it as steering -- so one binding covers both cases.  Use
+\\[benedict-chat-open-reference] on a completed assistant path:line to visit
+an existing file under the captured project root."
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
   (setq-local benedict-chat--approval-prompts (make-hash-table :test #'equal))
