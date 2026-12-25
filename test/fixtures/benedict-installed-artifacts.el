@@ -699,6 +699,152 @@
       (benedict-workspace-close blocked))
     (benedict-installed-artifacts--path 'benedict-budget)))
 
+(defun benedict-installed-artifacts--compact-setup (turns)
+  "Register the small model and tool profile with scripted TURNS."
+  (let* ((script (benedict-provider-fake-script turns))
+         (model (benedict-provider-fake-model script :id "installed-compact-small"
+                                              :context-window 3300)))
+    (benedict-deftool installed-compact-tool :parameters nil :sync t
+      :handler (lambda (_) (benedict-tool-result :content "compact tool result")))
+    (benedict-workspace-register-tool-profile 'installed-compact
+                                              (lambda () '(installed-compact-tool)))
+    (cons model script)))
+
+(defun benedict-installed-artifacts--branch-record (entries)
+  "Return stable IDs, roles and contents from ENTRIES."
+  (mapcar (lambda (entry)
+            (list (benedict-entry-id entry) (benedict-entry-role entry)
+                  (benedict-entry-content entry)))
+          entries))
+
+(defun benedict-installed-artifacts-compact-start ()
+  "Switch an installed chat to a smaller model and compact its history."
+  (benedict-installed-artifacts--select-model)
+  (let* ((root default-directory)
+         (skill-dir (expand-file-name ".agents/skills/installed-helper" root))
+         (big-script (benedict-provider-fake-script
+                      '(((:text "old response one")) ((:text "old response two"))
+                        ((:tool-call installed-compact-tool nil :id "installed-pair"))
+                        ((:text "recent tool response")))))
+         (big (benedict-provider-fake-model big-script :id "installed-compact-big"
+                                            :context-window 20000))
+         (small-and-script (benedict-installed-artifacts--compact-setup
+                            '(((:text "cancelled summary")) ((:text "FIXTURE SUMMARY")))))
+         (small (car small-and-script))
+         (script (cdr small-and-script))
+         (benedict-budget-output-reserve 100)
+         (benedict-compact-preserve-entries 6)
+         (benedict-installed-artifacts--queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk) (setq benedict-installed-artifacts--queue
+                                (append benedict-installed-artifacts--queue (list thunk))))))
+    (with-temp-file (expand-file-name "AGENTS.md" root) (insert "INSTALLED PROJECT RULE"))
+    (make-directory skill-dir t)
+    (with-temp-file (expand-file-name "SKILL.md" skill-dir)
+      (insert "---\ndescription: installed helper\n---\nINSTALLED SKILL RULE"))
+    (let* ((workspace (benedict-distro-new-project-session
+                       :directory root :model big :tool-profile 'installed-compact
+                       :system-prompt nil))
+           (session (benedict-workspace-session workspace))
+           (buffer (benedict-chat-for-session session)))
+      (benedict-skills-load session "installed-helper")
+      (dolist (prompt (list (make-string 1400 ?a) (make-string 1400 ?b) "use the tool"))
+        (with-current-buffer buffer (benedict-chat-send prompt))
+        (benedict-installed-artifacts--drain))
+      (with-current-buffer buffer
+        (goto-char (point-min))
+        (should (search-forward "Deny" nil t))
+        (button-activate (button-at (match-beginning 0))))
+      (benedict-installed-artifacts--drain)
+      (should (= 4 (length (benedict-provider-fake-requests big-script))))
+      (with-current-buffer buffer (benedict-chat-switch-model small))
+      (should (eq small (benedict-session-model session)))
+      (with-current-buffer buffer (benedict-chat-send "continue after switch"))
+      (benedict-installed-artifacts--drain)
+      (should-not (benedict-provider-fake-requests script))
+      (should (eq 'benedict-budget-context-exhausted
+                  (car (benedict-session-last-error session))))
+      (should (> (plist-get (benedict-budget-session-estimate session) :total) 3300))
+      (should-not (benedict-retry-pending-p session))
+      (with-current-buffer buffer
+        (should (string-search "context limit reached" (buffer-string))))
+      (let* ((head (benedict-session-head session))
+             (old (benedict-installed-artifacts--branch-record (benedict-session-path session)))
+             (pair (seq-filter
+                    (lambda (entry)
+                      (or (seq-some (lambda (block) (equal (plist-get block :id) "installed-pair"))
+                                    (benedict-entry-tool-calls entry))
+                          (seq-some (lambda (block) (equal (plist-get block :id) "installed-pair"))
+                                    (benedict-entry-tool-results entry))))
+                    (benedict-session-path session))))
+        (should (equal '(assistant tool-result) (mapcar #'benedict-entry-role pair)))
+        (with-current-buffer buffer
+          (benedict-chat-compact)
+          (benedict-chat-abort))
+        (benedict-installed-artifacts--drain)
+        (should (equal head (benedict-session-head session)))
+        (should (equal old (benedict-installed-artifacts--branch-record
+                            (benedict-session-path session))))
+        (with-current-buffer buffer (benedict-chat-compact))
+        (benedict-installed-artifacts--drain)
+        (should (= 2 (length (benedict-provider-fake-requests script))))
+        (dolist (request (benedict-provider-fake-requests script))
+          (should-not (plist-get request :tools))
+          (should (<= (plist-get (benedict-budget-estimate request) :total) 3300)))
+        (should-not (equal head (benedict-session-head session)))
+        (with-temp-file (expand-file-name "compact-state" user-emacs-directory)
+          (prin1 (list (benedict-session-id session) head old
+                       (benedict-installed-artifacts--branch-record pair))
+                 (current-buffer))))
+      (benedict-workspace-close workspace))
+    (mapc #'benedict-installed-artifacts--path
+          '(benedict-compact benedict-budget benedict-chat benedict-provider-fake))))
+
+(defun benedict-installed-artifacts-compact-resume ()
+  "Resume the compacted installed chat and inspect its next request and old branch."
+  (benedict-installed-artifacts--select-model)
+  (let* ((small-and-script (benedict-installed-artifacts--compact-setup '(((:text "resumed")))))
+         (small (car small-and-script))
+         (script (cdr small-and-script))
+         (benedict-budget-output-reserve 100)
+         (benedict-installed-artifacts--queue nil)
+         (benedict-core-defer-function
+          (lambda (thunk) (setq benedict-installed-artifacts--queue
+                                (append benedict-installed-artifacts--queue (list thunk)))))
+         (saved (with-temp-buffer
+                  (insert-file-contents (expand-file-name "compact-state" user-emacs-directory))
+                  (read (current-buffer))))
+         (workspace (benedict-chat-resume-project-session (nth 0 saved)))
+         (session (benedict-workspace-session workspace)))
+    (should (eq small (benedict-session-model session)))
+    (should (equal (nth 2 saved)
+                   (benedict-installed-artifacts--branch-record
+                    (benedict-transcript-path (benedict-session-transcript session) (nth 1 saved)))))
+    (with-current-buffer (benedict-chat-buffer-for-session session)
+      (benedict-chat-send "continue after restart"))
+    (benedict-installed-artifacts--drain)
+    (should (= 1 (length (benedict-provider-fake-requests script))))
+    (let* ((request (benedict-provider-fake-last-request script))
+           (entries (plist-get request :entries))
+           (records (benedict-installed-artifacts--branch-record entries))
+           (texts (mapcar #'benedict-entry-text entries)))
+      (should (<= (plist-get (benedict-budget-estimate request) :total) 3300))
+      (should (= 1 (cl-count "FIXTURE SUMMARY" texts :test #'equal)))
+      (should-not (member (make-string 1400 ?a) texts))
+      (should (= 1 (cl-count "recent tool response" texts :test #'equal)))
+      (dolist (rule '("INSTALLED PROJECT RULE" "INSTALLED SKILL RULE"))
+        (with-temp-buffer
+          (insert (mapconcat #'identity texts "\n"))
+          (should (= 1 (how-many (regexp-quote rule) (point-min) (point-max))))))
+      (should (equal (nth 3 saved)
+                     (seq-filter (lambda (record) (member (car record)
+                                                          (mapcar #'car (nth 3 saved))))
+                                 records))))
+    (benedict-session-fork session (nth 1 saved))
+    (should (equal (nth 2 saved)
+                   (benedict-installed-artifacts--branch-record (benedict-session-path session))))
+    (benedict-workspace-close workspace)))
+
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
   (let* ((model (benedict-installed-artifacts--select-model))

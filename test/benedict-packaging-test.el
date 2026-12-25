@@ -131,6 +131,17 @@
      (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-coding-start))
      (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-coding-resume)))))
 
+(ert-deftest benedict-packaging-installed-compaction-survives-restart ()
+  "An installed chat can compact after switching to a smaller model."
+  (benedict-packaging-test--with-installed-distro
+   (lambda (root)
+     (benedict-packaging-test--installed-child
+      root `(progn (setq treesit-extra-load-path ',treesit-extra-load-path)
+                   (benedict-installed-artifacts-compact-start)))
+     (benedict-packaging-test--installed-child
+      root `(progn (setq treesit-extra-load-path ',treesit-extra-load-path)
+                   (benedict-installed-artifacts-compact-resume))))))
+
 (ert-deftest benedict-packaging-installed-distro-uses-explicit-provider ()
   "A fresh installation opens and resumes a project chat with an opted-in provider."
   (benedict-packaging-test--with-installed-distro
