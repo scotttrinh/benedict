@@ -76,6 +76,9 @@
     (copy-file (expand-file-name "test/fixtures/benedict-installed-artifacts.el"
                                  benedict-test-root)
                fixture t)
+    (copy-file (expand-file-name "test/fixtures/benedict-installed-coding.el"
+                                 benedict-test-root)
+               (expand-file-name "benedict-installed-coding.el" root) t)
     (let ((result (benedict-packaging-test--emacs "-l" fixture "--eval" (prin1-to-string form))))
       (benedict-packaging-test--should-succeed result)
       (dolist (line (split-string (cdr result) "\n" t))
@@ -92,8 +95,8 @@
            root `(benedict-installed-artifacts-kernel ,artifact)))
       (delete-directory root t))))
 
-(ert-deftest benedict-packaging-installed-distro-uses-explicit-provider ()
-  "A fresh installation opens and resumes a project chat with an opted-in provider."
+(defun benedict-packaging-test--with-installed-distro (function)
+  "Install artifacts in a disposable root and call FUNCTION with that root."
   (let* ((root (make-temp-file "benedict-installed-distro-" t))
          (vui-source (expand-file-name "vui" root))
          (output (expand-file-name "tarballs" root))
@@ -118,15 +121,28 @@
                           benedict-packages))))
             (benedict-packaging-test--installed-child
              root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
-          (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-http-retry))
-          (benedict-packaging-test--installed-child
-           root `(progn (setq treesit-extra-load-path ',treesit-extra-load-path)
-                        (benedict-installed-artifacts-budget)))
-          (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-start))
-          (benedict-packaging-test--installed-child
-           root `(benedict-installed-artifacts-resume ',treesit-extra-load-path))
-          (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-choice)))
+          (funcall function root))
       (delete-directory root t))))
+
+(ert-deftest benedict-packaging-installed-coding-workflow ()
+  "A clean installed chat fixes, tests, interrupts and resumes without replay."
+  (benedict-packaging-test--with-installed-distro
+   (lambda (root)
+     (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-coding-start))
+     (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-coding-resume)))))
+
+(ert-deftest benedict-packaging-installed-distro-uses-explicit-provider ()
+  "A fresh installation opens and resumes a project chat with an opted-in provider."
+  (benedict-packaging-test--with-installed-distro
+   (lambda (root)
+     (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-http-retry))
+     (benedict-packaging-test--installed-child
+      root `(progn (setq treesit-extra-load-path ',treesit-extra-load-path)
+                   (benedict-installed-artifacts-budget)))
+     (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-start))
+     (benedict-packaging-test--installed-child
+      root `(benedict-installed-artifacts-resume ',treesit-extra-load-path))
+     (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-choice)))))
 
 (defun benedict-packaging-test--artifact-check (spec)
   "Return the form a clean child Emacs evaluates for artifact SPEC."

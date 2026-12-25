@@ -14,6 +14,7 @@
 (require 'ert)
 (require 'package)
 (require 'treesit)
+(load (expand-file-name "benedict-installed-coding.el" (file-name-directory load-file-name)) nil t)
 
 (setq user-emacs-directory (expand-file-name "emacs/" (getenv "HOME"))
       package-user-dir (expand-file-name "elpa/" user-emacs-directory)
