@@ -116,5 +116,26 @@ apparent gap in the transcript, which is the more expensive confusion."
       (should-not (string-empty-p rendered))
       (should-not (string-match-p "unrenderable" rendered)))))
 
+(ert-deftest benedict-headless-without-decision-denies-and-finishes ()
+  "A headless approval without a decision never executes or waits."
+  (benedict-test-with-clean-registries
+    (let ((called nil))
+      (benedict-deftool eval-elisp :parameters '((form :type string)) :sync t
+        :handler (lambda (_) (setq called t)))
+      (benedict-headless-test--installed
+        (benedict-test-with-manual-defer
+          (let ((session (benedict-test-session
+                          '(((:tool-call eval-elisp (:form "(+ 1 2)")))
+                            ((:text "finished"))) :tools '(eval-elisp)))
+                finished)
+            (benedict-approvals-attach session temporary-file-directory)
+            (benedict-headless-run session "go" (lambda (_) (setq finished t)))
+            (benedict-test-drain)
+            (should finished)
+            (should-not called)
+            (should (eq (benedict-session-state session) 'idle))
+            (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
+                        'deny))))))))
+
 (provide 'benedict-headless-test)
 ;;; benedict-headless-test.el ends here

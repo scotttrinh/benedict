@@ -137,6 +137,7 @@ Return t when SESSION had a buffer."
           (dolist (prompt prompts)
             (when (plist-get prompt :active)
               (setf (plist-get prompt :active) nil)
+              (benedict-chat--close-approval-review prompt)
               (funcall (plist-get prompt :respond)
                        (benedict-approval-request-id (plist-get prompt :request))
                        'deny)))))))
@@ -150,29 +151,104 @@ Return t when SESSION had a buffer."
         (let ((inhibit-read-only t))
           (delete-region start end))))))
 
+(defun benedict-chat--close-approval-review (prompt)
+  "Destroy PROMPT's private review buffer, if present."
+  (when-let* ((buffer (plist-get prompt :review-buffer)))
+    (setf (plist-get prompt :review-buffer) nil)
+    (when (buffer-live-p buffer) (kill-buffer buffer))))
+
+(defun benedict-chat--open-approval-review (session prompt)
+  "Display SESSION's current private review for active PROMPT."
+  (unless (plist-get prompt :active)
+    (user-error "Approval is no longer pending"))
+  (benedict-chat--close-approval-review prompt)
+  (let ((review (benedict-approvals-inspect session (plist-get prompt :request))))
+    (unless review
+      (when-let* ((chat (benedict-chat-buffer-for-session session)))
+        (with-current-buffer chat
+          (let ((inhibit-read-only t))
+            (benedict-chat--render-approval-prompt prompt))))
+      (user-error "Approval review is no longer available"))
+    (let ((buffer (generate-new-buffer "*Benedict approval review*"))
+          (print-length nil) (print-level nil) (print-circle t)
+          (print-escape-newlines t))
+      (setf (plist-get prompt :review-buffer) buffer)
+      (with-current-buffer buffer
+        (setq-local buffer-offer-save nil)
+        (buffer-disable-undo)
+        (insert (format "Tool: %s\nTarget: %s\n\n"
+                        (plist-get review :tool)
+                        (substring-no-properties (plist-get review :target))))
+        (cond
+         ((plist-get review :unavailable)
+          (insert "The checked edit is unavailable or stale.\n"))
+         ((plist-member review :diff)
+          (insert "Diff:\n" (substring-no-properties (plist-get review :diff)) "\n"))
+         ((plist-member review :cwd)
+          (insert "Working directory: "
+                  (substring-no-properties (plist-get review :cwd)) "\n")
+          (if (plist-get review :shell)
+              (insert "Shell:\n" (substring-no-properties (plist-get review :shell)) "\n")
+            (insert "Exact argv (Lisp strings):\n"
+                    (prin1-to-string (mapcar #'substring-no-properties
+                                             (plist-get review :argv))) "\n")))
+         ((plist-member review :form)
+          (insert (plist-get review :authority) "\nForm:\n"
+                  (substring-no-properties (or (plist-get review :form) "")) "\n"))
+         (t (insert "No additional operation details are available.\n")))
+        (goto-char (point-min))
+        (special-mode)
+        (setq-local buffer-offer-save nil)
+        (buffer-disable-undo)
+        (set-buffer-modified-p nil))
+      (when (plist-get review :unavailable)
+        (when-let* ((chat (benedict-chat-buffer-for-session session)))
+          (with-current-buffer chat
+            (let ((inhibit-read-only t))
+              (benedict-chat--render-approval-prompt prompt)))))
+      (pop-to-buffer buffer))))
+
 (defun benedict-chat--render-approval-prompt (prompt)
   "Render active approval PROMPT at the end of the current chat buffer."
   (benedict-chat--remove-approval-prompt prompt)
-  (let ((request (plist-get prompt :request))
-        (respond (plist-get prompt :respond))
-        (start (make-marker)) (end (make-marker)))
+  (let* ((request (plist-get prompt :request))
+         (respond (plist-get prompt :respond))
+         (session benedict-chat--session)
+         (review (benedict-approvals-inspect session request))
+         (scope (plist-get review :grant-scope))
+         (start (make-marker)) (end (make-marker)))
     (setf (plist-get prompt :start) start (plist-get prompt :end) end)
     (goto-char (point-max))
     (set-marker start (point) (current-buffer))
-    (insert (format "\nApproval [%s%s]: %s\n"
+    (insert (format "\nApproval [%s%s]\n"
                     (benedict-approval-request-session-id request)
                     (if-let ((child (benedict-approval-request-child-id request)))
-                        (format "/child %s" child) "")
-                    (benedict-approval-request-summary request)))
-    (dolist (choice '(("Approve once" . allow-once)
-                      ("Grant for session" . allow-session)
-                      ("Deny" . deny)))
+                        (format "/child %s" child) "")))
+    (if (not review)
+        (insert "Review unavailable; this request is no longer current.\n")
+      (insert (format "Tool: %s\nTarget: %s\nSession grant scope: category %s, base category %s, target %s\nApproval is not a sandbox.\n"
+                      (plist-get review :tool)
+                      (substring-no-properties (plist-get review :target))
+                      (plist-get scope :category) (plist-get scope :base-category)
+                      (substring-no-properties (plist-get scope :target))))
+      (when (plist-get review :unavailable)
+        (insert "The checked edit is unavailable or stale.\n"))
+      (insert-text-button "Review details" 'follow-link t
+                          'action (lambda (_button)
+                                    (benedict-chat--open-approval-review session prompt)))
+      (insert "  "))
+    (dolist (choice (if (and review (not (plist-get review :unavailable)))
+                        '(("Approve once" . allow-once)
+                          ("Grant for session" . allow-session)
+                          ("Deny" . deny))
+                      '(("Deny" . deny))))
       (let ((decision (cdr choice)))
         (insert-text-button
          (car choice) 'follow-link t
          'action (lambda (_button)
                    (when (plist-get prompt :active)
                      (setf (plist-get prompt :active) nil)
+                     (benedict-chat--close-approval-review prompt)
                      (remhash (benedict-approval-request-id request)
                               benedict-chat--approval-prompts)
                      (benedict-chat--remove-approval-prompt prompt)
@@ -195,6 +271,7 @@ Return t when SESSION had a buffer."
   (lambda (request respond)
     (if-let ((buffer (benedict-chat-buffer-for-session session)))
         (let ((prompt (list :request request :respond respond :active t
+                            :review-buffer nil
                             :start (make-marker) :end (make-marker))))
           (with-current-buffer buffer
             (puthash (benedict-approval-request-id request) prompt
@@ -205,6 +282,7 @@ Return t when SESSION had a buffer."
           (lambda ()
             (when (plist-get prompt :active)
               (setf (plist-get prompt :active) nil)
+              (benedict-chat--close-approval-review prompt)
               (when-let ((live-buffer (benedict-chat-buffer-for-session session)))
                 (with-current-buffer live-buffer
                   (remhash (benedict-approval-request-id request)
