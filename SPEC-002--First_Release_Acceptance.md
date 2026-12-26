@@ -45,12 +45,27 @@ path. Without the optional Markdown grammars, chat displays plain text and does 
 try to install them. With highlighting enabled, untrusted fence labels never invoke
 native Emacs major modes (SPEC-001 §12.2).
 
-A fresh session gets the small prompt from SPEC-001 §10.4: the agent works inside Emacs,
-can inspect the live API, and can distinguish session, image, and disk changes. A user
-prompt can replace it. The coding profile offers scoped reads, search, guarded edits,
-process tools, and introspection. If it offers `eval-elisp`, an approved call has a
-captured project root on both create and resume. A profile that excludes eval never
-offers it. Reloading local config or reopening a buffer does not double-install hooks.
+The distro's short default prompt covers the live Emacs environment and change
+lifetimes in SPEC-001 §10.4. It asks the agent to inspect relevant code and rules,
+preserve user edits, prefer structured tools, verify changes, and report what remains
+unverified. Tool descriptions explain individual operations. Tools and approval gates,
+not prompt text, enforce restrictions. An explicit prompt (including nil) replaces
+this default. Resume preserves the recorded choice.
+
+New project chats default to a named `coding` profile: scoped reads and search,
+guarded file changes, process jobs and output inspection, and introspection. Loading
+another package cannot silently add tools. `eval-elisp` requires an explicitly chosen
+eval-enabled profile; approved eval uses the captured project root on create and
+resume. Restore the recorded profile rather than substituting today's default.
+Reloading local config or reopening a buffer does not double-install hooks.
+
+Chat identifies the project and model. The user can tell whether Benedict is waiting
+on the provider, awaiting approval, running a tool, or stopped. Show the active tool
+and a safe target or job identifier. Keep completed results compact, with access to
+failure details, available output and exit status without rerunning the command.
+From an assistant reply, a keyboard action visits an existing project-relative
+`path:line` at the indicated line. Rendering text never opens a file. Missing, remote
+or outside-root targets, including escaping links, remain inert.
 
 ### R2. Select a model and recover from a provider failure
 
@@ -151,12 +166,18 @@ context. Aborting or failing to generate a summary leaves the original head usab
 Automatic summary generation at a soft threshold is optional for this release. The user
 chooses the thresholds and automation outside core.
 
+Optional first-party usage reporting may show provider-reported input and output
+counts for the last request and session. Distinguish them from context estimates;
+missing counts are unknown, not zero. Neither pricing nor usage reporting gates release.
+
 ### R8. Ship the workflow, not just loadable packages
 
 A new user can follow the root README to install the artifacts, configure one provider,
 open a project chat, and resume it. The README explains system `curl`, the supported
 Emacs and package versions, what approval grants mean, and how to use a local profile
-without modifying Benedict. It documents the optional `markdown` and `markdown-inline` grammars:
+without modifying Benedict. Show the default `coding` tools, how to opt into eval,
+how to inspect a job and follow a source reference, and how to continue after a budget
+stop. Document the optional `markdown` and `markdown-inline` grammars:
 Nix supplies both; outside Nix, `M-x markdown-ts-mode-install-parsers` is an explicit,
 optional step. There is no separate `markdown-mode` package to install.
 

@@ -282,6 +282,33 @@ Phase 7 summary branches cannot substitute for this helper.
 path shows the reply without a redraw, executes only the offered tools, and reports
 retry state without developer setup.
 
+### 4b. Make the installed chat useful for everyday coding (R1)
+
+Keep this follow-up separate from phase 4 assembly. Use first-party packages and
+public session interfaces; no new kernel hooks or personal init file.
+
+- In `distro/benedict-distro.el`, extend the short default prompt with R1's coding
+  workflow. Check the actual first request, an explicit replacement, explicit nil and
+  resume. Test intent rather than freezing exact wording. Keep job handling and
+  stale-edit recovery in tool descriptions.
+- Register a named `coding` profile with an explicit tool list. Use it by default in
+  both the distro constructor and interactive project chat. Move phase 4's positive
+  eval cases to an explicitly selected eval-enabled profile. Register an unrelated
+  fixture tool and inspect requests from both sessions before and after restart:
+  neither the extra tool nor eval leaks into `coding`. Preserve saved profile choices.
+- In `ui/benedict-chat.el`, drive a delayed provider, pending approval, running job,
+  failed job and stopped run. Assert on visible project, model, state and safe tool
+  summaries. Expand a long failure to inspect output and exit status without another
+  process launch. Keep private preview details out of summaries (R6).
+- Exercise keyboard navigation from a streamed `path:line` after completion and
+  redraw. Resolve against the captured project, not the chat buffer's directory.
+  Reject remote names before file access; test missing files, `..` escapes and an
+  outside-root symlink. Rendering alone must not visit anything.
+
+**Exit:** Run `test/benedict-chat-test.el`, `test/benedict-workspace-test.el` and
+`test/benedict-packaging-test.el`. From the installed default chat, follow a reference,
+inspect a failed command and start another session without developer setup.
+
 ### 5. Deliver nested rules before file mutation (R5)
 
 - Use `ext/benedict-project.el` for canonical path resolution and instruction
@@ -339,14 +366,33 @@ a denial.
    cannot protect the first request or a queued steering message. Do not issue an
    automatic retry for a local budget stop. Display the estimate and the next action in
    chat; expose the reason to headless callers.
-3. Implement `benedict-compact` as a first-party extension. Start with an explicit
+
+**DD1 — start supervised use, before compaction.** Reuse the phase 8 fixture and
+installed fake-provider harness. From ordinary chat, investigate the failing test,
+deny a proposal, steer the correction, approve the new diff and verify the passing
+exit and visible file contents. Check a dirty buffer stays untouched, abort a pending
+operation, then start fresh. Prove the loop limit and oversized first request make no
+extra provider calls. Until compaction lands, offer a fresh session at the limit.
+
+Once those checks pass, try small reviewed tasks in a disposable worktree with
+explicit permission for billable calls. Record the SHA, model, task, where the user
+had to intervene and any workaround, without private content. This is a feedback
+checkpoint, not release qualification or a live dependency of ERT.
+
+**Optional usage observer (not a gate).** In a first-party extension, display reported
+input/output counts for the last request and session. Test missing usage and redraws:
+mark incomplete totals partial and never count a response twice. Keep estimates separate.
+
+### 7b. Continue long sessions (R7)
+
+1. Implement `benedict-compact` as a first-party extension. Start with an explicit
    command in an idle session. Select a prefix without splitting a tool call from its
    results. Prepare the summary with bounded input and no tools. Check the original head
    and cursor before publishing the summary header. Kill before and after the
    link and verify either the original or complete summary, never a bare rewind. On failure, cancellation, or a changed head,
    discard the pending summary, not history. Reconstruct the suffix and active
    instructions on the next request and after restart.
-4. Start from `benedict-extension-contract-compaction-preserves-suffix-and-branches`.
+2. Start from `benedict-extension-contract-compaction-preserves-suffix-and-branches`.
    Add tests of the **installed policy**: hit the limit on a tool loop, attempt an
    oversized first request, switch to a smaller model, abort compaction, compact
    successfully, reload, and inspect the fake provider's next request. Use a fixture
@@ -356,6 +402,12 @@ a denial.
 `test/benedict-compact-test.el`. A stopped loop makes no extra request. The summarized
 conversation fits, preserves instruction and tool history as specified, and can continue
 after restart. No budget or summary policy lives in `core/`.
+
+**DD2 — assess primary daily use.** Repeat DD1 across two projects with different
+profiles. Check tools, instructions and approvals stay local. Switch models, recover
+from a provider failure and a stale edit, compact, restart and continue the intended
+history. Record any reason to switch clients. DD1 and DD2 guide development; neither
+replaces the clean-candidate proofs below.
 
 ### 8. Run the installed coding task and qualify the artifacts (R1–R8)
 
