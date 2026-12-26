@@ -201,9 +201,12 @@
                            (if (string-prefix-p "Resume session:" prompt) id
                              (error "Unexpected continuation prompt: %s" prompt))))
                         ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer)))
-                (let ((default-directory root))
+                (let ((default-directory (file-name-as-directory directory)))
                   (setq resumed (call-interactively #'benedict-chat-resume-project-session))
                   (setq buffer (benedict-chat-buffer-for-session (benedict-workspace-session resumed)))
+                  (should (equal (buffer-local-value 'default-directory buffer)
+                                 (file-name-as-directory root)))
+                  (should (equal default-directory (file-name-as-directory directory)))
                   (should (eq resumed (call-interactively #'benedict-chat-resume-project-session)))
                   (should (eq buffer (benedict-chat-buffer-for-session
                                       (benedict-workspace-session resumed)))))))

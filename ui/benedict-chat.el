@@ -121,7 +121,13 @@ without their renderers interfering.")
     (and (buffer-live-p buffer) buffer)))
 
 (defun benedict-chat-attach (session buffer)
-  "Render SESSION into BUFFER from now on.  Return BUFFER."
+  "Attach BUFFER to SESSION and set its directory to the available project root.
+Leave BUFFER's directory unchanged for rootless sessions or missing roots.
+Return BUFFER."
+  (when-let* ((root (benedict-session-get session :benedict-project-root))
+              ((file-directory-p root)))
+    (with-current-buffer buffer
+      (setq-local default-directory (file-name-as-directory root))))
   (puthash session buffer benedict-chat--buffers)
   buffer)
 

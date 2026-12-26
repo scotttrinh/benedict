@@ -18,6 +18,8 @@
              (buffer (benedict-chat-for-session session)))
         (unwind-protect
             (progn
+              (should (equal (buffer-local-value 'default-directory buffer)
+                             (benedict-workspace-root workspace)))
               (make-symbolic-link dir alias)
               (cl-letf (((symbol-function 'benedict-store-snapshot)
                          (lambda (&rest _) (error "live lookup scanned the store"))))
