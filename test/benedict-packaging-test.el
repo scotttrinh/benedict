@@ -131,6 +131,13 @@
      (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-coding-start))
      (benedict-packaging-test--installed-child root '(benedict-installed-artifacts-coding-resume)))))
 
+(ert-deftest benedict-packaging-installed-two-project-recovery ()
+  "Two installed chats keep their profiles, approvals and resumed histories local."
+  (benedict-packaging-test--with-installed-distro
+   (lambda (root)
+     (benedict-packaging-test--installed-child root '(benedict-installed-coding-dd2-start))
+     (benedict-packaging-test--installed-child root '(benedict-installed-coding-dd2-resume)))))
+
 (ert-deftest benedict-packaging-installed-compaction-survives-restart ()
   "An installed chat can compact after switching to a smaller model."
   (benedict-packaging-test--with-installed-distro
