@@ -1,0 +1,103 @@
+# PLAN-003: Restore conversations under current configuration
+
+**Status:** Planned. All phases open. Branch `first-release`, baseline `8906795`.
+[SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
+[PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
+installed-chat, compatibility and live checks are not closed by this plan.
+
+Each phase has its own acceptance check. A–D can start independently. E joins
+B–D; F depends on C; G integrates all phases. Keep the existing launch path
+working until its replacement takes over. No parallel compatibility framework.
+For each phase add the failing case first, run affected ERT suites with
+`nix run .#test -- test/<suite>.el`, then run `nix run .#test` and
+`nix run .#lint` before handoff. Record actual results and remaining blockers.
+Use fake providers and manual defer, never credentials or timing in ERT.
+
+## A. Kernel-only installation — SPEC-003 §1
+
+- Remove upward autoloads from `core/benedict.el`. Check owning cookies and
+  generated autoloads in installed packages. Strengthen `test/benedict-boundaries-test.el`
+  beyond `require`; align packaging tests and contributor rules.
+- **Exit:** In clean Emacs with only the kernel installed, load it, confirm no
+  first-party chat or distro command is claimed and supply a same-named user
+  command. Separately install the full set and invoke new/resume by autoload.
+  Exercise dynamic plan → build selection and dispatch against the original offer.
+
+## B. Store lifecycle — SPEC-003 §2
+
+- Capture a small pre-change page fixture with two tips, different root metadata
+  and a now-unavailable profile. Preserve the input bytes for migration tests.
+- Build on `benedict-store-load`, `benedict-store-continue`, `benedict-store-attach`
+  and `benedict-session-create :transcript`. Move live identity, close, publication
+  verification and continuation handling out of workspace. Keep unknown operation
+  detection in recovery. Let callers supply current configuration, not a catalog
+  of saved assemblers. Keep project filtering outside store.
+- **Exit:** Store-only round trip with a different prompt, model and tool set;
+  no old behavior invoked. Test live reuse, independent writers, ambiguous tips,
+  cancellation, interrupted operations, failed setup cleanup and stale cursors.
+  Read-only inspection and cancellation leave the fixture byte-identical.
+
+## C. Project package — SPEC-003 §3
+
+- Move root binding and restoration into project. Define branch-local association
+  and explicit detach events, with a read-only fallback for legacy root metadata.
+  Combine skills and instructions under one package in `packages/benedict-packages.el`.
+  Audit the skills → compact dependency so basic project use works without store.
+  Update package headers, install order, fixtures and consumers together.
+- **Exit:** Exercise a non-repository directory, nested project, missing root,
+  relocation and explicit detach. Verify tools and eval use the captured root
+  after switching buffers. Test nested instructions, project/user skill precedence,
+  resource containment and project use without a writer. Use synthetic transcript
+  branches here; G checks persisted legacy pages.
+
+## D. Current model and quiet budgets — SPEC-003 §§2, 5
+
+- Remove `benedict-models--workspace-config` and workspace mutation from model
+  switching. Retain model provenance and controls. Migrate any resume callers
+  relying on the snapshot to explicit model choice or the switch event.
+- Stop `benedict-budget--prepare` publishing routine estimates. Keep estimation,
+  hard stops and warning transitions. Test the accessor separately from the UI.
+- **Exit:** Switch models without workspace installed. Multiple normal requests
+  add no estimate entries; warn once on crossing, re-arm below threshold, and
+  block exhaustion before provider dispatch. Preserve actual usage reporting.
+
+## E. Distro composition and workspace removal — B, C, D; SPEC-003 §§2–4
+
+- Replace workspace registries with named session configuration functions in
+  `distro/benedict-distro.el`. Share setup for new/resume. Test direct anonymous
+  configuration too. Keep choice of model and root outside the one-session
+  callback. Ensure failure unwinds resources and live reuse skips configuration.
+- Move the picker, continuation choice, recovery and root-specific UI to their
+  first-party owners. Keep chat opinionated. Update headless and model callers,
+  tests, recipes, installed artifacts and README. Replace workspace tests with
+  equivalent owner-level coverage before deleting `ext/benedict-workspace.el`.
+- **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
+  grants. A removed profile needs no repair. Check prompt replacement and current
+  defaults. Search for workspace dependencies: only deliberate legacy data readers,
+  fixtures and historical documentation may remain. No generic UI work required.
+
+## F. Stable model context — C; SPEC-003 §5
+
+- Test consecutive provider-bound requests across nested reads, sibling changes,
+  rule edits/deletions and skill loads. Replace the project and skills filters'
+  prepend behavior with contextual events. Update mutation checks in the same
+  phase. Retain active scope across compaction and branch selection.
+- **Exit:** Compare serialized `input` prefixes and ordered native tools, not just
+  transcript order. Confirm superseded rules no longer govern writes, the guard
+  stops an unseen rule change, and unchanged requests add no duplicate notes.
+
+## G. Installed experience — A–F; SPEC-003 §§1–6
+
+- Supply replaceable distro environment and coding prompts. Inspect the first
+  outbound request for directory, model, platform, Emacs version and truthful
+  guidance. Test model changes, explicit text and explicit nil. No kernel prompt.
+- Run the old page fixture through installed chat. Verify tip-specific roots,
+  missing-root handling, no replay, fresh configuration, live reuse and the first
+  streamed reply. Start in one directory, choose another and compare chat,
+  tool and model context. Repeat after restart. Verify a local named function
+  can customize the experience without patching packages.
+- **Exit:** Full offline tests and lint pass. Reconcile affected SPEC-001/002
+  passages and PLAN-002 status against evidence. Record Emacs version coverage;
+  do not infer 29.1 compatibility from 31.1. Keep paid `nix run .#live` checks
+  separate and require explicit authorization. Do not claim release acceptance
+  until the outstanding PLAN-002 checks are actually satisfied.

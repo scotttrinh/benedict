@@ -15,7 +15,10 @@ D21 say why.
 
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the architecture.
 [SPEC-002](SPEC-002--First_Release_Acceptance.md) defines first-release
-acceptance. Both describe requirements, not a claim about what already works.
+acceptance. [SPEC-003](SPEC-003--Conversation_and_Composition.md) supersedes
+conflicting requirements for conversation restoration, composition and packaging.
+[PLAN-003](PLAN-003--Conversation_and_Composition.md) tracks that refactor.
+Specs describe requirements, not a claim about what already works.
 [PLAN-002](PLAN-002--First_Release.md) records the candidate baseline, work
 sequence, and checks. When code and spec disagree, identify which is wrong
 and fix it rather than working around it.
@@ -46,8 +49,7 @@ test/       ERT suites
 Dependency direction is strictly downward: no `core/` file may `require` a file
 from `support/`, `api/`, `providers/`, `ext/`, or `ui/`. This is enforced by
 `test/benedict-boundaries-test.el`, which constrains `require` only —
-`declare-function` and upward `autoload` cookies create no load-time dependency
-and are allowed.
+SPEC-003 also prohibits kernel declarations and autoloads for higher packages.
 
 Within `core/`, the graph is `benedict.el` (a leaf) ← `benedict-message.el`,
 `benedict-schema.el` ← `benedict-tool.el`, `benedict-provider.el` ←
@@ -81,8 +83,8 @@ that leaves one dirty changes what the next test means.
   UI, distro, and development shell require Emacs 31.1+ for `markdown-ts-mode`.
   The Nix suite uses Emacs 31.1 and does not exercise the 29.1 floor.
 - Autoloads & load order
-  - Interactive commands that live outside `core/benedict.el` must be
-    autoloaded from it.
+  - Put autoload cookies in the package that owns the command. Never add
+    first-party UI or distro autoloads to the kernel.
   - Libraries may `(require 'benedict)` for shared defs (defgroup, root error).
     `core/benedict.el` itself is a leaf and requires nothing from the project.
 
