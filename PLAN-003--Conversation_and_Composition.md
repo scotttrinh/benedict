@@ -1,7 +1,7 @@
 # PLAN-003: Restore conversations under current configuration
 
-**Status:** Phase A implemented; full-suite and lint verification pending. Phases
-B–G remain open. Branch `first-release`, baseline `8906795`.
+**Status:** Phase A verified at `28dfcdb`; B1 fixture captured and verified.
+The remainder of phases B–G remains open. Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
 installed-chat, compatibility and live checks are not closed by this plan.
@@ -30,13 +30,18 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   coverage the boundary suite passed 7/7. Existing session tests cover selection
   by IDs, objects and functions; dispatch tests cover policy and registry
   replacement. The new dynamic case changes selection in flight and checks the
-  final filtered offer. These runs use Nix's Emacs 31.1, not the 29.1 floor.
-  Full offline tests and lint remain pending.
+  final filtered offer. At `28dfcdb` the full offline suite passed 820/820 and
+  lint passed. These runs use Nix's Emacs 31.1, not the 29.1 floor.
 
 ## B. Store lifecycle — SPEC-003 §2
 
-- Capture a small pre-change page fixture with two tips, different root metadata
-  and a now-unavailable profile. Preserve the input bytes for migration tests.
+- **B1 evidence:** `test/fixtures/legacy-workspace/` captures synthetic pages
+  from the `28dfcdb` writer, with two tips, different fictional roots, an
+  unavailable profile and inert unknown metadata. The focused
+  `test/benedict-store-legacy-fixture-test.el` first failed because the fixture
+  was missing, then passed 1/1 after capture. Public store inspection selects
+  both branches, rejects an ambiguous load and leaves source and temporary-copy
+  bytes unchanged. The fixture README records provenance and reproduction.
 - Build on `benedict-store-load`, `benedict-store-continue`, `benedict-store-attach`
   and `benedict-session-create :transcript`. Move live identity, close, publication
   verification and continuation handling out of workspace. Keep unknown operation
