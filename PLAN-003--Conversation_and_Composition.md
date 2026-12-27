@@ -1,6 +1,7 @@
 # PLAN-003: Restore conversations under current configuration
 
-**Status:** Planned. All phases open. Branch `first-release`, baseline `8906795`.
+**Status:** Phase A implemented; full-suite and lint verification pending. Phases
+B–G remain open. Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
 installed-chat, compatibility and live checks are not closed by this plan.
@@ -22,6 +23,15 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   first-party chat or distro command is claimed and supply a same-named user
   command. Separately install the full set and invoke new/resume by autoload.
   Exercise dynamic plan → build selection and dispatch against the original offer.
+- **Evidence:** The installed-kernel test first failed on the pre-change
+  `benedict-chat-revert` autoload, then passed after its removal. The packaging
+  suite passed 8/8, including clean installed new/resume autoloads. The focused
+  boundary, dispatch and session suites passed 72/72; after adding inline-cookie
+  coverage the boundary suite passed 7/7. Existing session tests cover selection
+  by IDs, objects and functions; dispatch tests cover policy and registry
+  replacement. The new dynamic case changes selection in flight and checks the
+  final filtered offer. These runs use Nix's Emacs 31.1, not the 29.1 floor.
+  Full offline tests and lint remain pending.
 
 ## B. Store lifecycle — SPEC-003 §2
 

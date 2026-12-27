@@ -23,9 +23,6 @@
 ;; root error condition, so if this file required them back, loading any module
 ;; would recurse -- `benedict' is not yet in `features' while it is loading.
 ;;
-;; This is not an umbrella that pulls in the rest of the system.  UI commands
-;; are exposed below as lazy autoloads; loading this leaf never loads the UI.
-;;
 ;; See SPEC-001--Core_Architecture.md for the full specification.
 
 ;;; Code:
@@ -44,27 +41,6 @@
 (defun benedict-extension-guide ()
   "Return the installed extension guide path, or nil when unavailable."
   (locate-file "extending-benedict.org" load-path))
-
-(autoload 'benedict-chat-revert "benedict-chat" nil t)
-(autoload 'benedict-chat-open-reference "benedict-chat" nil t)
-(autoload 'benedict-chat-send "benedict-chat" nil t)
-(autoload 'benedict-chat-abort "benedict-chat" nil t)
-(autoload 'benedict-chat-compact "benedict-chat" nil t)
-(autoload 'benedict-chat-retry "benedict-chat" nil t)
-(autoload 'benedict-chat-switch-model "benedict-chat" nil t)
-(autoload 'benedict-chat-set-model-control "benedict-chat" nil t)
-(autoload 'benedict-chat-next-sibling "benedict-chat" nil t)
-(autoload 'benedict-chat-previous-sibling "benedict-chat" nil t)
-(autoload 'benedict-chat-new-project-session "benedict-chat" nil t)
-(autoload 'benedict-chat-resume-project-session "benedict-chat" nil t)
-(autoload 'benedict-chat-repair-workspace "benedict-chat" nil t)
-(autoload 'benedict-chat-attach-region "benedict-chat" nil t)
-(autoload 'benedict-chat-attach-buffer "benedict-chat" nil t)
-(autoload 'benedict-chat-attach-diagnostics "benedict-chat" nil t)
-(autoload 'benedict-chat-list-skills "benedict-chat" nil t)
-(autoload 'benedict-chat-load-skill "benedict-chat" nil t)
-(autoload 'benedict-distro-new-project-session "benedict-distro" nil nil)
-(autoload 'benedict-distro-resume-project-session "benedict-distro" nil nil)
 
 (provide 'benedict)
 

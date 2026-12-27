@@ -40,6 +40,19 @@
   (should-not (locate-library "benedict-core"))
   (package-install-file artifact)
   (require 'benedict-core)
+  (dolist (symbol '(benedict-chat-revert benedict-chat-open-reference
+                    benedict-chat-send benedict-chat-abort benedict-chat-compact
+                    benedict-chat-retry benedict-chat-switch-model
+                    benedict-chat-set-model-control benedict-chat-next-sibling
+                    benedict-chat-previous-sibling benedict-chat-new-project-session
+                    benedict-chat-resume-project-session benedict-chat-repair-workspace
+                    benedict-chat-attach-region benedict-chat-attach-buffer
+                    benedict-chat-attach-diagnostics benedict-chat-list-skills
+                    benedict-chat-load-skill benedict-distro-new-project-session
+                    benedict-distro-resume-project-session))
+    (should-not (fboundp symbol)))
+  (defun benedict-chat-new-project-session () (interactive) 'user-command)
+  (should (eq (call-interactively #'benedict-chat-new-project-session) 'user-command))
   (let ((session (benedict-session-create :id "artifact")))
     (should (equal (benedict-session-id session) "artifact"))
     (should-not (benedict-session-path session)))
@@ -55,6 +68,36 @@
   (package-install-file vui-source)
   (should (package-installed-p 'vui '(1 3 0)))
   (mapc #'package-install-file artifacts))
+
+(defun benedict-installed-artifacts-autoload-chat (resume)
+  "Start or RESUME a chat through installed package autoloads."
+  (require 'benedict-core)
+  (dolist (pair '((benedict-chat-new-project-session . "benedict-chat")
+                  (benedict-chat-resume-project-session . "benedict-chat")
+                  (benedict-distro-new-project-session . "benedict-distro")
+                  (benedict-distro-resume-project-session . "benedict-distro")))
+    (should (autoloadp (symbol-function (car pair))))
+    (should (equal (nth 1 (symbol-function (car pair))) (cdr pair))))
+  (should-not (featurep 'benedict-chat))
+  (should-not (featurep 'benedict-distro))
+  (require 'benedict-fake)
+  (let* ((model (benedict-provider-fake-model
+                 (benedict-provider-fake-script '(((:text "autoload reply"))))
+                 :id "autoload-model"))
+         (id-file (expand-file-name "autoload-session-id" user-emacs-directory))
+         (workspace (if resume
+                        (benedict-chat-resume-project-session
+                         (with-temp-buffer (insert-file-contents id-file) (buffer-string)))
+                      (benedict-chat-new-project-session default-directory model)))
+         (session (benedict-workspace-session workspace)))
+    (should (featurep 'benedict-chat))
+    (should (featurep 'benedict-distro))
+    (should (buffer-live-p (benedict-chat-buffer-for-session session)))
+    (if resume
+        (should (equal (benedict-session-id session)
+                       (with-temp-buffer (insert-file-contents id-file) (buffer-string))))
+      (with-temp-file id-file (insert (benedict-session-id session))))
+    (benedict-workspace-close workspace)))
 
 (defun benedict-installed-artifacts--select-model ()
   "Load the separately installed fake provider and register a scripted model."

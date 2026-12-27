@@ -48,8 +48,8 @@ test/       ERT suites
 
 Dependency direction is strictly downward: no `core/` file may `require` a file
 from `support/`, `api/`, `providers/`, `ext/`, or `ui/`. This is enforced by
-`test/benedict-boundaries-test.el`, which constrains `require` only —
-SPEC-003 also prohibits kernel declarations and autoloads for higher packages.
+`test/benedict-boundaries-test.el`, which checks `require` across layers and
+also prohibits kernel declarations and autoloads for higher packages.
 
 Within `core/`, the graph is `benedict.el` (a leaf) ← `benedict-message.el`,
 `benedict-schema.el` ← `benedict-tool.el`, `benedict-provider.el` ←

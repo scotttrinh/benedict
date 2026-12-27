@@ -124,6 +124,15 @@
           (funcall function root))
       (delete-directory root t))))
 
+(ert-deftest benedict-packaging-installed-chat-autoloads-new-and-resume ()
+  "Package-owned autoloads start and resume a chat in separate clean images."
+  (benedict-packaging-test--with-installed-distro
+   (lambda (root)
+     (benedict-packaging-test--installed-child
+      root '(benedict-installed-artifacts-autoload-chat nil))
+     (benedict-packaging-test--installed-child
+      root '(benedict-installed-artifacts-autoload-chat t)))))
+
 (ert-deftest benedict-packaging-installed-coding-workflow ()
   "A clean installed chat fixes, tests, interrupts and resumes without replay."
   (benedict-packaging-test--with-installed-distro

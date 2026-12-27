@@ -864,6 +864,50 @@ which is the property the design is after."
         (should (equal (benedict-core-dispatch-test--result-contents session)
                        '("old" "new")))))))
 
+(ert-deftest benedict-core-dispatch-dynamic-plan-to-build-keeps-final-offer ()
+  "Changing selection after a request leaves its final offer authoritative."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((ran nil)
+             (plan (benedict-tool-create
+                    :id 'plan :sync t
+                    :handler (lambda (_) (push 'selected-plan ran)
+                               (benedict-tool-result :content "wrong plan"))))
+             (offered-plan (benedict-tool-create
+                            :id 'plan :sync t
+                            :handler (lambda (_) (push 'offered-plan ran)
+                                       (benedict-tool-result :content "planned"))))
+             (build (benedict-tool-create
+                     :id 'build :sync t
+                     :handler (lambda (_) (push 'build ran)
+                                (benedict-tool-result :content "built"))))
+             (session (benedict-test-session
+                       '(((:tool-call plan nil)) ((:tool-call build nil))
+                         ((:text "done")))
+                       :tools (lambda (current)
+                                (if (benedict-session-get current :build)
+                                    (list build) '(plan)))))
+             (script (benedict-provider-fake-script-of
+                      (benedict-session-model session))))
+        (benedict-tool-register plan)
+        (benedict-session-add-hook
+         session 'benedict-request-filter-functions
+         (lambda (request _model _session)
+           (if (eq (benedict-tool-id (car (plist-get request :tools))) 'plan)
+               (plist-put request :tools (list offered-plan))
+             request)))
+        (benedict-session-submit session "go")
+        (should (benedict-test-step))
+        (should (= 1 (length (benedict-provider-fake-requests script))))
+        (benedict-session-put session :build t)
+        (benedict-test-drain)
+        (should (equal (nreverse ran) '(offered-plan build)))
+        (should (equal (benedict-core-dispatch-test--result-contents session)
+                       '("planned" "built")))
+        (let ((requests (benedict-provider-fake-requests script)))
+          (should (eq (car (plist-get (nth 0 requests) :tools)) offered-plan))
+          (should (eq (car (plist-get (nth 1 requests) :tools)) build)))))))
+
 (ert-deftest benedict-core-dispatch-two-sessions-rebind-resumed-chain-and-handler ()
   "Each suspended session resumes its chain and handler under its own binding.
 

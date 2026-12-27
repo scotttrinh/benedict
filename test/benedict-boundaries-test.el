@@ -1,18 +1,5 @@
 ;;; benedict-boundaries-test.el --- Layer dependency boundaries  -*- lexical-binding: t; -*-
 
-;;; Commentary:
-
-;; SPEC-001 12.2 declares package boundaries that are meant to be real in the
-;; dependency graph well before they are real in any package manifest, and 12.5
-;; asks for a test that asserts them.  This is that test.
-;;
-;; It constrains `require' only.  `declare-function' and an `autoload' cookie
-;; pointing at a higher layer create no load-time dependency and are the
-;; intended way for a lower layer to name something above it -- the store does
-;; exactly that for the session accessor it will need in Phase 2.  Do not
-;; "fix" those by adding a `require'; that is the thing this test exists to
-;; prevent.
-
 ;;; Code:
 
 (require 'ert)
@@ -93,6 +80,60 @@ being checked."
           (when-let* ((required-layer (gethash feature feature-layers)))
             (ert-info ((format "%s requires %s" (file-name-nondirectory file) feature))
               (should (member required-layer (cons layer allowed))))))))))
+
+(defun benedict-boundaries--declarations (form)
+  "Return libraries named in `declare-function' and `autoload' forms in FORM."
+  (when (consp form)
+    (let* ((library (when (memq (car form) '(declare-function autoload))
+                      (nth 2 form)))
+           (library (if (and (consp library) (eq (car library) 'quote))
+                        (cadr library) library)))
+      (append (when (or (stringp library) (symbolp library))
+                (when library
+                  (list (intern (file-name-base (format "%s" library))))))
+              (benedict-boundaries--declarations (car form))
+              (benedict-boundaries--declarations (cdr form))))))
+
+(ert-deftest benedict-boundaries-declarations-find-nested-libraries ()
+  (should (equal (benedict-boundaries--declarations
+                  '(eval-when-compile
+                     (declare-function example "benedict-chat.el")
+                     (autoload 'other "benedict-distro" nil t)))
+                 '(benedict-chat benedict-distro))))
+
+(defun benedict-boundaries--buffer-declarations ()
+  "Return declared library names from forms and inline autoload cookies."
+  (let (libraries)
+    (goto-char (point-min))
+    (condition-case nil
+        (while t
+          (setq libraries (nconc libraries
+                                 (benedict-boundaries--declarations
+                                  (read (current-buffer))))))
+      (end-of-file nil))
+    (goto-char (point-min))
+    (while (re-search-forward "^;;;###autoload[ \t]+\\((\\)" nil t)
+      (goto-char (match-beginning 1))
+      (setq libraries (nconc libraries
+                             (benedict-boundaries--declarations
+                              (read (current-buffer))))))
+    libraries))
+
+(ert-deftest benedict-boundaries-declarations-find-inline-autoload-cookie ()
+  (with-temp-buffer
+    (insert ";;;###autoload (autoload 'example \"benedict-chat\" nil t)\n")
+    (should (equal (benedict-boundaries--buffer-declarations) '(benedict-chat)))))
+
+(ert-deftest benedict-boundaries-kernel-does-not-declare-higher-layers ()
+  "Kernel declarations and autoloads must not name higher-layer libraries."
+  (let ((feature-layers (benedict-boundaries--feature-layers)))
+    (dolist (file (benedict-boundaries--files "core"))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (dolist (feature (benedict-boundaries--buffer-declarations))
+          (when-let* ((layer (gethash feature feature-layers)))
+            (ert-info ((format "%s declares %s" file feature))
+              (should (equal layer "core")))))))))
 
 (ert-deftest benedict-boundaries-every-layer-is-covered ()
   "`benedict-boundaries-layer-dependencies' must not fall behind the tree."

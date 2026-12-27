@@ -2182,8 +2182,8 @@ capability field.  A `reasoning-p` hint alone never implies control support.
 It installs retry and invokes the explicit workspace constructor with named
 process, approval, model-control, and skill attachments; loaded structured-file
 and introspection modules register their tools.  Requiring the distro performs no
-session construction.  Interactive commands outside leaf `benedict.el` are
-autoloaded from that leaf.  `benedict-chat-new-project-session` delegates to
+session construction.  Each package owns the autoloads for its commands; the
+kernel does not name UI or distro commands.  `benedict-chat-new-project-session` delegates to
 this constructor, so the normal interactive project-session path receives the
 same default assembly.
 The matching distro resume entrypoint loads and registers those named
@@ -2705,15 +2705,10 @@ ERT throughout, run by `nix run .#test`. Requirements:
 - The reducer is tested by driving it with synthetic events and asserting state
   transitions directly, independent of any provider.
 
-The boundary test constrains `require` and nothing else. `declare-function` and
-an `autoload` cookie pointing at a higher layer create no load-time dependency
-and are the intended way for a lower layer to name something above it — the
-store does exactly that for the session accessor it consults. Say so in the test
-itself, or someone will eventually "fix" those by adding a `require`, which is
-the thing the test exists to prevent. The test should walk read forms rather than
-grep, so that a `require` inside `eval-when-compile`, `eval-and-compile`,
-`with-eval-after-load`, or a conditional is caught — those are where a violation
-would actually hide.
+The boundary test checks `require` across layers and, per SPEC-003 §1,
+prohibits kernel `declare-function` and `autoload` references to higher-layer
+libraries. It walks read forms so that references inside `eval-when-compile`,
+`eval-and-compile`, `with-eval-after-load`, or a conditional are caught.
 
 ---
 

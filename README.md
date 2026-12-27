@@ -51,8 +51,10 @@ package is included; the distro does not load a provider for you.
 ```
 
 `benedict-fake` is the offline scripted provider used by tests; it is not needed
-for the gateway. Install just `benedict-0.1.0.tar` if you only need the kernel.
-The [extension guide](docs/extending-benedict.org) describes the public APIs.
+for the gateway. Install just `benedict-0.1.0.tar` if you only need the kernel;
+it does not reserve chat or distro command names. The UI and distro packages
+provide their own generated autoloads when activated by `package.el`. The
+[extension guide](docs/extending-benedict.org) describes the public APIs.
 
 Markdown highlighting is optional. Nix supplies the `markdown` and
 `markdown-inline` tree-sitter grammars. Outside Nix, install both explicitly
