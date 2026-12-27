@@ -184,7 +184,7 @@ Signal `benedict-workspace-error' when an argument is invalid."
 TRANSCRIPT must have been validated by the store.  Summary source history is
 visited before the summary so compacting a configuration does not lose it."
   (let (configuration)
-    (dolist (entry (benedict-compact--source-path transcript head))
+    (dolist (entry (benedict-compact-transcript-history transcript head))
       (when-let* ((config (benedict-entry-meta-get entry :benedict-workspace)))
         (setq configuration config)))
     (copy-tree configuration)))

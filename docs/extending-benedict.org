@@ -34,6 +34,40 @@ These settings apply to subsequent checks, including existing distro sessions.
 Use positive integers for the tool limit and fallback window, a nonnegative
 integer for the reserve, and a ratio greater than zero and at most one.
 
+* Project associations in conversation history
+
+=benedict-project-history-root= reads a selected chronological entry path without
+changing the transcript or checking the filesystem.  It returns the latest
+project association, including an explicit nil detach, or the last legacy
+workspace root when no project event exists.  A missing root is returned as
+recorded; inspecting it does not replay the old profile or other configuration.
+
+=benedict-project-bind= associates a session with an existing directory, resolved
+through =project.el= (or the directory itself outside a project).  It captures
+the root in the session and appends a non-context event only when needed.  Pass
+nil as the directory for an explicit detach.  It works without a store writer;
+to persist the event, attach a writer before binding.  A caller resuming a
+missing root must explicitly choose relocation or detachment rather than
+silently using its current directory.
+
+When a session supplies =:benedict-recovery-journal=, binding verifies its
+current published head and any newly appended association.  If appending or
+verification exits unsuccessfully, binding does not update the session's root;
+further binds signal =benedict-project-error=.  Do not continue using that
+session.  Retire its writer and load the selected published history into a new
+session before retrying; a failed close may itself report an uncertain writer.
+Without a writer, reconstruct a new session from known-good history instead.
+A session without a journal cannot independently verify durable publication.
+
+For an ordinary transcript use =benedict-session-path=.  When summaries are
+present, use =benedict-compact-transcript-history= on a store-validated transcript,
+or =benedict-compact-history-path= on an attached stored session.  Pass that
+selected source history to both lookup and the optional HISTORY argument of
+=benedict-project-bind=; raw summary paths omit replaced events.  The caller is
+responsible for selecting the desired branch and validating stored history.
+These are association APIs only: the current workspace launch and operation
+dispatch remain unchanged until their later migration.
+
 * Why extend Benedict
 
 Benedict is deliberately tiny.  Its core runs conversations, tools, providers,

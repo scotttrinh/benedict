@@ -51,6 +51,69 @@ Signal `benedict-project-error' when the directory does not exist."
           (project-root project)
         directory)))))
 
+(defun benedict-project--history-root-value (value)
+  "Return VALUE if it is an absolute root string, otherwise nil."
+  (and (stringp value) (file-name-absolute-p value) value))
+
+(defun benedict-project--history-association (path)
+  "Return (PROJECT-EVENT-P . ROOT) for chronological history PATH."
+  (let (project-event project-root legacy-root)
+    (dolist (entry path)
+      (when (benedict-entry-meta-member entry :benedict-project-association)
+        (let ((root (benedict-entry-meta-get entry :benedict-project-association)))
+          (setq project-event t
+                project-root (benedict-project--history-root-value root))))
+      (let ((legacy (benedict-entry-meta-get entry :benedict-workspace)))
+        (when (and (proper-list-p legacy) (plist-member legacy :root))
+          (let ((root (plist-get legacy :root)))
+            (setq legacy-root (benedict-project--history-root-value root))))))
+    (cons project-event (if project-event project-root legacy-root))))
+
+(defun benedict-project-history-root (path)
+  "Return the project root in selected chronological history PATH, or nil.
+
+PATH is a list of transcript entries, not the whole transcript tree.  The last
+project association event supersedes all legacy `:benedict-workspace' roots;
+an explicit nil event detaches even if legacy metadata follows it.  Otherwise
+use the last legacy root.  A non-string or relative root is treated as nil,
+never as a reason to fall back to an older root.  Return missing roots unchanged without
+consulting the filesystem or replaying configuration.  For compacted history,
+PATH must include the validated source entries, in chronological order."
+  (cdr (benedict-project--history-association path)))
+
+(defun benedict-project-bind (session directory &optional history)
+  "Mutate SESSION by associating DIRECTORY, or detaching when it is nil.
+
+Resolve a non-nil DIRECTORY with `benedict-project-root' and capture the result
+in the `:benedict-project-root' session property.  Append a non-context project
+association note only when the association changes; an initial explicit detach
+is recorded so legacy metadata cannot later take precedence.  Return the root
+or nil.  HISTORY, when non-nil, is SESSION's selected chronological source
+history; otherwise use `benedict-session-path'.  Pass validated source history
+when the selected path contains compaction summaries, including without a writer.
+When SESSION has a `:benedict-recovery-journal' callback, call it with
+\(SESSION) to verify the current head and (SESSION ENTRY) after an append.
+If history inspection, event creation, hooks or verification exit nonlocally,
+discard SESSION and reload its published history;
+further binding on it signals `benedict-project-error'.  Signal that condition
+also if DIRECTORY does not exist; entry hooks and the journal may signal their
+own conditions."
+  (when (benedict-session-get session :benedict-project-bind-uncertain)
+    (signal 'benedict-project-error (list "Project association is uncertain; reload")))
+  (let ((root (and directory (benedict-project-root directory)))
+        (verify (benedict-session-get session :benedict-recovery-journal)))
+    (benedict-session-put session :benedict-project-bind-uncertain t)
+    (when verify (funcall verify session))
+    (let ((association (benedict-project--history-association
+                        (or history (benedict-session-path session)))))
+      (unless (and (equal root (cdr association)) (or root (car association)))
+        (let ((entry (benedict-session-note session "Project association"
+                                            (list :benedict-project-association root))))
+          (when verify (funcall verify session entry)))))
+    (benedict-session-put session :benedict-project-root root)
+    (benedict-session-put session :benedict-project-bind-uncertain nil)
+    root))
+
 (defmacro benedict-project-with-root (root &rest body)
   "Evaluate BODY with `default-directory' bound to absolute ROOT.
 

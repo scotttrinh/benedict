@@ -1,7 +1,8 @@
 # PLAN-003: Restore conversations under current configuration
 
-**Status:** Phase A verified at `28dfcdb`; B1 fixture verified at `f766aae`
-with 821/821 tests and lint passing. The remainder of phases B–G remains open.
+**Status:** Phase A verified at `28dfcdb`; B1 fixture verified at `f766aae`.
+B2 was verified at `1839331` with 849/849 offline tests and lint passing.
+C1 association work is in progress; the remaining C work and phases D–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -52,7 +53,7 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   no old behavior invoked. Test live reuse, independent writers, ambiguous tips,
   cancellation, interrupted operations, failed setup cleanup and stale cursors.
   Read-only inspection and cancellation leave the fixture byte-identical.
-- **B2 evidence (in progress):** The new store-only lifecycle test first failed
+- **B2 evidence:** The new store-only lifecycle test first failed
   with `void-function benedict-store-new-session`. It now exercises current model,
   tool and prompt on a fake-provider request, live reuse, independent writers,
   explicit legacy selection and unchanged fixture bytes, unsealed and unknown
@@ -69,7 +70,8 @@ Use fake providers and manual defer, never credentials or timing in ERT.
 - **Transitional limitation:** The existing workspace launch remains until E and
   retains its own live registry and cleanup ownership. Do not open the same
   conversation through both workspace and store lifecycle APIs in one image.
-  Full suite and lint remain for integration; Nix exercises Emacs 31.1, not 29.1.
+  At `1839331` the full offline suite passed 849/849 and lint passed. Nix
+  exercises Emacs 31.1, not the 29.1 floor.
 
 ## C. Project package — SPEC-003 §3
 
@@ -83,6 +85,26 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   after switching buffers. Test nested instructions, project/user skill precedence,
   resource containment and project use without a writer. Use synthetic transcript
   branches here; G checks persisted legacy pages.
+- **C1 evidence:** The new public association test first failed with
+  `void-function benedict-project-history-root`. It now covers selected synthetic
+  branches, missing and successive legacy roots, relocation, explicit detach,
+  unchanged association, project discovery, non-repository fallback and sessions
+  without a writer. A read-only store load after repeated summaries exercises
+  validated source history and detach preservation. Focused association, project
+  context, compact and workspace suites passed 65/65. Full suite and lint remain
+  for integration; Nix exercises Emacs 31.1, not 29.1. Directory dispatch wrappers,
+  skills/package consolidation and distro wiring remain later slices. The existing
+  project library's compact dependency predates C1; association lookup and binding
+  themselves do not require store operations. Callers must supply validated source
+  history when compaction hides events.
+- **C1 publication follow-up:** A managed-writer regression first failed because
+  retrying a detach after a pre-persistence entry hook error returned nil despite
+  the old root remaining on disk. Binding now checks an optional journal before
+  its unchanged check and after a new event; any nonlocal exit during event
+  publication requires a new session from published history. Tests cover error,
+  quit and throw before and after the writer hook, successful reload and retry,
+  silent append failure, an already-unpublished head, and unstored sessions.
+  The association, project context, compact and workspace suites passed 69/69.
 
 ## D. Current model and quiet budgets — SPEC-003 §§2, 5
 
