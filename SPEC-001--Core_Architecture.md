@@ -469,6 +469,13 @@ for the moves nothing else reports.
 | `benedict-request-prepare-functions` | `(request next fail) -> cancel-thunk-or-nil` |
 | `benedict-tool-result-filter-functions` | `(result invocation) -> result` |
 
+**Synchronous execution guards** — return values are ignored; a signal blocks
+execution. Guards are effect-free. `benedict-request-execution-guard-functions`
+receives `(session request)` after preparation and validation immediately before
+provider dispatch. `benedict-tool-execution-guard-functions` receives
+`(session invocation)` immediately before tool execution. A request invalidated
+by a guard is not dispatched.
+
 **Async intercept** — continuation-passing chain:
 
 | Hook | Signature |

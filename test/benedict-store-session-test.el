@@ -597,6 +597,24 @@ depend on the note reaching the store, which it does only because
                                          (format "benedict-test-resume-e0002@%s" page))))
                 (should (string-match-p "\\`[0-9a-f]\\{32\\}\\'" page))))))))))
 
+(ert-deftest benedict-store-session-slot-allows-distinct-transcript ()
+  "A low-level session may use a matching separate transcript and a store slot."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (benedict-test-with-store-dir directory
+        (benedict-store-session-test--installed
+          (let* ((store (benedict-store-open "separate" :directory directory))
+                 (transcript (benedict-transcript-create :session-id "separate"))
+                 (session (benedict-session-create :transcript transcript :store store)))
+            (benedict-transcript-set-namespace transcript "root")
+            (should-not (eq transcript (benedict-store-transcript store)))
+            (benedict-session-note session "persisted")
+            (benedict-store-close store)
+            (should (equal (mapcar #'benedict-entry-text
+                                   (benedict-transcript-path
+                                    (benedict-store-load "separate" :directory directory)))
+                           '("persisted")))))))))
+
 (ert-deftest benedict-store-session-detach-stops-slot-persistence ()
   "Detaching a session created with `:store' removes its persistence fallback."
   (benedict-test-with-clean-registries

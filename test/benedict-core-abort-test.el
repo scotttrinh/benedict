@@ -349,6 +349,75 @@ the stream between them.")
                        '("keep me")))
         (should (eq (benedict-session-state session) 'idle))))))
 
+(ert-deftest benedict-core-abort-observer-exits-still-cancel-and-finish ()
+  "An abort observer's error, quit or throw cannot strand held preparation."
+  (dolist (exit '(error quit throw))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
+               (session (benedict-session-create :model (benedict-provider-fake-model script)))
+               (cancelled 0) next request (ends 0))
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (value continue _fail)
+             (setq request value next continue)
+             (lambda () (cl-incf cancelled))))
+          (benedict-session-add-hook session 'benedict-run-end-functions
+                                     (lambda (_) (cl-incf ends)))
+          (benedict-session-submit session nil)
+          (benedict-test-drain)
+          (benedict-session-add-hook
+           session 'benedict-state-change-functions
+           (lambda (_ _old new)
+             (when (eq new 'stopping)
+               (pcase exit
+                 ('error (error "observer"))
+                 ('quit (signal 'quit nil))
+                 ('throw (throw 'abort-exit t))))))
+          (catch 'abort-exit (condition-case nil (benedict-session-abort session)
+                               ((error quit) nil)))
+          (benedict-test-drain)
+          (funcall next request)
+          (benedict-test-drain)
+          (should (= cancelled 1))
+          (should (= ends 1))
+          (should (eq (benedict-session-state session) 'idle))
+          (should-not (benedict-session-run session))
+          (should-not (benedict-provider-fake-requests script)))))))
+
+(ert-deftest benedict-core-abort-cancel-exits-still-finish ()
+  "A cancellation callback's error, quit or throw cannot strand the run."
+  (dolist (exit '(error quit throw))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
+               (session (benedict-session-create :model (benedict-provider-fake-model script)))
+               (cancelled 0) next request (ends 0))
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (value continue _fail)
+             (setq request value next continue)
+             (lambda ()
+               (cl-incf cancelled)
+               (pcase exit
+                 ('error (error "cancel"))
+                 ('quit (signal 'quit nil))
+                 ('throw (throw 'abort-exit t))))))
+          (benedict-session-add-hook session 'benedict-run-end-functions
+                                     (lambda (_) (cl-incf ends)))
+          (benedict-session-submit session nil)
+          (benedict-test-drain)
+          (catch 'abort-exit (condition-case nil (benedict-session-abort session)
+                               ((error quit) nil)))
+          (benedict-test-drain)
+          (funcall next request)
+          (benedict-test-drain)
+          (should (= cancelled 1))
+          (should (= ends 1))
+          (should (eq (benedict-session-state session) 'idle))
+          (should-not (benedict-session-run session))
+          (should-not (benedict-provider-fake-requests script)))))))
+
 (provide 'benedict-core-abort-test)
 
 ;;; benedict-core-abort-test.el ends here

@@ -26,6 +26,94 @@
                (benedict-tool-result
                 :content (benedict-tool-arg invocation :text)))))
 
+(ert-deftest benedict-core-request-guard-nonlocal-exit-cleans-owned-run ()
+  "A guard's quit or throw terminates its run, including asynchronous preparation."
+  (dolist (mode '(sync async))
+    (dolist (exit '(quit throw))
+      (benedict-test-with-clean-registries
+        (benedict-test-with-manual-defer
+          (let* ((script (benedict-provider-fake-script '(((:text "reused")))))
+                 (session (benedict-session-create :model (benedict-provider-fake-model script)))
+                 (guard (lambda (_session _request)
+                          (pcase exit
+                            ('quit (signal 'quit nil))
+                            ('throw (throw 'guard-exit t)))))
+                 next request preparation)
+            (when (eq mode 'async)
+              (setq preparation (lambda (value continue _fail)
+                                  (setq request value next continue) nil))
+              (benedict-session-add-hook session 'benedict-request-prepare-functions preparation))
+            (benedict-session-add-hook session 'benedict-request-execution-guard-functions guard)
+            (catch 'guard-exit
+              (condition-case nil
+                  (progn
+                    (benedict-session-submit session nil)
+                    (benedict-test-drain)
+                    (when next (funcall next request)))
+                (quit nil)))
+            (benedict-test-drain)
+            (should-not (benedict-provider-fake-requests script))
+            (should (eq (benedict-session-state session) 'idle))
+            (should-not (benedict-session-run session))
+            (benedict-session-remove-hook session 'benedict-request-execution-guard-functions guard)
+            (when preparation
+              (benedict-session-remove-hook session 'benedict-request-prepare-functions preparation))
+            (benedict-session-submit session "try again")
+            (benedict-test-drain)
+            (should (= 1 (length (benedict-provider-fake-requests script))))
+            (should (eq (benedict-session-state session) 'idle))))))))
+
+(ert-deftest benedict-core-request-guard-exit-preserves-replacement-run ()
+  "An old guard's error or throw must not affect a replacement run."
+  (dolist (exit '(error throw))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((script (benedict-provider-fake-script '(((:text "replacement")))))
+               (session (benedict-session-create :model (benedict-provider-fake-model script)))
+               guard)
+          (setq guard
+                (lambda (candidate _request)
+                  (benedict-session-remove-hook candidate 'benedict-request-execution-guard-functions guard)
+                  (benedict-session-abort candidate)
+                  (benedict-test-drain)
+                  (benedict-session-submit candidate "replacement")
+                  (pcase exit
+                    ('error (error "old guard failure"))
+                    ('throw (throw 'guard-exit t)))))
+          (benedict-session-add-hook session 'benedict-request-execution-guard-functions guard)
+          (benedict-session-submit session nil)
+          (catch 'guard-exit (benedict-test-step))
+          (should (eq (benedict-session-state session) 'provider-wait))
+          (should-not (benedict-session-last-error session))
+          (benedict-test-drain)
+          (should (eq (benedict-session-state session) 'idle))
+          (should-not (benedict-session-last-error session))
+          (should (= 1 (length (benedict-provider-fake-requests script)))))))))
+
+(ert-deftest benedict-core-request-execution-guard-can-stop-stream ()
+  "Final guards see the prepared request and can signal or invalidate the run."
+  (dolist (action '(signal abort))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
+               (session (benedict-session-create :model (benedict-provider-fake-model script)))
+               seen)
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (funcall next (plist-put request :system-prompt "prepared")) nil))
+          (benedict-session-add-hook
+           session 'benedict-request-execution-guard-functions
+           (lambda (guard-session request)
+             (setq seen (list guard-session (plist-get request :system-prompt)))
+             (if (eq action 'signal) (error "blocked")
+               (benedict-session-abort guard-session))))
+          (benedict-session-submit session "go")
+          (benedict-test-drain)
+          (should (equal seen (list session "prepared")))
+          (should-not (benedict-provider-fake-requests script))
+          (should (eq (benedict-session-state session) 'idle)))))))
+
 ;;;; Exit criterion: a multi-turn run with tool calls
 
 (ert-deftest benedict-core-multi-turn-run-with-tool-calls ()

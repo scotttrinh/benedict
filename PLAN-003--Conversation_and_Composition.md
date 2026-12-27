@@ -1,7 +1,8 @@
 # PLAN-003: Restore conversations under current configuration
 
-**Status:** Phase A verified at `28dfcdb`; B1 fixture captured and verified.
-The remainder of phases B–G remains open. Branch `first-release`, baseline `8906795`.
+**Status:** Phase A verified at `28dfcdb`; B1 fixture verified at `f766aae`
+with 821/821 tests and lint passing. The remainder of phases B–G remains open.
+Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
 installed-chat, compatibility and live checks are not closed by this plan.
@@ -51,6 +52,24 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   no old behavior invoked. Test live reuse, independent writers, ambiguous tips,
   cancellation, interrupted operations, failed setup cleanup and stale cursors.
   Read-only inspection and cancellation leave the fixture byte-identical.
+- **B2 evidence (in progress):** The new store-only lifecycle test first failed
+  with `void-function benedict-store-new-session`. It now exercises current model,
+  tool and prompt on a fake-provider request, live reuse, independent writers,
+  explicit legacy selection and unchanged fixture bytes, unsealed and unknown
+  histories, stale/foreign tips, ownership, setup error/quit/throw cleanup,
+  publication failure and coexistence with global store hooks. A second test first
+  exposed the budget's occupied terminal preparation slot. A generic synchronous
+  pre-stream guard now checks publication after preparation without competing for
+  that slot; the budget-note failure and run-invalidation tests pass. Focused core,
+  session, store, budget and workspace suites passed 143/143; an earlier run with
+  store races and legacy inspection passed 74/74. The packaging suite passed 9/9,
+  including an installed store with only kernel, recovery and store installed. Existing `benedict-store-session-continue-rechecks-the-selected-cursor`,
+  `benedict-store-race-*` and `benedict-workspace-approval-rechecks-intent-at-handler-entry`
+  cover preserved cursor, concurrent writer and effect-boundary contracts.
+- **Transitional limitation:** The existing workspace launch remains until E and
+  retains its own live registry and cleanup ownership. Do not open the same
+  conversation through both workspace and store lifecycle APIs in one image.
+  Full suite and lint remain for integration; Nix exercises Emacs 31.1, not 29.1.
 
 ## C. Project package — SPEC-003 §3
 

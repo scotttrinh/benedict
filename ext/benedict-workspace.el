@@ -403,47 +403,16 @@ and quits from individual cleanup callbacks."
       (funcall fail
                (cons 'benedict-workspace-recovery-required
                      (mapcar (lambda (issue) (plist-get issue :message)) issues))))
-     ((not (benedict-workspace--published-head-p benedict-current-session))
+     ((not (benedict-store-published-head-p benedict-current-session))
       (condition-case condition
-          (benedict-workspace--verify-publication benedict-current-session)
+          (benedict-store-verify-publication benedict-current-session)
         (error (funcall fail condition))))
      (t (benedict-project-with-root root (funcall next request)))))
   nil)
 
-(defun benedict-workspace--published-head-p (session)
-  "Return non-nil when SESSION's active head is published by a live writer."
-  (let ((store (benedict-store-for-session session)))
-    (and store (eq (benedict-store-state store) 'active)
-         (equal (benedict-store-last-id store) (benedict-session-head session)))))
-
-(defun benedict-workspace--verify-publication (session &optional entry)
-  "Retire an uncertain SESSION writer and signal `benedict-store-error'.
-When ENTRY is supplied, it must also remain on the published active path."
-  (unless (and (benedict-workspace--published-head-p session)
-               (or (null entry) (memq entry (benedict-session-path session))))
-    (let ((store (benedict-store-for-session session)))
-      (when (and store (eq (benedict-store-state store) 'active))
-        (setf (benedict-store-state store) 'failed)))
-    (signal 'benedict-store-error (list "Workspace publication is uncertain; reload"))))
-
-(defun benedict-workspace--guard-intent (session _invocation)
-  "Signal `benedict-store-error' unless SESSION published its original intent."
-  (let* ((run (benedict-session-run session))
-         (entry (and run (benedict-run-assistant-entry run)))
-         (intent (and run (benedict-run-tool-intent run))))
-    (benedict-workspace--verify-publication session)
-    (unless (and entry intent
-                 (equal (benedict-entry-id entry) (plist-get intent :entry-id))
-                 (memq entry (benedict-session-path session))
-                 (seq-some (lambda (call)
-                             (and (equal (plist-get call :id) (plist-get intent :id))
-                                  (eq (plist-get call :name) (plist-get intent :name))))
-                           (benedict-entry-tool-calls entry)))
-      (signal 'benedict-store-error (list "Tool intent is not on the published path")))))
-
 (defun benedict-workspace--dispatch-in-root (invocation next)
   "Dispatch INVOCATION through NEXT with the workspace root as cwd."
-  (benedict-workspace--guard-intent benedict-current-session invocation)
+  (benedict-store-guard-intent benedict-current-session invocation)
   (benedict-project-with-root
       (benedict-session-get benedict-current-session :benedict-project-root)
     (funcall next invocation)))
@@ -453,14 +422,16 @@ When ENTRY is supplied, it must also remain on the published active path."
   (benedict-session-put session :benedict-project-root root)
   (benedict-session-put session :benedict-recovery-issues issues)
   (benedict-session-put session :benedict-unknown-tool-calls unknown)
-  (benedict-session-put session :benedict-recovery-journal #'benedict-workspace--verify-publication)
+  (benedict-session-put session :benedict-recovery-journal #'benedict-store-verify-publication)
   (benedict-session-put session :benedict-workspace nil)
   (benedict-session-add-hook session 'benedict-request-prepare-functions
                              #'benedict-workspace--prepare-request most-positive-fixnum)
   (benedict-session-add-hook session 'benedict-tool-dispatch-functions
                              #'benedict-workspace--dispatch-in-root most-positive-fixnum)
   (benedict-session-set-terminal-hook session 'benedict-tool-execution-guard-functions
-                                      #'benedict-workspace--guard-intent)
+                                      #'benedict-store-guard-intent)
+  (benedict-session-set-terminal-hook session 'benedict-request-execution-guard-functions
+                                      #'benedict-store-guard-request)
   session)
 
 (cl-defun benedict-workspace-create (&key directory model (tool-profile 'all)
@@ -497,10 +468,10 @@ configuration note, which is the session's first entry.  Signal
             (benedict-store-install)
             (benedict-store-attach session store)
             (benedict-session-put session :benedict-recovery-journal
-                                  #'benedict-workspace--verify-publication)
+                                  #'benedict-store-verify-publication)
             (let ((entry (benedict-session-note session "Project session configuration"
                                                (list :benedict-workspace config))))
-              (benedict-workspace--verify-publication session entry))
+              (benedict-store-verify-publication session entry))
             (let ((assembly (benedict-workspace--assemble-extensions session config nil)))
               (setq issues (plist-get assembly :issues)
                     attached (plist-get assembly :attached)))
@@ -569,7 +540,7 @@ histories."
               (benedict-store-install)
               (benedict-store-attach session store)
               (benedict-session-put session :benedict-recovery-journal
-                                    #'benedict-workspace--verify-publication)
+                                    #'benedict-store-verify-publication)
               (unless issues
                 (let ((assembly (benedict-workspace--assemble-extensions session config issues)))
                   (setq issues (plist-get assembly :issues)
@@ -612,7 +583,7 @@ when reconstruction is not successful."
   (unless (benedict-workspace-issues workspace)
     (signal 'benedict-workspace-recovery-required
             (list "Workspace has no active recovery issues")))
-  (benedict-workspace--verify-publication (benedict-workspace-session workspace))
+  (benedict-store-verify-publication (benedict-workspace-session workspace))
   (let* ((old (benedict-workspace-configuration workspace))
          (config (copy-tree old)))
     (dolist (key '(:root :model :tool-profile :system-prompt :extensions))
@@ -665,7 +636,7 @@ when reconstruction is not successful."
             (let ((entry (benedict-session-note
                           session "Repaired project session configuration"
                           (list :benedict-workspace config))))
-              (benedict-workspace--verify-publication session entry))
+              (benedict-store-verify-publication session entry))
             (setf (benedict-workspace-root workspace) root
                   (benedict-workspace-configuration workspace) config
                   (benedict-workspace-issues workspace) nil
@@ -702,7 +673,7 @@ when reconstruction is not successful."
 A failed or uncertain writer is not ready; reopen from a snapshot to continue."
   (and (not (benedict-workspace-closed workspace))
        (null (benedict-workspace-issues workspace))
-       (benedict-workspace--published-head-p (benedict-workspace-session workspace))
+       (benedict-store-published-head-p (benedict-workspace-session workspace))
        (benedict-session-model (benedict-workspace-session workspace)) t))
 
 (defun benedict-workspace-list (&optional root directory)

@@ -4,7 +4,7 @@
 
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-recovery "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -20,20 +20,7 @@
 (require 'xdg)
 (require 'benedict)
 (require 'benedict-message)
-
-;; The store identifies a session only by object identity, and never reads its
-;; slots.  That is what lets the kernel keep the store as an opaque handle, and
-;; what lets these tests use any object at all as a stand-in for a session.
-;;
-;; Named rather than required, deliberately.  Reading a log is useful with no
-;; kernel loaded at all -- a session browser or a test -- and
-;; `declare-function' plus these `defvar' declarations create no load-time
-;; dependency.  `add-hook' works on a hook variable that is not yet bound, so
-;; `benedict-store-install' is correct whether or not the kernel is present.
-(declare-function benedict-session-store "benedict-session" (session))
-(declare-function benedict-session-p "benedict-session" (object))
-(defvar benedict-entry-end-functions)
-(defvar benedict-head-change-functions)
+(require 'benedict-recovery)
 
 ;;;; Errors
 
@@ -133,7 +120,7 @@ When CREATE is non-nil, create a missing directory with private modes."
       (with-file-modes #o700 (make-directory directory t)))
     (unless (file-directory-p directory)
       (signal 'benedict-store-error (list "Not a store directory" directory)))
-    (setq directory (file-truename directory))
+    (setq directory (directory-file-name (file-truename directory)))
     (benedict-store--local-path directory)
     (let ((attributes (file-attributes directory 'integer)))
       (unless (and (= (file-attribute-user-id attributes) (user-uid))
@@ -867,13 +854,30 @@ caller may use any object at all as a stand-in for a session."
            (benedict-session-p session)
            (benedict-session-store session))))
 
+(defun benedict-store--owner-p (session store)
+  "Return non-nil if SESSION may write through STORE."
+  (or (not (benedict-session-p session))
+      (let ((owned (benedict-session-get session :benedict-store-live-writer)))
+        (or (null owned)
+            (and (eq owned store)
+                 (benedict-store-p store)
+                 (eq (benedict-store-transcript store)
+                     (benedict-session-transcript session)))))))
+
+(defun benedict-store--check-owner (session store)
+  "Signal `benedict-store-error' unless SESSION may write through STORE."
+  (unless (benedict-store--owner-p session store)
+    (signal 'benedict-store-error (list "Session writer ownership changed" session))))
+
 (defun benedict-store-on-entry-end (session entry)
   "Persist ENTRY for SESSION.  Return ENTRY.
 
 Intended for `benedict-entry-end-functions', whose calling convention is
 \(SESSION ENTRY) and whose return value is ignored.  Does nothing when
-SESSION has no store, so it is safe to install globally."
+SESSION has no store, so it is safe to install globally.  Signal
+`benedict-store-error' if a session does not own its attached writer."
   (when-let* ((store (benedict-store-for-session session)))
+    (benedict-store--check-owner session store)
     (benedict-store-append store entry))
   entry)
 
@@ -883,8 +887,10 @@ SESSION has no store, so it is safe to install globally."
 Intended for `benedict-head-change-functions', whose calling convention
 is \(SESSION OLD-ID NEW-ID); OLD is ignored, since the log records where
 head went rather than how it moved.  Does nothing when SESSION has no
-store."
+store.  Signal `benedict-store-error' if a session does not own its attached
+writer."
   (when-let* ((store (benedict-store-for-session session)))
+    (benedict-store--check-owner session store)
     (benedict-store-set-head store new))
   new)
 
@@ -904,11 +910,186 @@ twice, or reloading this file, subscribes nothing twice."
   t)
 
 (defun benedict-store-uninstall ()
-  "Unsubscribe the store from the kernel's hooks.  Return t.
-Sessions keep their stores; nothing further is written to them."
+  "Unsubscribe the store from the kernel's global hooks.  Return t.
+Sessions keep their stores.  Sessions created by the store lifecycle have
+session-local persistence hooks and continue writing after this call."
   (remove-hook 'benedict-entry-end-functions #'benedict-store-on-entry-end)
   (remove-hook 'benedict-head-change-functions #'benedict-store-on-head-change)
   t)
+
+(defvar benedict-store--live (make-hash-table :test #'equal)
+  "Live sessions indexed by canonical directory and conversation ID.")
+
+(defun benedict-store--session-key (directory id &optional create)
+  "Return the canonical key for ID in DIRECTORY, optionally creating DIRECTORY."
+  (benedict-store--check-session-id id)
+  (cons (directory-file-name
+         (benedict-store--private-directory (or directory (benedict-store--directory)) create))
+        id))
+
+(defun benedict-store-published-head-p (session)
+  "Return non-nil when SESSION's active head is published by an active writer."
+  (let ((store (benedict-store-for-session session)))
+    (and (benedict-store-p store) (eq (benedict-store-state store) 'active)
+         (benedict-store--owner-p session store)
+         (equal (benedict-store-last-id store) (benedict-session-head session)))))
+
+(defun benedict-store-verify-publication (session &optional entry)
+  "Verify SESSION's published head and optional ENTRY, retiring an uncertain writer.
+Signal `benedict-store-error' when publication is uncertain or ENTRY is not on
+SESSION's active path.  Mutates the writer on failure."
+  (when-let* ((store (benedict-store-for-session session)))
+    (benedict-store--check-owner session store))
+  (unless (and (benedict-store-published-head-p session)
+               (or (null entry) (memq entry (benedict-session-path session))))
+    (let ((store (benedict-store-for-session session)))
+      (when (and (benedict-store-p store) (eq (benedict-store-state store) 'active))
+        (setf (benedict-store-state store) 'failed)))
+    (signal 'benedict-store-error (list "Publication is uncertain; reload"))))
+
+(defun benedict-store-guard-intent (session _invocation)
+  "Retire an uncertain writer while checking SESSION's tool intent for INVOCATION.
+For `benedict-tool-execution-guard-functions'; its return value is ignored.
+Signal `benedict-store-error' if publication or the original intent is uncertain."
+  (let* ((run (benedict-session-run session))
+         (entry (and run (benedict-run-assistant-entry run)))
+         (intent (and run (benedict-run-tool-intent run))))
+    (benedict-store-verify-publication session)
+    (unless (and entry intent
+                 (equal (benedict-entry-id entry) (plist-get intent :entry-id))
+                 (memq entry (benedict-session-path session))
+                 (seq-some (lambda (call)
+                             (and (equal (plist-get call :id) (plist-get intent :id))
+                                  (eq (plist-get call :name) (plist-get intent :name))))
+                           (benedict-entry-tool-calls entry)))
+      (signal 'benedict-store-error (list "Tool intent is not on the published path")))))
+
+(defun benedict-store-guard-request (session _request)
+  "Retire an uncertain writer while checking SESSION before dispatching REQUEST.
+For `benedict-request-execution-guard-functions'; its return value is ignored.
+Signal `benedict-store-error' when publication is uncertain."
+  (benedict-store-verify-publication session))
+
+(defun benedict-store--start-session (store model tools system-prompt setup)
+  "Adopt STORE and configure its session with MODEL, TOOLS, SYSTEM-PROMPT and SETUP."
+  (let (session hooks terminal-hooks properties completed)
+    (unwind-protect
+        (progn
+          (setq session (benedict-session-create
+                         :transcript (benedict-store-transcript store)
+                         :model model :tools tools :system-prompt system-prompt)
+                hooks (copy-tree (benedict-session-hooks session))
+                terminal-hooks (copy-tree (benedict-session-terminal-hooks session))
+                properties (copy-tree (benedict-session-properties session)))
+          (benedict-session-put session :benedict-store-live-writer store)
+          (benedict-store-attach session store)
+          (benedict-session-add-hook session 'benedict-entry-end-functions
+                                     #'benedict-store-on-entry-end)
+          (benedict-session-add-hook session 'benedict-head-change-functions
+                                     #'benedict-store-on-head-change)
+          (benedict-session-set-terminal-hook session 'benedict-request-execution-guard-functions
+                                              #'benedict-store-guard-request)
+          (benedict-session-set-terminal-hook session 'benedict-tool-execution-guard-functions
+                                              #'benedict-store-guard-intent)
+          (benedict-session-put session :benedict-recovery-journal #'benedict-store-verify-publication)
+          (when setup (funcall setup session))
+          (unless (eq store (benedict-store-for-session session))
+            (signal 'benedict-store-error (list "Session writer ownership changed" session)))
+          (benedict-store-verify-publication session)
+          (let ((key (benedict-store--session-key
+                      (file-name-directory (directory-file-name (benedict-store-file store)))
+                      (benedict-session-id session))))
+            (when (gethash key benedict-store--live)
+              (signal 'benedict-store-error (list "Session already live" key)))
+            (benedict-session-put session :benedict-store-live-key key)
+            (puthash key session benedict-store--live))
+          (setq completed t)
+          session)
+      (unless completed
+        (unwind-protect
+            (when session
+              (unwind-protect
+                  (condition-case nil
+                      (benedict-session-abort session t)
+                    ((error quit) nil))
+                (unwind-protect (benedict-store-detach session)
+                  (setf (benedict-session-hooks session) hooks
+                        (benedict-session-terminal-hooks session) terminal-hooks
+                        (benedict-session-properties session) properties))))
+          (when (eq (benedict-store-state store) 'active)
+            (unwind-protect
+                (condition-case nil (benedict-store-close store) ((error quit) nil))
+              (when (eq (benedict-store-state store) 'active)
+                (setf (benedict-store-state store) 'failed)))))))))
+
+(cl-defun benedict-store-new-session (&key directory model tools system-prompt setup)
+  "Create a stored session under DIRECTORY with current MODEL, TOOLS and SYSTEM-PROMPT.
+SETUP, if non-nil, is called with the attached session before registration.
+Return the kernel session.  On setup failure or nonlocal exit, detach and retire
+its writer, invalidate any run started during setup, and restore its hooks and
+properties.  Signal `benedict-store-error' for persistence failures and
+propagate configuration and setup conditions."
+  (benedict-store--start-session (benedict-store-create :directory directory)
+                                 model tools system-prompt setup))
+
+(cl-defun benedict-store-resume-session (id &key directory tip model tools system-prompt setup)
+  "Return the live session for ID, or continue its selected history under DIRECTORY.
+A live session is returned unchanged before examining TIP or configuration.
+Otherwise TIP explicitly chooses a validated position.  Without TIP, require
+one sealed tip with no unknown calls or operations; signal
+`benedict-store-choice-required' with the tips otherwise, before writing.
+MODEL, TOOLS, SYSTEM-PROMPT and SETUP configure today's session, not history.
+SETUP receives the attached session; failures unwind the writer and session
+hooks and properties.  Signal `benedict-store-error' for invalid histories or
+ownership, and propagate configuration and setup conditions."
+  (let* ((key (benedict-store--session-key directory id))
+         (live (gethash key benedict-store--live)))
+    (or live
+        (let* ((tips (benedict-store-snapshot-tips
+                      (benedict-store-snapshot id :directory (car key))))
+               (selected (or tip (and (= (length tips) 1) (car tips))))
+               (history (and selected (benedict-store-load id :directory (car key) :tip selected))))
+          (unless (or tip
+                      (and selected (benedict-store-tip-sealed selected)
+                           (let ((probe (benedict-session-create :transcript history)))
+                             (and (null (benedict-recovery-unknown-tool-calls probe))
+                                  (null (benedict-recovery-unknown-operations probe))))))
+            (signal 'benedict-store-choice-required (list tips)))
+          (let ((current (benedict-session-create :transcript history :model model :tools tools
+                                                  :system-prompt system-prompt)))
+            (benedict-store--start-session (benedict-store-continue selected)
+                                           (benedict-session-model current)
+                                           tools system-prompt setup))))))
+
+(defun benedict-store-close-session (session)
+  "Seal and detach idle SESSION if it still owns its live writer; return SESSION.
+A stale or already closed session is unchanged.  Signal `benedict-store-error'
+if the session is busy, has queued input, or its writer no longer matches its
+registration."
+  (let* ((key (benedict-session-get session :benedict-store-live-key))
+         (owner (and key (gethash key benedict-store--live))))
+    (when (eq session owner)
+      (unless (and (eq (benedict-session-state session) 'idle)
+                   (null (benedict-session-run session))
+                   (not (benedict-session-queued-p session)))
+        (signal 'benedict-store-error (list "Session is busy or has queued input" session)))
+      (let ((store (benedict-store-for-session session)))
+        (unless (and (benedict-store-p store)
+                     (eq store (benedict-session-get session :benedict-store-live-writer))
+                     (equal key (benedict-store--session-key
+                                 (file-name-directory (directory-file-name (benedict-store-file store)))
+                                 (benedict-store-session-id store)))
+                     (eq (benedict-store-transcript store) (benedict-session-transcript session)))
+          (signal 'benedict-store-error (list "Session writer ownership changed" session)))
+        (unwind-protect
+            (progn
+              (benedict-store-verify-publication session)
+              (benedict-store-close store (benedict-session-head session)))
+          (unless (eq (benedict-store-state store) 'active)
+            (benedict-store-detach session)
+            (when (eq session (gethash key benedict-store--live))
+              (remhash key benedict-store--live)))))))
+  session)
 
 (provide 'benedict-store)
 

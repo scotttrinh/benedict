@@ -283,6 +283,8 @@ so that concurrent sessions in one test do not pollute each other."
     benedict-context-filter-functions
     benedict-request-filter-functions
     benedict-request-prepare-functions
+    benedict-request-execution-guard-functions
+    benedict-tool-execution-guard-functions
     benedict-tool-result-filter-functions
     benedict-tool-dispatch-functions
     benedict-http-result-filter-functions
@@ -397,6 +399,7 @@ also restores the retry installation flags associated with its restored
 hooks."
   (declare (indent 0) (debug body))
   `(let ((benedict-workspace--live (make-hash-table :test #'equal))
+         (benedict-store--live (make-hash-table :test #'equal))
          (benedict-test--snapshot (benedict-test--snapshot-registrations))
          (benedict-test--retry-loaded (boundp 'benedict-retry--installed))
          (benedict-test--retry-installed

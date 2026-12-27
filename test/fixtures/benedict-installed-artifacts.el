@@ -61,6 +61,28 @@
                      "benedict-ui" "benedict-distro" "vui"))
     (should-not (locate-library library))))
 
+(defun benedict-installed-artifacts-store (artifacts)
+  "Install ARTIFACTS alone and round-trip a session without the distro."
+  (mapc #'package-install-file artifacts)
+  (require 'benedict-store)
+  (let* ((directory (make-temp-file "installed-store-" t))
+         (session (benedict-store-new-session :directory directory :system-prompt "first"))
+         (id (benedict-session-id session)))
+    (unwind-protect
+        (progn
+          (benedict-session-note session "stored")
+          (benedict-store-close-session session)
+          (let ((resumed (benedict-store-resume-session id :directory directory
+                                                         :system-prompt "second")))
+            (should (equal (benedict-session-system-prompt resumed) "second"))
+            (should (equal (mapcar #'benedict-entry-text (benedict-session-path resumed))
+                           '("stored")))
+            (benedict-store-close-session resumed))
+          (mapc #'benedict-installed-artifacts--path '(benedict benedict-recovery benedict-store))
+          (dolist (library '("benedict-workspace" "benedict-project" "benedict-distro"))
+            (should-not (locate-library library))))
+      (delete-directory directory t))))
+
 (defun benedict-installed-artifacts-install (vui-source artifacts)
   "Install VUI-SOURCE and local ARTIFACTS in dependency order."
   (should-not (locate-library "vui"))

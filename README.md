@@ -61,6 +61,39 @@ Markdown highlighting is optional. Nix supplies the `markdown` and
 with `M-x markdown-ts-mode-install-parsers` if desired. Without them chat stays
 readable as plain text; no separate `markdown-mode` package is needed.
 
+## Store sessions without the distro
+
+Install the `benedict`, `benedict-recovery`, and `benedict-store` artifacts in
+that order. The store returns ordinary kernel sessions; the caller supplies the
+current model, tools, prompt, and optional setup function. It does not execute
+configuration recorded in a transcript.
+
+```elisp
+(require 'benedict-store)
+(let* ((session (benedict-store-new-session :model my-model :tools my-tools
+                                             :system-prompt "Current instructions"))
+       (id (benedict-session-id session)))
+  (benedict-session-note session "Remember this")
+  (benedict-store-close-session session)
+  (benedict-store-resume-session id :model my-model :tools my-tools))
+```
+
+A live session is reused without reconfiguration. For competing, unsealed, or
+uncertain histories, `benedict-store-resume-session` signals
+`benedict-store-choice-required` before writing; inspect
+`benedict-store-snapshot` and pass the chosen `:tip` to continue. Selecting a
+tip acknowledges uncertainty; it does not retry effects or restore grants.
+`benedict-store-load` remains read-only, and low-level `benedict-store-open`
+continues to create a writer rather than a session. Close a session only when
+idle. Setup callbacks must manage any external resources they create; the store
+rolls back session hooks and properties and retires the writer on failure.
+
+The existing project-chat launch still uses workspace assembly until phase E of
+PLAN-003. Its live registry is separate from the store lifecycle registry: do
+not open the same conversation through both APIs in one Emacs image. The old
+workspace path still reconstructs its recorded configuration; the store API
+does not.
+
 ## Configure a provider
 
 Put the following in your Emacs init file after package activation:

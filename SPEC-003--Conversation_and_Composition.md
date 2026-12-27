@@ -58,6 +58,14 @@ read-only inspection separate from attaching a writer.
   prompts or tool profiles. Unknown metadata remains inert and round-trips.
   Compaction must retain the facts needed to resume the selected branch.
 
+The kernel offers synchronous `benedict-request-execution-guard-functions` with
+`(SESSION REQUEST)` after final request validation and preparation, immediately
+before provider dispatch; `REQUEST` is borrowed read-only. Return values are
+ignored; a signal or invalidation of
+the owning run prevents dispatch. Guards do not perform effects. This permits a
+store to verify publication after another extension's terminal preparation,
+without the kernel depending on persistence or changing terminal-hook ownership.
+
 Retire `benedict-workspace` once its callers migrate. Its single root and tip
 filter never represented a group of projects. No new workspace abstraction.
 

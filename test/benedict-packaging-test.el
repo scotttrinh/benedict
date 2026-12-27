@@ -95,6 +95,19 @@
            root `(benedict-installed-artifacts-kernel ,artifact)))
       (delete-directory root t))))
 
+(ert-deftest benedict-packaging-store-lifecycle-installs-alone ()
+  "Store lifecycle runs with only its declared installed dependencies."
+  (let ((root (make-temp-file "benedict-installed-store-" t)))
+    (unwind-protect
+        (let ((artifacts
+               (mapcar (lambda (spec)
+                         (benedict-package-build spec (expand-file-name "tarballs" root)))
+                       (benedict-packaging-test--dependency-closure
+                        (benedict-packaging-test--spec 'benedict-store)))))
+          (benedict-packaging-test--installed-child
+           root `(benedict-installed-artifacts-store ',artifacts)))
+      (delete-directory root t))))
+
 (defun benedict-packaging-test--with-installed-distro (function)
   "Install artifacts in a disposable root and call FUNCTION with that root."
   (let* ((root (make-temp-file "benedict-installed-distro-" t))

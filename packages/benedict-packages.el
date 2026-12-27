@@ -65,7 +65,7 @@
                 (benedict-transport "0.1.0")))
     (benedict-store
      :feature benedict-store :files ("ext/benedict-store.el")
-     :requires ((emacs "29.1") (benedict "0.1.0")))
+     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-recovery "0.1.0")))
     (benedict-compact
      :feature benedict-compact :files ("ext/benedict-compact.el")
      :requires ((emacs "29.1") (benedict "0.1.0") (benedict-store "0.1.0")))

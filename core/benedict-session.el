@@ -224,6 +224,13 @@ summarizing live here.")
 
 ;;;; Hooks -- asynchronous intercept
 
+(defvar benedict-request-execution-guard-functions nil
+  "Synchronous guards called as (SESSION REQUEST) immediately before dispatch.
+REQUEST is the final validated request after preparation, borrowed read-only.
+Return values are ignored; a guard signals to prevent the provider stream from
+starting.  Guards must not perform effects and may invalidate the run, which
+prevents dispatch.")
+
 (defvar benedict-tool-execution-guard-functions nil
   "Synchronous guards called as (SESSION INVOCATION) immediately before execution.
 Return values are ignored.  A guard signals to prevent the handler from running;

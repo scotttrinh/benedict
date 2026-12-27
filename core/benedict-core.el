@@ -386,46 +386,59 @@ Signal `benedict-session-error' when SESSION has no model."
     (when input (benedict-core--emit-user-entry session input))
     (benedict-core--start-run session))))
 
-(defun benedict-session-abort (session)
+(defun benedict-session-abort (session &optional discard-queued)
   "Ask SESSION to stop its run as soon as it can.  Return the session state.
 
 Cancels any active stream, finalizes a partial entry with stop reason `aborted',
 and ignores later results from outstanding tools.  Return immediately; the run
 ends on a later event-loop turn.  Abort during terminal notification is a
-no-op because that run is already ending."
-  (unless (or (and (eq (benedict-session-state session) 'idle)
-                   (null (benedict-session-run session)))
-              (eq (benedict-session-state session) 'stopping)
-              (and (benedict-session-run session)
-                   (benedict-run-terminal-notified
-                    (benedict-session-run session))))
-    (setf (benedict-session-stop-reason session) 'aborted)
-    (let ((transition-error nil))
-      (condition-case error
-          (benedict-core--set-state session 'stopping)
-        (error (setq transition-error error)))
-      (if transition-error
-          (benedict-core--fail-run session transition-error)
-        (progn
-          (when-let* ((run (benedict-session-run session)))
-            (setf (benedict-run-generation run)
-                  (cl-incf benedict-core--generation-counter))
-            (when-let* ((cancel (benedict-run-stream-cancel run)))
-              (setf (benedict-run-stream-cancel run) nil)
+no-op because that run is already ending.  Cancellation and finalization are
+still arranged if a state observer or cancellation callback exits nonlocally;
+quits and throws propagate after cleanup is arranged.  When DISCARD-QUEUED is
+non-nil, discard steering and follow-ups and invalidate deferred idle restarts,
+even when SESSION is idle or abort exits nonlocally."
+  (unwind-protect
+      (unless (or (and (eq (benedict-session-state session) 'idle)
+                       (null (benedict-session-run session)))
+                  (eq (benedict-session-state session) 'stopping)
+                  (and (benedict-session-run session)
+                       (benedict-run-terminal-notified
+                        (benedict-session-run session))))
+        (setf (benedict-session-stop-reason session) 'aborted)
+        (let ((transition-error nil))
+          (unwind-protect
               (condition-case error
-                  (funcall cancel)
-                (error
-                 (benedict-core--record-error session error)
-                 (setf (benedict-session-stop-reason session) 'error))))
-            (when-let* ((cancel (benedict-run-preparation-cancel run)))
-              (setf (benedict-run-preparation-cancel run) nil
-                    (benedict-run-preparation-active run) nil)
-              (condition-case error
-                  (funcall cancel)
-                (error
-                 (benedict-core--record-error session error)
-                 (setf (benedict-session-stop-reason session) 'error)))))
-          (benedict-core--defer session)))))
+                  (benedict-core--set-state session 'stopping)
+                (error (setq transition-error error)))
+            (when transition-error
+              (benedict-core--record-error session transition-error))
+            (unwind-protect
+                (when-let* ((run (benedict-session-run session)))
+                  (setf (benedict-run-generation run)
+                        (cl-incf benedict-core--generation-counter))
+                  (unwind-protect
+                      (when-let* ((cancel (benedict-run-stream-cancel run)))
+                        (setf (benedict-run-stream-cancel run) nil)
+                        (condition-case error
+                            (funcall cancel)
+                          (error
+                           (benedict-core--record-error session error)
+                           (setf (benedict-session-stop-reason session) 'error))))
+                    (when-let* ((cancel (benedict-run-preparation-cancel run)))
+                      (setf (benedict-run-preparation-cancel run) nil
+                            (benedict-run-preparation-active run) nil)
+                      (condition-case error
+                          (funcall cancel)
+                        (error
+                         (benedict-core--record-error session error)
+                         (setf (benedict-session-stop-reason session) 'error))))))
+              (if transition-error
+                  (benedict-core--fail-run session transition-error)
+                (benedict-core--defer session))))))
+    (when discard-queued
+      (setf (benedict-session-steer-queue session) nil
+            (benedict-session-follow-up-queue session) nil)
+      (cl-incf (benedict-session-terminal-epoch session))))
   (benedict-session-state session))
 
 (defun benedict-core--start-run (session)
@@ -641,15 +654,25 @@ keeps one error path rather than two."
                                (benedict-run-preparation-active run))
                       (setf (benedict-run-preparation-active run) nil
                             (benedict-run-preparation-cancel run) nil)
-                      (condition-case prepare-error
-                          (benedict-core--dispatch-prepared-request
-                           session run generation prepared)
-                        (error
-                         (benedict-core--record-error session prepare-error)
-                         (benedict-core--receive
-                          session generation
-                          (list :type :error :reason 'error
-                                :message (error-message-string prepare-error)))))))
+                      (let (completed)
+                        (unwind-protect
+                            (prog1
+                                (condition-case prepare-error
+                                    (benedict-core--dispatch-prepared-request
+                                     session run generation prepared)
+                                  (error
+                                   (when (benedict-core--request-owned-p session run generation)
+                                     (benedict-core--record-error session prepare-error)
+                                     (benedict-core--receive
+                                      session generation
+                                      (list :type :error :reason 'error
+                                            :message (error-message-string prepare-error))))))
+                              (setq completed t))
+                          (when (and (not completed)
+                                     (benedict-core--request-owned-p session run generation))
+                            (benedict-core--fail-run
+                             session '(benedict-session-error
+                                       "Request dispatch exited nonlocally")))))))
                   (lambda (condition)
                     (when (and (benedict-core--request-owned-p
                                 session run generation)
@@ -671,8 +694,8 @@ keeps one error path rather than two."
               (when (functionp cancel)
                 (benedict-core--cancel-invalid-request session cancel))))))
     (error
-     (benedict-core--record-error session error)
      (when (benedict-core--request-owned-p session run generation)
+       (benedict-core--record-error session error)
        (benedict-core--receive
         session generation
         (list :type :error :reason 'error
@@ -685,6 +708,8 @@ keeps one error path rather than two."
   (plist-put request :tools
              (benedict-core--normalize-tools (plist-get request :tools)))
   (benedict-core--validate-request request)
+  (when (benedict-core--request-owned-p session run generation)
+    (benedict-hook-run session 'benedict-request-execution-guard-functions request))
   (let* ((model (plist-get request :model))
          (tools (plist-get request :tools))
          (origin (list :provider (benedict-model-provider model)
