@@ -36,9 +36,89 @@
   "Return the tools in the coding profile."
   (copy-sequence benedict-distro-coding-tools))
 
-(defconst benedict-distro-default-system-prompt
-  "You work inside a live Emacs image.  eval-elisp evaluates in that image.  Use introspection tools to learn the live API.  Changes can live in the session, the image, or on disk; choose the appropriate scope for the task.  Inspect relevant code and rules, preserve user edits, prefer structured tools, verify changes, and report what remains unverified."
-  "Default instruction for a new distro project session.")
+(defcustom benedict-distro-coding-prompt
+  "Inspect relevant code and rules, preserve user edits, use available tools as appropriate, verify changes, and report what remains unverified."
+  "Coding guidance included by `benedict-distro-default-prompt'."
+  :type 'string :group 'benedict)
+
+(defun benedict-distro-environment-prompt (request)
+  "Return environment information for REQUEST in the current operation directory."
+  (format "You are Benedict, an assistant running in Emacs.\nWorking directory: %s\nModel: %s\nPlatform: %s\nEmacs version: %s"
+          default-directory (benedict-model-id (plist-get request :model))
+          system-type emacs-version))
+
+(defcustom benedict-distro-environment-prompt-function
+  #'benedict-distro-environment-prompt
+  "Function producing environment text for the default prompt.
+Called with a context plist containing `:session', `:model' and `:entries' in
+the current operation directory; return a string.  Replace this function to
+control the entire environment section."
+  :type 'function :group 'benedict)
+
+(defun benedict-distro-default-prompt (request)
+  "Return default system instructions for prompt context REQUEST.
+Compose `benedict-distro-environment-prompt-function' and
+`benedict-distro-coding-prompt'; neither adds tool schemas."
+  (concat (funcall benedict-distro-environment-prompt-function request)
+          "\n\n" benedict-distro-coding-prompt))
+
+(defcustom benedict-distro-default-system-prompt #'benedict-distro-default-prompt
+  "Default distro instructions: nil, a string, or a function of the request.
+A function receives a plist with `:session', `:model' and `:entries' in the
+project operation directory and must return a string or nil.  It may be called
+again if request preparation routes to a different model and its generated text
+remains uniquely identifiable in the filtered prompt.  Multiple copies are
+filter-owned and are left unchanged.  Explicit constructor instructions
+override this value."
+  :type '(choice (const nil) string function) :group 'benedict)
+
+(defun benedict-distro--prompt-context (entries session)
+  "Mutate SESSION's generated instructions before request filters see ENTRIES."
+  (let* ((state (benedict-session-get session :benedict-distro-prompt))
+         (current (benedict-session-system-prompt session))
+         (source (cond ((functionp current) current)
+                       ((and state (equal current (plist-get state :text)))
+                        (plist-get state :source)))))
+    (if (not source)
+        (benedict-session-put session :benedict-distro-prompt nil)
+      (let* ((request (list :entries entries :model (benedict-session-model session)
+                            :session session))
+             (root (benedict-session-get session :benedict-project-root))
+             (text (if root
+                       (benedict-project-with-root root (funcall source request))
+                     (funcall source request))))
+        (setf (benedict-session-system-prompt session) text)
+        (benedict-session-put session :benedict-distro-prompt
+                              (list :source source :text text :model (plist-get request :model)))))
+    entries))
+
+(defun benedict-distro--prepare-prompt (request next _fail)
+  "Refresh a unique generated span in REQUEST after routing, then call NEXT.
+Leave nil, replacements and ambiguous copies unchanged."
+  (let* ((session (plist-get request :session))
+         (state (benedict-session-get session :benedict-distro-prompt))
+         (generated (plist-get state :text))
+         (prompt (plist-get request :system-prompt))
+         (position (and (stringp generated) (stringp prompt)
+                        (if (zerop (length generated))
+                            (and (equal prompt generated) 0)
+                          (string-search generated prompt)))))
+    (when (and state position
+               (not (eq (plist-get request :model) (plist-get state :model)))
+               (or (zerop (length generated))
+                   (not (string-search generated prompt (1+ position)))))
+      (let ((updated (funcall (plist-get state :source)
+                              (list :entries (plist-get request :entries)
+                                    :model (plist-get request :model)
+                                    :session session))))
+        (setq request
+              (plist-put (copy-sequence request) :system-prompt
+                         (if (equal prompt generated)
+                             updated
+                           (concat (substring prompt 0 position) updated
+                                   (substring prompt (+ position (length generated)))))))))
+    (funcall next request))
+  nil)
 
 (defconst benedict-distro-configurations
   '((coding . benedict-distro-coding)
@@ -146,7 +226,15 @@ propagate conditions documented by `benedict-distro-coding'."
                  (eq (benedict-session-state session) 'idle)
                  (null (benedict-session-run session))
                  (not (benedict-session-queued-p session)))
-      (signal 'benedict-error (list "Session configuration must not start or queue work")))))
+      (signal 'benedict-error (list "Session configuration must not start or queue work"))))
+  (when (functionp (benedict-session-system-prompt session))
+    (benedict-session-put session :benedict-distro-prompt
+                          (list :source (benedict-session-system-prompt session) :text ""))
+    (setf (benedict-session-system-prompt session) ""))
+  (benedict-session-add-hook session 'benedict-context-filter-functions
+                             #'benedict-distro--prompt-context most-positive-fixnum)
+  (benedict-session-add-hook session 'benedict-request-prepare-functions
+                             #'benedict-distro--prepare-prompt most-positive-fixnum))
 
 ;;;###autoload
 (cl-defun benedict-distro-new-session
@@ -157,7 +245,11 @@ propagate conditions documented by `benedict-distro-coding'."
 STORE-DIRECTORY selects persistence; DIRECTORY selects a project and defaults
 to `default-directory'.  MODEL must be an already resolved `benedict-model';
 use `benedict-models-read' or resolve a name before calling this constructor.
-SYSTEM-PROMPT replaces the default even when explicitly nil.  CONFIGURE is a
+SYSTEM-PROMPT replaces the default even when explicitly nil.  It may be a string,
+nil, or a function of a context plist containing `:session', `:model' and
+`:entries', returning string or nil.  It can be called again if routing changes
+the model and the generated text remains uniquely identifiable; ambiguous copies
+are filter-owned.  No text is added to an explicit prompt.  CONFIGURE is a
 session function or a name in `benedict-distro-configurations'; it defaults to
 `coding'.  It must configure only, without starting a run or queuing input.
 No chat buffer is opened or request dispatched by the constructor.  Return the

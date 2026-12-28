@@ -103,8 +103,11 @@ stored kernel sessions, without opening chat or contacting a provider. Supply an
 already resolved model object (for example, selected with `benedict-models-read`
 before construction). `:store-directory` selects the store; `:directory`
 selects the project. The current prompt can be replaced with `:system-prompt`,
-including nil. Configure with `coding` (the default), `coding-with-eval`, or an
-ordinary session function such as `(lambda (session) (benedict-distro-coding
+including nil, a string, or a function of a context plist (`:session`, `:model`,
+`:entries`) returning a string or nil. The default is generated per request; its
+environment function and coding text are separately customizable as `benedict-distro-environment-prompt-function`
+and `benedict-distro-coding-prompt`. Configure with `coding` (the default),
+`coding-with-eval`, or an ordinary session function such as `(lambda (session) (benedict-distro-coding
 session) ...)`. The functions `benedict-distro-coding` and
 `benedict-distro-coding-with-eval` may also be composed directly.
 

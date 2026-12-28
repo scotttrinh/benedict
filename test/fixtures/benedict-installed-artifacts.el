@@ -593,7 +593,8 @@
            (ids (sort (mapcar #'benedict-tool-id (plist-get request :tools))
                       (lambda (a b) (string< (symbol-name a) (symbol-name b)))))
            (actual-prompt (plist-get request :system-prompt)))
-      (should (equal actual-prompt (benedict-session-system-prompt session)))
+      (unless (eq prompt 'default)
+        (should (equal actual-prompt (benedict-session-system-prompt session))))
       (should (equal ids (sort (append benedict-installed-artifacts--coding-tools
                                        (when (eq kind 'eval) '(eval-elisp)))
                                (lambda (a b) (string< (symbol-name a) (symbol-name b))))))
@@ -612,8 +613,8 @@
       (if (eq prompt 'default)
           (progn
             (should (stringp actual-prompt))
-            (dolist (term '("emacs" "introspection" "session" "image" "disk"
-                            "inspect" "code" "rules" "preserve" "user edits" "structured" "verif" "unverified"))
+            (dolist (term '("benedict" "emacs" "working directory" "model" "platform"
+                            "inspect" "code" "rules" "preserve" "user edits" "tools" "verif" "unverified"))
               (should (string-match-p (regexp-quote term) (downcase actual-prompt)))))
         (should (equal actual-prompt prompt))))))
 
@@ -1065,13 +1066,12 @@
     (benedict-installed-artifacts--send-and-check session buffer "Installed test prompt")
     (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
                    "This is **installed-bold**."))
-    (let ((prompt (benedict-session-system-prompt session)))
+    (let ((prompt (plist-get (benedict-provider-fake-last-request
+                               (benedict-provider-fake-script-of model)) :system-prompt)))
       (should (stringp prompt))
-      (dolist (term '("Emacs" "eval-elisp" "introspection" "session" "image" "disk"))
+      (dolist (term '("Benedict" "Emacs" "Working directory" "Model" "Platform"))
         (should (string-search term prompt)))
-      (should (equal prompt (plist-get (car (benedict-provider-fake-requests
-                                            (benedict-provider-fake-script-of model)))
-                                      :system-prompt))))
+      (should-not (string-search "eval-elisp" prompt)))
     (benedict-installed-artifacts--navigation session buffer model (benedict-session-get workspace :benedict-project-root))
     (benedict-installed-artifacts--profile-cases model nil)
     (benedict-installed-artifacts--failed-process model)
@@ -1106,10 +1106,12 @@
                     (ensure-list (get-text-property (match-beginning 0) 'face)))))
     (benedict-installed-artifacts--send-and-check
      session (benedict-chat-buffer-for-session session) "Resumed test prompt")
-    (let ((prompt (benedict-session-system-prompt session)))
+    (let ((prompt (plist-get (benedict-provider-fake-last-request
+                               (benedict-provider-fake-script-of model)) :system-prompt)))
       (should (stringp prompt))
-      (dolist (term '("Emacs" "eval-elisp" "introspection" "session" "image" "disk"))
-        (should (string-search term prompt))))
+      (dolist (term '("Benedict" "Emacs" "Working directory" "Model" "Platform"))
+        (should (string-search term prompt)))
+      (should-not (string-search "eval-elisp" prompt)))
     (benedict-installed-artifacts--profile-cases model t)
     (benedict-store-close-session workspace)
     (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))

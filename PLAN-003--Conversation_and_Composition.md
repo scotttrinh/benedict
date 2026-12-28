@@ -591,13 +591,35 @@ Use fake providers and manual defer, never credentials or timing in ERT.
 - **F2 legacy removals:** Both legacy directory assertions failed before the fix.
   Inactive events no longer inherit the project at removal time, and new notices
   omit directories. New, historical and orphan cases pass across two requests.
-  Focused suites passed 117/117; lint passed.
+  Focused suites passed 117/117; lint passed. F2 was published at `04482fd`;
+  the full offline suite passed 961/961 and lint passed.
 
 ## G. Installed experience — A–F; SPEC-003 §§1–6
 
 - Supply replaceable distro environment and coding prompts. Inspect the first
   outbound request for directory, model, platform, Emacs version and truthful
   guidance. Test model changes, explicit text and explicit nil. No kernel prompt.
+  **G1 evidence:** The initial serialized Responses tests failed on the missing
+  directory and an unresolved custom prompt function. The distro now generates
+  replaceable environment and coding text per request without claiming eval is
+  enabled. Fresh, switched and resumed fake-provider requests check serialized
+  instructions and native tools; explicit nil, text, functions, routing, filter
+  replacement and configuration overrides are covered. A filter regression first
+  received a function instead of text; a tool-selection regression first evaluated
+  a dynamic selection twice. Both now pass. The focused prompt, session, safety,
+  budget, models and packaging suites passed 81/81; a second focused prompt,
+  project-context, skills, compact and boundaries run passed 124/124. Lint
+  passed. The full suite was not rerun for G1; Nix uses Emacs 31.1, not the
+  29.1 floor.
+  **G1 round-one follow-up:** Serialized prepend and append cases first sent
+  `first-model` in the generated instructions with `routed-model` on the wire.
+  Preparation now replaces only one uniquely identifiable, intact generated span;
+  surrounding guidance and wholesale overrides, including nil, remain unchanged.
+  An empty source is refreshed only when the entire prompt is empty; nil is not
+  used as a marker. Multiple copies are ambiguous and filter-owned, so they remain
+  unchanged and may contain the old model. Serialized tests cover these cases and
+  a generator returning nil. The focused prompt, session, safety, budget, models
+  and packaging suites passed 89/89; lint passed. The full suite was not rerun.
 - Run the old page fixture through installed chat. Verify tip-specific roots,
   missing-root handling, no replay, fresh configuration, live reuse and the first
   streamed reply. Start in one directory, choose another and compare chat,
