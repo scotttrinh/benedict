@@ -11,8 +11,9 @@ lint and GitHub verification passing. E1 was verified at `18ae9cf` with 914/914
 offline tests, lint and GitHub verification passing. E2 was verified at `0da8360` with 919/919 offline tests, lint and GitHub
 verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
   lint and GitHub verification passing. E4a was verified at `05e7ce9` with
-  926/926 offline tests, lint and GitHub verification passing; E4b–E4c and
-  phases F–G remain open.
+  926/926 offline tests, lint and GitHub verification passing. E4b1 was verified
+  at `e725de7` with 926/926 offline tests, lint and GitHub verification passing;
+  E4b2–E4c and phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -305,8 +306,54 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   provider dispatch when an association is unpublished. The store checks at the
   deferred dispatch boundary, not necessarily synchronously on submission.
   The shared test helper still loads workspace, and its standalone artifact and
-  other historical suites remain for later E4 work. The parent runs the full
-  suite; these focused checks use Emacs 31.1, not the 29.1 floor.
+  other historical suites remain for later E4 work. At `e725de7` the full offline
+  suite passed 926/926, lint and GitHub verification passed. These checks use
+  Emacs 31.1, not the 29.1 floor.
+- **E4b2 evidence:** Replaced the 17 workspace live tests with nine owner-level
+  cases, including parameterized cases, in `test/benedict-distro-live-test.el`. The new suite passed
+  9/9; it and the distro session, store lifecycle/effects, project association
+  and chat composition suites passed 75/75. Lint passed. No production bug was
+  discovered and no red regression was needed; preserved contracts had the old
+  suite as their baseline. The parent runs the full suite. Checks use Emacs 31.1,
+  not the 29.1 floor. Workspace's artifact and other old suites remain for later E4 work.
+- **E4b2 contract map:** Names below omit the `benedict-workspace-` prefix of
+  the removed tests. `live-reuse-close-and-buffer-death` maps to
+  `benedict-distro-live-reuse-close-and-buffer-death` (including alias lookup,
+  draft, buffer death, busy close and stale close); `live-distinguishes-stores-with-equal-ids`
+  maps to its distro-live namesake. `closed-session-cannot-dispatch` and
+  `close-publication-failure-retires-writer` map to their distro-live namesakes;
+  the former now reports `benedict-store-error`, not `benedict-workspace-closed`.
+  `failed-create-retires-attachments`, `failed-resume-retires-attachments`, and
+  `quit-during-assembly-unwinds` map to
+  `benedict-distro-live-failed-new-configuration-retires-writer` and
+  `benedict-distro-live-failed-resume-configuration-retires-writer`, for error,
+  quit and throw.
+- The removed repair gate has no equivalent: `closed-recovery-cannot-be-repaired`
+  is replaced by current configuration and explicit missing-root relocation or
+  detachment in `benedict-distro-session-current-configuration` and
+  `benedict-distro-session-missing-root-requires-choice`.
+  `quit-during-repair-restores-runtime` maps to
+  `benedict-distro-live-failed-relocation-configuration` and
+  `benedict-project-bind-failed-publication-requires-reload`: a successfully
+  published relocation is durable even if later configuration quits; there is no
+  transactional workspace repair or restoration of its old runtime.
+  `repair-quit-keeps-retired-store-retired` maps to
+  `benedict-project-bind-failed-publication-requires-reload` and
+  `benedict-store-effect-retired-writer-refuses-configuration`.
+- `close-continues-after-cleanup-quit`,
+  `failed-construction-continues-after-cleanup-quit`,
+  `failed-assembly-continues-after-cleanup-quit`,
+  `close-detaches-after-cleanup-nonlocal-exit`,
+  `failed-create-retires-after-cleanup-nonlocal-exit`,
+  `failed-assembly-runs-cleanups-after-throw`, and
+  `repair-runs-cleanups-after-throw` map to
+  `benedict-distro-live-close-cleanup-nonlocal-exits` and
+  `benedict-distro-live-failed-setup-cleanup-nonlocal-exits`, each parameterized
+  over error/quit/throw, plus the relocation and publication cases above. Distro
+  cleanup runs its remaining first-party cleanups and the store retires its writer;
+  arbitrary workspace extension registration and repair cleanup are removed, not
+  reproduced as an extension registry. User configuration owns any resources it
+  creates outside the distro's cleanup contract.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,
