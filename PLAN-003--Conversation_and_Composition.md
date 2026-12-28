@@ -5,7 +5,9 @@ B2 was verified at `1839331` with 849/849 offline tests and lint passing.
 C1 was verified at `444e986` with 859/859 offline tests and lint passing.
 C2 was verified at `b1f4fcc` with 881/881 offline tests and lint passing.
 C3 was verified at `16f96a4` with 883/883 offline tests, lint and GitHub
-verification passing. D1 has focused verification; D2 and phases E–G remain open.
+verification passing. D1 was verified at `452dbd9` with 891/891 offline tests,
+lint and GitHub verification passing. D2 has focused verification; phases E–G
+remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -160,13 +162,25 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   passed 113/113, including selected-branch switches, configuration precedence,
   root repair, unavailable models and explicit current store configuration. The packaging suite passed
   12/12, including separately installed models and headless without workspace,
-  and compacted installed chat resume. Lint passed. These use Emacs 31.1, not
-  the 29.1 floor; the parent runs the full suite. The transitional workspace
+  and compacted installed chat resume. At `452dbd9` the full offline suite passed
+  891/891, lint passed and GitHub verification passed. These use Emacs 31.1, not
+  the 29.1 floor. The transitional workspace
   launcher still assembles recorded workspace settings until E; it only uses the
   branch switch as a model suggestion, and its recovery flow handles an
   unavailable suggestion. The standalone store lifecycle does not replay it.
 - **D2:** Stop `benedict-budget--prepare` publishing routine estimates. Keep estimation,
   hard stops and warning transitions. Test the accessor separately from the UI.
+- **D2 evidence:** The new quiet-requests test first failed with two routine note
+  entries in the transcript; it passed after the hook stopped publishing them.
+  The combined-stop regression then first failed with one warning instead of two:
+  a below-threshold request stopped by the tool-turn limit had not re-armed the
+  warning. Re-arming now precedes the stop checks. The budget, store lifecycle and
+  compaction suites passed 54/54, covering that sequence, repeated requests,
+  pre-dispatch exhaustion and a deliberately unpublished real warning. The
+  installed packaging suite passed 12/12, including quiet chat, the visible warning
+  and hard stop, and separate actual usage in the header. Lint passed. The parent
+  runs the full suite. These checks use Emacs 31.1, not the headless 29.1 floor.
+  Warning state is session-local and resets on resume.
 - **Exit:** Switch models without workspace installed. Multiple normal requests
   add no estimate entries; warn once on crossing, re-arm below threshold, and
   block exhaustion before provider dispatch. Preserve actual usage reporting.

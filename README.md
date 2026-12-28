@@ -153,8 +153,11 @@ The default `coding` profile offers `artifact-read`, `describe`, `edit-file`,
 `process-wait`, `read-file`, `read-skill-resource`, `search`, and `write-file`.
 It does not include `eval-elisp`. The finite tool-turn budget defaults to 20;
 after that stop, submit new user input with `C-c C-s` to continue. A retry
-alone does not reset it. The context estimate is not an exact provider token
-count. Use `C-c C-k` for manual compaction, or start a fresh session or choose a
+alone does not reset it. Context estimates are available via
+`benedict-budget-session-estimate` and are not exact provider token counts;
+chat warns at the threshold instead of displaying routine estimates. Its header
+shows provider-reported usage separately when available. Use `C-c C-k` for manual
+compaction, or start a fresh session or choose a
 larger model (`C-c C-m`) if the hard context budget is exhausted.
 
 ## Local profiles

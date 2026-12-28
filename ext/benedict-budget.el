@@ -81,8 +81,9 @@ settings, or `benedict-tool-unknown' for an unregistered tool ID."
           :window window :unknown (not (and (integerp known) (> known 0))))))
 
 (defun benedict-budget-session-estimate (session)
-  "Return SESSION's most recent prepared context estimate, or nil.
-The plist has the fields documented by `benedict-budget-estimate'."
+  "Return a copy of SESSION's most recent prepared context estimate, or nil.
+The plist has the fields documented by `benedict-budget-estimate'.  This is an
+estimate, not provider-reported usage, and is updated even for blocked requests."
   (copy-sequence (benedict-session-get session :benedict-budget-estimate)))
 
 (defun benedict-budget--context-description (estimate)
@@ -144,8 +145,11 @@ Signal `benedict-budget-exhausted' after a visible note when over budget."
          (estimate (benedict-budget-estimate request))
          (description (benedict-budget--context-description estimate))
          (total (plist-get estimate :total))
-         (window (plist-get estimate :window)))
+         (window (plist-get estimate :window))
+         (above (>= total (* benedict-budget-soft-ratio window))))
     (benedict-session-put session :benedict-budget-estimate estimate)
+    (unless above
+      (benedict-session-put session :benedict-budget-warned nil))
     (cond
      ((benedict-budget--exhausted-p session)
       (let ((reason (benedict-budget--reason)))
@@ -154,12 +158,14 @@ Signal `benedict-budget-exhausted' after a visible note when over budget."
      ((> total window)
       (let ((reason (concat description "; context limit reached; compact the idle session, start a fresh session or select a larger model")))
         (benedict-session-note session reason)
+        (benedict-session-put session :benedict-budget-warned t)
         (signal 'benedict-budget-context-exhausted (list reason))))
      (t
-      (benedict-session-note
-       session (concat description
-                       (when (>= total (* benedict-budget-soft-ratio window))
-                         "; warning: compact the idle session with M-x benedict-chat-compact or start a fresh session before reaching the limit")))
+      (when (and above (not (benedict-session-get session :benedict-budget-warned)))
+        (benedict-session-note
+         session (concat description
+                         "; warning: compact the idle session with M-x benedict-chat-compact or start a fresh session before reaching the limit"))
+        (benedict-session-put session :benedict-budget-warned t))
       (funcall next request))))
   nil)
 
@@ -167,7 +173,9 @@ Signal `benedict-budget-exhausted' after a visible note when over budget."
   "Mutate SESSION by attaching budget policy idempotently; return SESSION.
 Signal `benedict-error' for an invalid configured tool-turn limit.  The policy
 reads current settings on each check.  New user input, not a nil retry, resets
-the tool-turn count.  The terminal preparation hook checks the final request."
+the tool-turn count.  The terminal preparation hook checks the final request.
+Each session warns once at or above the soft threshold, re-arming after a check
+below it; hard stops are explained separately.  Warning state is not persisted."
   (benedict-budget-limit)
   (benedict-session-add-hook session 'benedict-continue-predicate-functions
                              #'benedict-budget--continue)

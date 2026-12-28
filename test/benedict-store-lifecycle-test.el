@@ -293,28 +293,34 @@
           (should-error (benedict-store-close-session session) :type 'benedict-store-error))))))
 
 (ert-deftest benedict-store-lifecycle-budget-final-note-must-be-published ()
-  "Budget and persistence compose; an unpublished final note blocks dispatch."
+  "An unpublished budget threshold warning blocks dispatch."
   (benedict-test-with-clean-registries
     (benedict-test-with-manual-defer
       (benedict-test-with-store-dir directory
-        (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
+        (let* ((benedict-budget-output-reserve 0)
+               (benedict-budget-soft-ratio 0.00001)
+               (script (benedict-provider-fake-script '(((:text "not sent")))))
                (session (benedict-store-new-session
-                         :directory directory :model (benedict-provider-fake-model script)
+                         :directory directory :model (benedict-provider-fake-model script :context-window 100000)
                          :setup #'benedict-budget-attach))
                (store (benedict-store-for-session session))
-               (append-entry (symbol-function 'benedict-store-append)))
+               (append-entry (symbol-function 'benedict-store-append))
+               warning)
           (cl-letf (((symbol-function 'benedict-store-append)
                      (lambda (writer entry)
-                       (unless (eq (benedict-entry-role entry) 'note)
+                       (if (and (eq (benedict-entry-role entry) 'note)
+                                (string-match-p "warning:" (benedict-entry-text entry)))
+                           (setq warning entry)
                          (funcall append-entry writer entry)))))
             (benedict-session-submit session "go")
             (benedict-test-drain))
+          (should warning)
           (should-not (benedict-provider-fake-requests script))
           (should (eq (benedict-store-state store) 'failed))
           (should-error (benedict-store-close-session session) :type 'benedict-store-error))))))
 
 (ert-deftest benedict-store-lifecycle-budget-success ()
-  "A store session with budget attached publishes its note before streaming."
+  "A store session with budget attached dispatches a normal request."
   (benedict-test-with-clean-registries
     (benedict-test-with-manual-defer
       (benedict-test-with-store-dir directory

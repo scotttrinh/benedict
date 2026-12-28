@@ -11,15 +11,19 @@ Before every provider dispatch, after request preparation, the installed budget
 estimates the final prompt, tool names, descriptions and schemas, and retained
 entries.  It counts one estimated token per UTF-8 byte of their printed canonical
 representation, plus 32 per tool or entry.  It reserves 4096 tokens for output,
-warns at 70% of the model window, and stops when the estimate plus reserve
-exceeds that window.  An unknown model window is labeled and uses 32768 tokens.
-The reserve is accounting only, not a provider output cap.  Estimates are not
-provider token counts, especially for images and protocol-specific framing;
-they cannot guarantee a request fits.  Chat displays the estimate; headless
-callers can inspect =benedict-budget-session-estimate= and
-=benedict-session-last-error=.  A local budget stop is not automatically retried.
-Until manual compaction exists, start a fresh session or choose a larger model
-when the context limit is reached.
+warns when crossing 70% of the model window, and stops when the estimate plus
+reserve exceeds that window.  A warning is emitted once while above the threshold;
+it re-arms when a later prepared request falls below it.  An unknown model window
+uses 32768 tokens and is labeled in warnings and hard stops.  Blocked requests are
+explained before dispatch.  The reserve is accounting only, not a provider output
+cap.  Estimates are not provider token counts, especially for images and
+protocol-specific framing; they cannot guarantee a request fits.  Routine estimates
+are not added to the transcript or model context.  Any caller can inspect the most
+recent prepared estimate, including a blocked one, with
+=benedict-budget-session-estimate=; =benedict-session-last-error= exposes the stop.
+Chat's header separately shows actual provider-reported usage when available.  A
+local budget stop is not automatically retried.  Use =M-x benedict-chat-compact=,
+start a fresh session or choose a larger model when the context limit is reached.
 
 Change defaults in your Emacs configuration, for example:
 
