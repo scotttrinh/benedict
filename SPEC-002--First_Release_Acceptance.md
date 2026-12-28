@@ -3,8 +3,9 @@
 **Status:** Proposed. These are release requirements, not a report of passing tests.
 
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the architecture. This spec selects
-what the first release must deliver. [PLAN-002](PLAN-002--First_Release.md) identifies
-the candidate, the known failures, and the order of work.
+what the first release must deliver. [SPEC-003](SPEC-003--Conversation_and_Composition.md)
+supersedes conflicting conversation, composition and packaging requirements.
+[PLAN-002](PLAN-002--First_Release.md) records the candidate and release evidence.
 
 ## The job Benedict must do
 
@@ -45,13 +46,13 @@ path. Without the optional Markdown grammars, chat displays plain text and does 
 try to install them. With highlighting enabled, untrusted fence labels never invoke
 native Emacs major modes (SPEC-001 §12.2).
 
-The distro's short default prompt covers the live Emacs environment and change
-lifetimes in SPEC-001 §10.4. It asks the agent to inspect relevant code and rules,
-preserve user edits, prefer structured tools, verify changes, and report what remains
-unverified. Tool descriptions explain individual operations. Tools and approval gates,
-not prompt text, enforce restrictions. An explicit prompt (including nil) replaces
-this default. On resume the caller supplies the current prompt; historical prompt
-choices are not replayed.
+The distro's replaceable default prompt identifies the agent and its working directory,
+model, platform and Emacs version (SPEC-001 §10.4). Its coding guidance asks the agent
+to inspect relevant code and rules, preserve user edits, use available tools, verify
+changes and report what remains unverified. It must not claim unavailable capabilities.
+Tool descriptions explain operations; tools and approval gates enforce restrictions.
+An explicit prompt (including nil) replaces the default without hidden text. On resume
+the caller supplies the current prompt; historical prompt choices are not replayed.
 
 New project chats default to a named `coding` profile: scoped reads and search,
 guarded file changes, process jobs and output inspection, and introspection. Loading
@@ -120,14 +121,16 @@ loss.
 
 The root `AGENTS.md` applies throughout the captured project. A structured file access
 selects applicable ancestor instructions for its canonical path, in root-to-nearest
-order. Editor snapshots and agent-initiated file access use the same rules. An unrelated
-sibling's instructions do not enter the next request. A link outside the root cannot
-introduce instructions.
+order. Editor snapshots and agent-initiated file access use the same rules. Discovery
+does not add unrelated sibling rules. Previously sent scope events remain chronological
+and are explicitly superseded when scope changes; they do not govern later mutations.
+A link outside the root cannot introduce instructions.
 
-If an edit targets a scope whose instructions the model has not received, the tool makes
-no change. It returns enough information for the next request to include the rules and
-for the model to propose the edit again. The same applies when instructions change or
-when two calls in one response target different scopes. Instructions and skills are
+If an edit targets a scope whose currently applicable instructions do not match those
+actually sent in the producing request, the tool makes no change. It returns enough
+information for the next request to include the rules and for the model to propose the
+edit again. The same applies when instructions change or when two calls in one response
+target different scopes. Instructions and skills are
 text, not authority to execute a command or grant permission. This contract covers
 structured tools; it does not imply that Benedict can interpret every path touched by
 arbitrary Elisp or shell code.
@@ -156,16 +159,21 @@ The default coding profile has a finite budget for consecutive tool-bearing turn
 Without new user input it stops at the limit and shows the reason. A new user
 submission, including queued steering when delivered, starts a fresh tool-turn budget.
 Tool results and automatic retries do not. New input never overrides the hard context
-limit. The distro shows estimated context use against the selected model's window, or
-identifies the window as unknown and uses a documented fallback budget. A soft warning
-offers manual compaction. A hard pre-dispatch check prevents a request known to exceed
-the configured budget, including after steering or a model switch. A warning is not a
-guarantee of an exact provider token count.
+limit. Estimates remain available through `benedict-budget-session-estimate`; routine
+estimates are not published as chat or model-context notes. An unknown model window
+uses a documented fallback. A soft-threshold crossing warns and offers manual compaction;
+it does not repeatedly warn while above the threshold and re-arms below it. Warning
+state is session-local and resets on resume. A hard pre-dispatch check explains and
+prevents a request estimated to exceed the configured
+budget, including after steering or a model switch. Estimates are not exact provider
+token counts.
 
 Manual compaction creates a summary branch using SPEC-001 §5.6. The old branch stays
 navigable. The new request retains the recent suffix, complete tool-call/result pairs,
-and active project and skill instructions exactly once. Resume reconstructs the same
-context. Aborting or failing to generate a summary leaves the original head usable.
+and reconstructs active project and skill context without duplicating retained notes.
+Previously sent, superseded events and opaque conversation or summary text are not
+necessarily erased. Resume reconstructs the selected branch's active context. Aborting
+or failing to generate a summary leaves the original head usable.
 Automatic summary generation at a soft threshold is optional for this release. The user
 chooses the thresholds and automation outside core.
 

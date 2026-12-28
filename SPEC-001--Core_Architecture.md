@@ -4,8 +4,9 @@
 **Scope:** Full-system specification and implementation guidance for the Benedict
 kernel, provider framework, extension mechanism, and packaging model.
 
-This document is standalone. It describes the system to be built, not the system
-that exists.
+This document describes the system to be built, not the system that exists.
+[SPEC-003](SPEC-003--Conversation_and_Composition.md) supersedes conflicting
+requirements for conversation restoration, composition and packaging.
 
 ---
 
@@ -849,9 +850,10 @@ queued input can override a continuation veto (§4.2).
 
 The table describes the automatic policy. For the first release,
 [SPEC-002 R7](SPEC-002--First_Release_Acceptance.md#r7-stop-a-runaway-run-and-continue-a-long-conversation)
-requires a warning at the soft threshold and a manual compaction command, not
-an automatic model call. Both policies preserve the original branch and enforce the hard
-limit. Thresholds belong to the extension.
+requires a warning on crossing the soft threshold and a manual compaction command,
+not an automatic model call or routine estimate notes. The warning re-arms below
+the threshold; the estimate remains available separately. Both policies preserve
+the original branch and enforce the hard limit. Thresholds belong to the extension.
 
 ---
 
@@ -2438,15 +2440,16 @@ the accepted risk in §13.3 inspectable after the fact.
 
 ### 10.4 System prompt
 
-The system prompt stays small. It states that the agent runs inside a live Emacs image; `eval-elisp`
-evaluates in that image; introspection tools are the way to learn the API; a
-change you make lives for the session, the image, or on disk, and choosing is
-part of the task (§9.6).
+The kernel supplies no system prompt text. The distro's replaceable default
+identifies Benedict and includes the working directory, model, platform and Emacs
+version, with coding guidance matching the available capabilities. It does not
+claim eval is enabled when it is not. An explicit prompt, including nil, replaces
+the default without a hidden prefix or suffix. Project context and native tool
+schemas are separate. Guidance about in-image eval and change lifetimes (§9.6)
+may be supplied where appropriate; tools and approval policies enforce restrictions.
 
-It does not state where extensions live or how they are loaded because the
-kernel does not know (§9.4). The package selected by the user supplies that
-information. Hard-coding a path in the system prompt would bypass the discovery
-mechanism.
+The kernel does not know where extensions live or how they are loaded (§9.4).
+The package selected by the user supplies that information when needed.
 
 The skills package makes the same decision for skill descriptions (§9.3.6). It
 exposes descriptions through discovery and reads full skill text on demand. It

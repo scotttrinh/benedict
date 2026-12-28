@@ -1,7 +1,12 @@
 # PLAN-003: Restore conversations under current configuration
 
-**Status:** Phase A verified at `28dfcdb`; B1 fixture verified at `f766aae`.
-B2 was verified at `1839331` with 849/849 offline tests and lint passing.
+**Status:** Implementation through G2 is complete at `405140c`; G3 reconciles the
+release documents with that evidence. Release acceptance remains open in PLAN-002.
+At that commit, 976/976 offline tests and lint
+passed on Nix Emacs 31.1. This does not verify Emacs 29.1 or the separately
+authorized live and manual release checks. Phase A was verified at `28dfcdb`;
+B1 fixture was verified at `f766aae`. B2 was verified at `1839331` with 849/849
+offline tests and lint passing.
 C1 was verified at `444e986` with 859/859 offline tests and lint passing.
 C2 was verified at `b1f4fcc` with 881/881 offline tests and lint passing.
 C3 was verified at `16f96a4` with 883/883 offline tests, lint and GitHub
@@ -16,8 +21,8 @@ verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
   E4b2 was verified at `ec41c50` with 918/918 offline tests, lint and GitHub
   verification passing. E4b3 was verified at `3cce275` with 898/898 offline
   tests, lint and GitHub verification passing. E4c was verified at `9112a28`
-  with 900/900 offline tests, lint and GitHub verification passing. Phase E is
-  complete; phases F–G remain open.
+  with 900/900 offline tests, lint and GitHub verification passing. At that
+  checkpoint Phase E was complete; phases F–G were still open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -655,7 +660,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   transcript entries. The legacy streaming helper already searches after a distinct
   user prompt for each run. The focused offline packaging suite passed 17/17 and
   lint passed on Nix Emacs 31.1; no production code changed. The full suite and
-  Emacs 29.1 were not run, and live checks remain unverified.
+  Emacs 29.1 were not run in that focused follow-up, and live checks remained
+  unverified. The subsequent full offline suite passed
+  976/976 and lint passed at `405140c` on Nix Emacs 31.1.
 - **Exit:** Full offline tests and lint pass. Reconcile affected SPEC-001/002
   passages and PLAN-002 status against evidence. Record Emacs version coverage;
   do not infer 29.1 compatibility from 31.1. Keep paid `nix run .#live` checks

@@ -1,10 +1,30 @@
 # PLAN-002: Ship the first coding release
 
-**Status:** Phases 0–3 verified; phases 4–8 remain open.
-[SPEC-002](SPEC-002--First_Release_Acceptance.md) defines the pass criteria.
+**Status:** Release qualification remains open. Phases 0–3 were verified at the
+historical checkpoints below; later implementation and offline evidence are tracked
+in [PLAN-003](PLAN-003--Conversation_and_Composition.md). [SPEC-002](SPEC-002--First_Release_Acceptance.md)
+defines the pass criteria, amended by [SPEC-003](SPEC-003--Conversation_and_Composition.md).
 [SPEC-001](SPEC-001--Core_Architecture.md) defines the kernel and extension contracts.
 
-## Handoff: phase 4 installed chat
+## Current release ledger
+
+At `405140c`, 976/976 offline tests and lint passed on
+Nix Emacs 31.1. Installed fake-provider tests exercise the coding workflow,
+streamed first reply, legacy branch selection and restart, and selected directory
+and local configuration across restart; see PLAN-003 G2 and
+`test/benedict-packaging-test.el`. These are offline evidence, not a live or
+manual release qualification. Workspace assembly and its artifact are retired;
+legacy project roots remain readable, while current configuration supplies behavior.
+Quiet budget warnings, current prompts and chronological project/skill context are
+covered by PLAN-003 D, F and G1.
+
+Still unverified for release: each artifact on its declared Emacs floor (including
+29.1); the clean-candidate artifact qualification and release record required by
+phase 8; the separately authorized `nix run .#live` smoke check and installed,
+interactive real-provider coding task. DD1/DD2 supervised-use observations remain
+separate feedback, not substitutes for these gates. No release acceptance is claimed.
+
+## Historical handoff: phase 4 installed chat
 
 Work on `first-release` in `../.workspaces/first-release` relative to `main`.
 Leave the separate `main` and `daily-driver` changes alone. Phase 2 ended at
@@ -86,7 +106,10 @@ version.
 
 ## Work sequence
 
-Paths below refer to the candidate tree. Keep each change with its regression test. Run
+The sequence below is the historical plan, not a current API or completion ledger;
+PLAN-003 records the replacement of workspace assembly, saved profiles and routine
+estimate display. Paths and caller sketches below refer to the candidate at that time.
+Keep each change with its regression test. Run
 the focused tests with `nix run .#test -- FILE...` before moving on. Do not add a
 skipped acceptance suite while its implementation is pending. Expand the
 installed-workflow test as each step starts passing.
