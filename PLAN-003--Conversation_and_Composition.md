@@ -444,9 +444,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   cannot authorize a write; repeated empty requests do not add notes. The focused
   project, compact, distro safety, association, runtime, skills, budget and
   installed-package suites passed 122/122, including bounded compaction. Lint
-  passed. Nix uses Emacs 31.1, not the 29.1 floor. F2 still owns skills' prepend behavior;
-  F1 does not establish a stable prefix across skill loads. The parent runs the
-  full suite; F1 full-suite verification is pending.
+  passed. Nix uses Emacs 31.1, not the 29.1 floor. F1 at `ee3b49b` passed the
+  full offline suite 921/921, lint and GitHub verification. F2 owns skills'
+  prepend behavior; F1 alone did not establish a stable prefix across skill loads.
 - **F1 review follow-up:** The serialized sibling-call regression first failed
   because only the last of two requested scopes reached the next request. A
   separate manual-summary regression first exposed both old scoped and legacy
@@ -480,6 +480,118 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   safety, association/runtime, compact, store summary/session/race, files,
   boundaries, budget, skills and packaging suites passed 216/216; lint and
   `git diff --check` passed. Nix exercises Emacs 31.1, not the 29.1 floor.
+- **F2 evidence:** A serialized Responses regression first showed a direct skill
+  selection moved ahead of the prior request. Project scopes and selected skills
+  now publish through one run-local queue in discovery order after all tool results;
+  unchanged selections add no event. Changed selections explicitly supersede their
+  predecessors; missing, unreadable and relocated definitions receive removal
+  events and cannot authorize resource access. Selected state follows the branch,
+  including pending selections, compaction and restart. Wire tests cover direct and
+  tool selection, repeated calls, project reads in both orders, real tool outputs,
+  source switches, edits, deletions and unchanged requests. The first combined
+  focused run passed 222/223; installed two-project recovery failed without its
+  diagnostic being retained in the captured output, then the packaging suite
+  passed 15/15 on rerun, and a combined rerun passed 223/223. The original failure's
+  cause remains unknown. A further regression first exposed a fork during event
+  publication leaking a later queued skill onto the new branch; a queue generation
+  now cancels the remaining publications. The final focused suite, including installed
+  artifacts, passed 224/224; lint and `git diff --check` passed. The full suite remains
+  for the parent; Nix exercises Emacs 31.1, not the headless 29.1 floor.
+- **F2 pre-review follow-up:** Restored the E1 assertion that detached or relocated
+  project skill instructions do not reach provider context. Project skill events
+  now carry their original project association, with legacy events resolved from
+  selected history; foreign events are filtered even after compaction. User skill
+  events and same-association edits/removals remain chronological. A single shared
+  ordering pass interleaves project and skill events in source order after repeated
+  summaries. Regressions first failed for detached/relocated wire context, skill-only
+  sessions and interleaved scope/skill reconstruction; they now pass. Legacy
+  association and symlink cases verify identity without substituting a same-named
+  skill, including retained legacy notes across detach and relocation. Filtering
+  uses source provenance even if another hook strips the origin metadata. The focused
+  suites including packaging passed 227/227, followed by 49/49 skills, compact and
+  distro-safety tests after adding retained-legacy and unbound-deletion coverage.
+- **F2 association follow-up:** Project history and skill origins now share one
+  project-owned per-entry association transition. Recorded roots remain lexical;
+  foreign remote and missing roots are never resolved or contacted. The transition
+  distinguishes an invalid recorded root from an absent association, and canonical
+  origins recorded earlier still work through a current root alias. The hook test
+  now checks the real shared queue hooks remain attached when instructions are
+  disabled and that preparation is removed and restored. The remote-root and invalid
+  legacy regressions failed before the fix. Focused suites including packaging passed
+  232/232; an additional canonical-alias case passed in 104/104 affected tests.
+  Lint and `git diff --check` passed. Nix uses Emacs 31.1, not the 29.1 floor.
+- **F2 round-one follow-up:** A serialized regression first showed that filtering
+  a foreign project selection left an older same-name user skill apparently active.
+  When that user text remains visible, a durable path-free removal event now marks
+  it inactive without exposing the foreign origin. An already visible user removal
+  needs no duplicate; explicit user reselection reactivates resources and appends a
+  superseding event. Wire tests cover detach and relocation, repeated compaction,
+  restart, unchanged requests, explicit reselection, skill-only sessions and both
+  user/project resource checks. The focused suites including packaging passed
+  236/236; the final skills, compact and distro-safety suites passed 57/57. Existing
+  conversation, tool-result and summary text remain opaque and are not redacted.
+- **F2 round-two follow-up:** A serialized A → B → A regression first exposed an
+  older A skill as apparently active after B's superseding selection was filtered.
+  Reconciliation now folds filtered skill selections and removals for every source,
+  compares them with current selection, and adds a path-free removal only when
+  needed. Public bind/load tests cover current and legacy histories, restart,
+  unchanged requests, explicit reselection and resources. Filtered or rewritten
+  removals reuse the existing durable event; a final guard blocks stale, altered,
+  missing or reintroduced foreign skill events before dispatch. The focused suites,
+  including packaging, passed 241/241; lint and `git diff --check` passed. Nix uses
+  Emacs 31.1, not the 29.1 floor.
+- **F2 round-three follow-up:** Serialized consecutive requests first showed a
+  filtered durable revocation moving to the end of each request, breaking both
+  prefixes. Restoration now uses the filtered, reconstructed context position,
+  preserving retained user order and complete tool-call/result groups. Ambiguous
+  ordering, unanchored entries, user-ID collisions and split pairs fail closed.
+  Tests cover removal, rewriting and reordering filters, empty context, repeated
+  summaries, unchanged requests and real multi-call outputs. The focused suites
+  including packaging passed 248/248; the full offline suite passed 953/953. Lint
+  passed. Nix uses Emacs 31.1, not the 29.1 floor.
+- **F2 pre-final grouping follow-up:** A serialized regression first rejected two
+  complete independent tool turns that reused the same call ID across a revocation.
+  Boundary checking now follows the adjacent call/result groups, preserving split
+  and malformed-pair rejection without assuming IDs are globally unique. An intact,
+  correctly placed revocation retains its request entries unchanged. The focused
+  suites including packaging passed 250/250; lint passed. The prior 953/953 full
+  suite preceded this follow-up. Nix uses Emacs 31.1, not the 29.1 floor.
+- **F2 reselection follow-up:** With an unchanged removal filter, the extended
+  serialized A → B → A regression failed at input index 2 after two `load-skill`
+  results: reselection discarded a previously sent removal. Reconciliation now
+  restores all durable removals from the same privacy-filtered reconstructed context
+  used for placement, independently of current selection, before checking for new
+  stale selections. Empty filtered context stays empty even with a durable removal.
+  The requested skills, compact, project-context and distro-safety suites passed
+  111/111; lint passed. The full suite was not rerun; Nix uses Emacs 31.1, not the
+  29.1 floor. A separate in-memory investigation found that a later request-prepare
+  hook could move an intact revocation across a tool call/result pair after this
+  reconciliation, causing serialization to synthesize a missing result.
+- **F2 final-guard follow-up:** The late-hook regression first dispatched that split
+  pair. The execution guard now compares final entries with the same pure durable
+  restoration loop used during preparation, rejecting changes rather than publishing
+  or mutating entries. Tests cover a split pair, a moved or removed revocation and
+  an unchanged request with the real result. The requested focused suites passed
+  112/112; lint and `git diff --check` passed. The full suite and Emacs 29.1 were not
+  exercised in this follow-up.
+- **F2 inactive-event follow-up:** A same-source deletion with an unchanged filter
+  first lost its previously transmitted unavailable event at serialized input index 2
+  and published a duplicate path-free removal. A separate late hook first dispatched
+  that inactive event between a tool call and result. Both removal representations
+  now use the same privacy-filtered reconstruction, placement and final guard. The
+  guard also validates surviving active-selection placement; a late hook moving one
+  across a tool group likewise first dispatched. Filtered selection bodies are not
+  reintroduced, and foreign project inactive events and their paths remain excluded.
+  Same-source inactive events contain their original skill directory and are restored
+  despite a filter removing them, as required for the unchanged prefix. The requested
+  focused suites passed 116/116; lint passed. An intermediate cleanup rename briefly
+  broke 31 tests with an undefined function and was corrected before the final run.
+  The full suite and Emacs 29.1 were not exercised in this follow-up.
+
+- **F2 legacy removals:** Both legacy directory assertions failed before the fix.
+  Inactive events no longer inherit the project at removal time, and new notices
+  omit directories. New, historical and orphan cases pass across two requests.
+  Focused suites passed 117/117; lint passed.
 
 ## G. Installed experience — A–F; SPEC-003 §§1–6
 

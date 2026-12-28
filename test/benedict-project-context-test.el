@@ -224,6 +224,12 @@
                                               (benedict-compact-attach s)
                                               (setf (benedict-session-tool-selection s)
                                                     benedict-project-context-test--file-tools))))
+                  (should (memq #'benedict-project--prepare-instructions
+                                (benedict-session-hook-functions session 'benedict-request-prepare-functions)))
+                  (dolist (pair '((benedict-entry-end-functions . benedict-project--context-after-results)
+                                  (benedict-run-end-functions . benedict-project--publish-context)
+                                  (benedict-head-change-functions . benedict-project--context-forked)))
+                    (should (memq (cdr pair) (benedict-session-hook-functions session (car pair)))))
                   (benedict-session-note session "LEGACY-SECRET-RULE"
                                          '(:context t :benedict-project-instruction
                                            (:path "/legacy/AGENTS.md" :identity "legacy")))
@@ -264,15 +270,16 @@
                       (should-not (string-match-p "Project instruction scope:" wire))
                       (should-not (plist-get result :error-p))
                       (should (equal (plist-get (benedict-files-read target) :content) "after")))
-                    (dolist (hook '(benedict-project--prepare-instructions
-                                    benedict-project--publish-after-results
-                                    benedict-project--publish-pending
-                                    benedict-project--forget-pending-on-fork))
-                      (dolist (name '(benedict-request-prepare-functions benedict-entry-end-functions
-                                      benedict-run-end-functions benedict-head-change-functions))
-                        (should-not (memq hook (benedict-session-hook-functions session name)))))
+                    (should-not (memq #'benedict-project--prepare-instructions
+                                      (benedict-session-hook-functions session 'benedict-request-prepare-functions)))
+                    (dolist (pair '((benedict-entry-end-functions . benedict-project--context-after-results)
+                                    (benedict-run-end-functions . benedict-project--publish-context)
+                                    (benedict-head-change-functions . benedict-project--context-forked)))
+                      (should (memq (cdr pair) (benedict-session-hook-functions session (car pair)))))
                     (benedict-project-context-test--write rules "CURRENT-RULE")
                     (benedict-project-attach-instructions session root)
+                    (should (memq #'benedict-project--prepare-instructions
+                                  (benedict-session-hook-functions session 'benedict-request-prepare-functions)))
                     (should (equal (mapcar (lambda (record) (plist-get record :text))
                                            (benedict-project-active-instructions session))
                                    '("CURRENT-RULE")))
@@ -300,7 +307,7 @@
          session 'benedict-tool-end-functions
          (lambda (s invocation _result)
            (when (equal (benedict-invocation-id invocation) "a")
-             (should (plist-get (benedict-session-get s :benedict-project-instructions) :pending))
+             (should (plist-get (benedict-session-get s :benedict-project-context-queue) :events))
              (benedict-project-attach-instructions s nil)
              (should-not (benedict-session-get s :benedict-project-instructions)))))
         (benedict-test-with-manual-defer
@@ -318,7 +325,7 @@
             (should (string-match-p "alpha" (plist-get (car outputs) :output)))
             (should (string-match-p "beta" (plist-get (cadr outputs) :output))))
           (benedict-project-attach-instructions session root)
-          (should-not (plist-get (benedict-session-get session :benedict-project-instructions) :pending))
+          (should-not (plist-get (benedict-session-get session :benedict-project-context-queue) :events))
           (benedict-session-submit session "enabled")
           (benedict-test-drain)
           (let ((wire (benedict-api-openai-responses--build

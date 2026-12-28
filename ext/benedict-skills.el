@@ -21,6 +21,9 @@
 (require 'benedict-session)
 (require 'benedict-tool)
 
+(declare-function benedict-compact-history-path "benedict-compact" (session))
+(declare-function benedict-compact-context-path "benedict-compact" (session))
+
 (define-error 'benedict-skills-error "Benedict skills error" 'benedict-error)
 (define-error 'benedict-skills-unknown "Unknown Benedict skill" 'benedict-skills-error)
 (define-error 'benedict-skills-malformed "Malformed Benedict skill" 'benedict-skills-error)
@@ -248,37 +251,170 @@ Malformed entries are omitted and reported by `benedict-skills-errors'."
   "Return ENTRY's skill origin metadata, or nil."
   (benedict-entry-meta-get entry :benedict-skill))
 
+(defun benedict-skills--canonical-root (root)
+  "Return canonical ROOT with a trailing slash, or nil."
+  (and root (file-name-as-directory (file-truename root))))
+
+(defun benedict-skills--history-origins (session)
+  "Return SESSION's context skill origins annotated with their historical roots."
+  (let ((context (make-hash-table :test #'equal)) association result)
+    (dolist (entry (benedict-project--context-history session))
+      (puthash (benedict-entry-id entry) t context))
+    (dolist (entry (if (fboundp 'benedict-compact-history-path)
+                       (benedict-compact-history-path session)
+                     (benedict-session-path session)))
+      (setq association (benedict-project--advance-history-association association entry))
+      (when-let* (((gethash (benedict-entry-id entry) context))
+                  (origin (benedict-skills--origin entry)))
+        (setq origin (copy-sequence origin))
+        (when (and (eq (plist-get origin :source) 'project)
+                   (not (plist-get origin :inactive))
+                   (not (plist-member origin :root))
+                   (plist-get association :seen))
+          (setq origin (plist-put origin :root (plist-get association :root))))
+        (push (cons (benedict-entry-id entry) origin) result)))
+    (nreverse result)))
+
+(defun benedict-skills--root-key (root)
+  "Return absolute ROOT with a trailing slash without filesystem access."
+  (and (benedict-project--history-root-value root)
+       (if (string-suffix-p "/" root) root (concat root "/"))))
+
+(defun benedict-skills--current-origin-p (session origin)
+  "Return non-nil if ORIGIN belongs to SESSION's current project association."
+  (if (not (eq (plist-get origin :source) 'project)) t
+    (let ((root (benedict-session-get session :benedict-project-root)))
+      (and root
+           (if (plist-member origin :root)
+               (let ((saved (benedict-skills--root-key (plist-get origin :root))))
+                 (and saved
+                      (or (equal saved (benedict-skills--root-key root))
+                          (equal saved (benedict-skills--canonical-root root)))))
+             (let ((directory (plist-get origin :directory)))
+               (and (stringp directory)
+                    (not (string-match-p (rx "/" (or "." "..") (or "/" string-end))
+                                         directory))
+                    (string-prefix-p (concat (benedict-skills--canonical-root root)
+                                             ".agents/skills/")
+                                     directory))))))))
+
 (defun benedict-skills--selected-from-history (session)
-  "Return newest applicable skill origins from SESSION's source history."
-  (let (names result)
-    (dolist (entry (reverse (benedict-project--context-history session)))
-      (when-let* ((origin (benedict-skills--origin entry))
-                  (name (plist-get origin :name)))
+  "Return newest skill origins from SESSION's history and pending events."
+  (let* ((state (benedict-session-get session benedict-skills--state-key))
+         (queue (benedict-session-get session benedict-project--context-queue-key))
+         (pending (and (benedict-session-run session)
+                       (eq (benedict-session-run session) (plist-get queue :run))
+                       (mapcar (lambda (event) (car (nth 3 event)))
+                               (seq-filter (lambda (event)
+                                             (and (eq (car event) benedict-skills--state-key)
+                                                  (eq (nth 1 event) state)
+                                                  (eq (nth 2 event) #'benedict-skills--publish-event)))
+                                           (plist-get queue :events)))))
+         (origins (append pending (mapcar #'cdr (reverse (benedict-skills--history-origins session)))))
+         names result)
+    (dolist (origin origins)
+      (when-let* ((name (plist-get origin :name)))
         (unless (member name names)
           (push name names)
           (push origin result))))
     (nreverse result)))
+
+(defun benedict-skills--publish-event (session origin text)
+  "Publish a skill ORIGIN and its event TEXT to SESSION."
+  (benedict-session-note session text
+                         (list :context t :source 'benedict-skills
+                               :benedict-skill origin)))
+
+(defun benedict-skills--event (session origin text)
+  "Publish ORIGIN and TEXT to SESSION after any pending tool results."
+  (let ((run (benedict-session-run session)))
+    (if (and run (not (benedict-run-preparation-active run)))
+        (benedict-project--queue-context session benedict-skills--state-key
+                                         #'benedict-skills--publish-event origin text)
+      (benedict-skills--publish-event session origin text))))
+
+(defun benedict-skills--revocation-text (name)
+  "Return the path-free removal text for skill NAME."
+  (format "Skill %s is no longer selected. Earlier instructions for this skill are inactive." name))
+
+(defun benedict-skills--removal-name (entry)
+  "Return ENTRY's skill removal name, when it is a visible context note."
+  (when (and (benedict-entry-note-p entry) (benedict-entry-context-p entry))
+    (let* ((origin (benedict-skills--origin entry))
+           (name (benedict-entry-meta-get entry :benedict-skill-revocation)))
+      (or (and (plist-get origin :inactive) (stringp (plist-get origin :name))
+               (plist-get origin :name))
+          (and (stringp name)
+               (equal (benedict-entry-content entry)
+                      (benedict-entry-normalize-content (benedict-skills--revocation-text name)))
+               name)))))
+
+(defun benedict-skills--publish-revocation (session name)
+  "Publish a path-free removal for skill NAME in SESSION."
+  (benedict-session-note
+   session (benedict-skills--revocation-text name)
+   (list :context t :source 'benedict-skills :benedict-skill-revocation name)))
+
+(defun benedict-skills--revoke-visible-context (session name)
+  "Publish a path-free removal of NAME in SESSION after pending tool results."
+  (let ((run (benedict-session-run session)))
+    (if (and run (not (benedict-run-preparation-active run)))
+        (benedict-project--queue-context session benedict-skills--state-key
+                                         #'benedict-skills--publish-revocation name)
+      (benedict-skills--publish-revocation session name))))
+
+(defun benedict-skills--update-visible-context (active origin revocation)
+  "Update ACTIVE with a visible skill ORIGIN or a REVOCATION name."
+  (let ((name (or revocation (plist-get origin :name))))
+    (when (stringp name)
+      (if (or revocation (plist-get origin :inactive))
+          (remhash name active)
+        (puthash name origin active)))))
+
+(defun benedict-skills--visible-context (session)
+  "Return the active skill origins in SESSION's filtered context chronology."
+  (let* ((active (make-hash-table :test #'equal))
+         (queue (benedict-session-get session benedict-project--context-queue-key))
+         (state (benedict-session-get session benedict-skills--state-key))
+         (pending (and (benedict-session-run session)
+                       (eq (benedict-session-run session) (plist-get queue :run))
+                       (reverse (plist-get queue :events)))))
+    (dolist (entry (benedict-skills--filter (benedict-project--context-history session) session))
+      (benedict-skills--update-visible-context
+       active (benedict-skills--origin entry) (benedict-skills--removal-name entry)))
+    (dolist (event pending)
+      (when (and (eq (car event) benedict-skills--state-key) (eq (nth 1 event) state))
+        (cond ((eq (nth 2 event) #'benedict-skills--publish-revocation)
+               (benedict-skills--update-visible-context active nil (car (nth 3 event))))
+              ((eq (nth 2 event) #'benedict-skills--publish-event)
+               (let ((origin (car (nth 3 event))))
+                 (when (benedict-skills--current-origin-p session origin)
+                   (benedict-skills--update-visible-context active origin nil)))))))
+    active))
 
 (defun benedict-skills--note (session skill text &optional changed)
   "Append SKILL instruction TEXT to SESSION, visibly marking CHANGED reloads."
   (let ((origin (list :name (benedict-skill-name skill)
                       :source (benedict-skill-source skill)
                       :directory (benedict-skill-directory skill)
-                      :identity (benedict-skill-identity skill))))
-    (benedict-session-note
-     session
-     (format "%sSkill instructions for %s from %s:\n\n%s"
+                      :identity (benedict-skill-identity skill)
+                      :root (and (eq (benedict-skill-source skill) 'project)
+                                 (benedict-session-get session :benedict-project-root)))))
+    (benedict-skills--event
+     session origin
+     (format "%sSkill instructions for %s from %s:%s\n\n%s"
              (if changed "Reloaded changed " "")
-             (benedict-skill-name skill) (benedict-skill-file skill) text)
-     (list :context t :source 'benedict-skills :benedict-skill origin))))
+             (benedict-skill-name skill) (benedict-skill-file skill)
+             (if changed " These supersede earlier instructions for this skill." "") text))))
 
 (defun benedict-skills-load (session name &optional source)
-  "Select and load skill NAME into SESSION, optionally from SOURCE.
+  "Mutate SESSION by selecting skill NAME, optionally from SOURCE.
 
 Return the selected `benedict-skill' with its complete inert BODY.  Loading
 reads only `SKILL.md'; it never evaluates Lisp or runs bundled scripts.  SOURCE
 may explicitly select `project' or `user', including a shadowed user skill.
-Signal `benedict-skills-unknown' when the requested definition is unavailable."
+Signal `benedict-skills-unknown' when the requested definition is unavailable,
+or `benedict-skills-error' when its instructions cannot be read."
   (let* ((state (benedict-skills--state session))
          (skill (benedict-skills--find session name source))
          (snapshot (benedict-skills--read-snapshot (benedict-skill-file skill)))
@@ -289,6 +425,8 @@ Signal `benedict-skills-unknown' when the requested definition is unavailable."
     (setf (benedict-skill-body skill) text)
     (setf (benedict-skill-identity skill) identity)
     (unless (and prior
+                 (not (plist-get prior :inactive))
+                 (benedict-skills--current-origin-p session prior)
                  (eq (plist-get prior :source) (benedict-skill-source skill))
                  (equal (plist-get prior :directory) (benedict-skill-directory skill))
                  (equal (plist-get prior :identity) identity))
@@ -299,18 +437,35 @@ Signal `benedict-skills-unknown' when the requested definition is unavailable."
 
 (defun benedict-skills--restore-origin (session origin)
   "Restore SESSION's selected skill from ORIGIN only at its original directory."
-  (let* ((name (plist-get origin :name))
-         (source (plist-get origin :source))
-         (skill (benedict-skills--find session name source)))
-    (when (equal (benedict-skill-directory skill) (plist-get origin :directory))
-      (benedict-skills-load session name source))))
+  (when (benedict-skills--current-origin-p session origin)
+    (let* ((name (plist-get origin :name))
+           (source (plist-get origin :source))
+           (skill (benedict-skills--find session name source)))
+      (when (equal (benedict-skill-directory skill) (plist-get origin :directory))
+        (benedict-skills-load session name source)))))
+
+(defun benedict-skills--origin-matches-skill-p (origin skill)
+  "Return non-nil if ORIGIN describes SKILL's source, directory, and identity."
+  (and (eq (plist-get origin :source) (benedict-skill-source skill))
+       (equal (plist-get origin :directory) (benedict-skill-directory skill))
+       (equal (plist-get origin :identity) (benedict-skill-identity skill))))
 
 (defun benedict-skills-selected (session)
   "Return SESSION's selected skills with loaded instruction bodies.
 
 This persistence-safe seam is intended for later explicit child-session
-selection; it does not copy other extension state."
-  (mapcar #'cdr (copy-sequence (plist-get (benedict-skills--state session) :selected))))
+selection; it does not copy other extension state.  Only selections on the
+current branch are returned.  Signal `benedict-store-error' for invalid history."
+  (let ((origins (benedict-skills--selected-from-history session)))
+    (seq-filter
+     (lambda (skill)
+       (let ((origin (seq-find (lambda (item)
+                                 (equal (benedict-skill-name skill) (plist-get item :name)))
+                               origins)))
+         (and origin (not (plist-get origin :inactive))
+              (benedict-skills--current-origin-p session origin)
+              (benedict-skills--origin-matches-skill-p origin skill))))
+     (mapcar #'cdr (copy-sequence (plist-get (benedict-skills--state session) :selected))))))
 
 (defun benedict-skills-resource-path (session name relative &optional source)
   "Return canonical supporting resource RELATIVE to skill NAME.
@@ -356,37 +511,227 @@ file."
     path))
 
 (defun benedict-skills--filter (entries session)
-  "Replace skill notes in ENTRIES with SESSION's current selected notes."
-  (let ((ordinary (seq-remove #'benedict-skills--origin entries)) notes)
-    (dolist (skill (benedict-skills-selected session))
-      (when-let* ((entry
-                   (seq-find
-                    (lambda (candidate)
-                      (let ((origin (benedict-skills--origin candidate)))
-                        (and origin
-                             (equal (benedict-skill-name skill) (plist-get origin :name))
-                             (eq (benedict-skill-source skill) (plist-get origin :source))
-                             (equal (benedict-skill-directory skill) (plist-get origin :directory))
-                             (equal (benedict-skill-identity skill)
-                                    (plist-get origin :identity)))))
-                    (reverse (benedict-project--context-history session)))))
-        (push entry notes)))
-    (append (nreverse notes) ordinary)))
+  "Remove foreign project skill events from ENTRIES for SESSION."
+  (let ((origins (benedict-skills--history-origins session)))
+    (seq-remove
+     (lambda (entry)
+       (when-let* ((origin (or (cdr (assoc (benedict-entry-id entry) origins))
+                               (benedict-skills--origin entry))))
+         (not (benedict-skills--current-origin-p session origin))))
+     entries)))
+
+(defun benedict-skills--request-visibility (session entries)
+  "Return visible origins and their ordered names in SESSION's ENTRIES."
+  (let ((origins (benedict-skills--history-origins session))
+        (visible (make-hash-table :test #'equal)) names)
+    (dolist (entry entries)
+      (let* ((origin (or (cdr (assoc (benedict-entry-id entry) origins))
+                         (benedict-skills--origin entry)))
+             (name (plist-get origin :name)))
+        (benedict-skills--update-visible-context
+         visible origin (benedict-skills--removal-name entry))
+        (when (and (stringp name) (not (member name names)))
+          (push name names))))
+    (cons visible (nreverse names))))
+
+(defun benedict-skills--stale-visible-names (visibility selected)
+  "Return names in VISIBILITY that are not among SELECTED skills."
+  (let ((visible (car visibility)) (selected (mapcar #'benedict-skill-name selected)))
+    (seq-filter (lambda (name) (and (gethash name visible) (not (member name selected))))
+                (cdr visibility))))
+
+(defun benedict-skills--tool-boundary-safe-p (entries boundary)
+  "Return non-nil if BOUNDARY in ENTRIES does not split a tool call and result."
+  (cl-labels ((visible-p (entry)
+                (or (not (benedict-entry-note-p entry)) (benedict-entry-context-p entry)))
+              (call-ids (entry)
+                (when (and entry (benedict-entry-assistant-p entry)
+                           (not (memq (benedict-entry-meta-get entry :stop-reason) '(error aborted))))
+                  (mapcar (lambda (block) (plist-get block :id)) (benedict-entry-tool-calls entry)))))
+    (let ((left (reverse (seq-filter #'visible-p (seq-take entries boundary))))
+          (right (seq-filter #'visible-p (seq-drop entries boundary)))
+          left-results right-results)
+      (while (and left (benedict-entry-tool-result-p (car left)))
+        (dolist (block (benedict-entry-tool-results (pop left)))
+          (push (plist-get block :id) left-results)))
+      (while (and right (benedict-entry-tool-result-p (car right)))
+        (dolist (block (benedict-entry-tool-results (pop right)))
+          (push (plist-get block :id) right-results)))
+      (let ((left-calls (call-ids (car left)))
+            (right-calls (call-ids (car right))))
+        (not (or (seq-some (lambda (id) (member id left-calls)) right-results)
+                 (seq-some (lambda (id) (and (not (member id left-calls))
+                                             (member id right-calls)))
+                           left-results)))))))
+
+(defun benedict-skills--reconstructed-context (session)
+  "Return SESSION's reconstructed context with project and skill privacy filters."
+  (let ((context (if (fboundp 'benedict-compact-context-path)
+                     (benedict-compact-context-path session)
+                   (seq-filter #'benedict-entry-context-p (benedict-session-path session)))))
+    (when (memq #'benedict-project--filter-instructions
+                (benedict-session-hook-functions session 'benedict-context-filter-functions))
+      (setq context (benedict-project--filter-instructions context session)))
+    (benedict-project--order-context-events (benedict-skills--filter context session) session)))
+
+(defun benedict-skills--restore-event (context entries event)
+  "Restore EVENT in ENTRIES according to reconstructed CONTEXT.
+Signal `benedict-skills-error' if ordering or tool pairs make placement unsafe."
+  (let* ((ranks (make-hash-table :test #'equal))
+         (id (benedict-entry-id event)) (index 0) target retained
+         original-position original-entry (original-count 0))
+    (dolist (entry context)
+      (puthash (benedict-entry-id entry) index ranks)
+      (cl-incf index))
+    (setq target (gethash id ranks))
+    (unless target
+      (signal 'benedict-skills-error (list "Missing skill event in source history")))
+    (setq index 0)
+    (dolist (entry entries)
+      (if (equal id (benedict-entry-id entry))
+          (progn
+            (unless (benedict-entry-note-p entry)
+              (signal 'benedict-skills-error (list "Skill event ID collides with user content")))
+            (cl-incf original-count)
+            (unless original-position
+              (setq original-position index original-entry entry)))
+        (push entry retained)
+        (cl-incf index)))
+    (setq retained (nreverse retained))
+    (let ((lower 0) (upper (length retained)) (index 0) anchored)
+      (dolist (entry retained)
+        (when-let* ((rank (gethash (benedict-entry-id entry) ranks)))
+          (cond ((< rank target) (setq lower (1+ index) anchored t))
+                ((> rank target) (setq upper (min upper index) anchored t))))
+        (cl-incf index))
+      (when (or (and (not anchored) (null original-position)) (> lower upper))
+        (signal 'benedict-skills-error (list "Cannot restore skill event in reordered context")))
+      (unless (and original-position (<= lower original-position upper))
+        (when (seq-some (lambda (entry) (not (gethash (benedict-entry-id entry) ranks)))
+                        (seq-take (seq-drop retained lower) (- upper lower)))
+          (signal 'benedict-skills-error (list "Cannot place skill event among unanchored entries"))))
+      (let ((position (if (and original-position (<= lower original-position upper))
+                          original-position
+                        (if (< upper (length retained)) upper lower))))
+        (unless (benedict-skills--tool-boundary-safe-p retained position)
+          (signal 'benedict-skills-error (list "Skill event would split tool calls and results")))
+        (if (and (= original-count 1) (equal position original-position)
+                 (equal (benedict-entry-content original-entry) (benedict-entry-content event))
+                 (equal (benedict-skills--origin original-entry) (benedict-skills--origin event))
+                 (equal (benedict-skills--removal-name original-entry)
+                        (benedict-skills--removal-name event)))
+            entries
+          (append (seq-take retained position) (list event) (seq-drop retained position)))))))
+
+(defun benedict-skills--restore-events (context entries &optional selections)
+  "Place durable removals from CONTEXT in ENTRIES, and retained SELECTIONS if non-nil.
+Do not mutate either argument.  Signal `benedict-skills-error' if placement is unsafe."
+  (when entries
+    (dolist (entry context)
+      (when (or (benedict-skills--removal-name entry)
+                (and selections (benedict-skills--origin entry)
+                     (seq-some (lambda (item) (equal (benedict-entry-id item) (benedict-entry-id entry)))
+                               entries)))
+        (setq entries (benedict-skills--restore-event context entries entry)))))
+  entries)
+
+(defun benedict-skills--reconcile-request-entries (session entries)
+  "Reconcile visible ENTRIES with SESSION's selected skills."
+  (let* ((context (benedict-skills--reconstructed-context session))
+         (history (reverse context)))
+    (setq entries (benedict-skills--restore-events context entries))
+    (dolist (name (benedict-skills--stale-visible-names
+                   (benedict-skills--request-visibility session entries)
+                   (benedict-skills-selected session)))
+      (let ((removal (seq-find (lambda (entry)
+                                 (equal (benedict-skills--removal-name entry) name))
+                               history)))
+        (unless removal
+          (setq removal (benedict-skills--publish-revocation session name)
+                context (benedict-skills--reconstructed-context session)))
+        (setq entries (benedict-skills--restore-event context entries removal)))))
+  entries)
+
+(defun benedict-skills--request-content-valid-p (session entries)
+  "Return non-nil when skill event content in ENTRIES matches SESSION's history."
+  (let ((source (make-hash-table :test #'equal)))
+    (dolist (entry (benedict-project--context-history session))
+      (when (or (benedict-skills--origin entry)
+                (benedict-entry-meta-member entry :benedict-skill-revocation))
+        (puthash (benedict-entry-id entry) entry source)))
+    (seq-every-p
+     (lambda (entry)
+       (let ((original (gethash (benedict-entry-id entry) source)))
+         (if original
+             (and (benedict-entry-note-p entry) (benedict-entry-context-p entry)
+                  (equal (benedict-entry-content entry) (benedict-entry-content original)))
+           (not (benedict-skills--origin entry)))))
+     entries)))
+
+(defun benedict-skills--guard-request (session request)
+  "Reject REQUEST when SESSION's final skill context is unsafe."
+  (let* ((entries (plist-get request :entries))
+         (visibility (benedict-skills--request-visibility session entries))
+         (visible (car visibility))
+         (selected (benedict-skills-selected session)))
+    (when (or (/= (length entries) (length (benedict-skills--filter entries session)))
+              (not (benedict-skills--request-content-valid-p session entries))
+              (not (equal entries
+                          (benedict-skills--restore-events
+                           (benedict-skills--reconstructed-context session) entries t)))
+              (benedict-skills--stale-visible-names visibility selected)
+              (seq-some (lambda (skill)
+                          (let ((origin (gethash (benedict-skill-name skill) visible)))
+                            (not (and origin (benedict-skills--origin-matches-skill-p origin skill)))))
+                        selected))
+      (signal 'benedict-skills-error (list "Prepared skill context is inconsistent")))))
+
+(defun benedict-skills--refresh (session)
+  "Refresh SESSION's selections and reconcile its visible skill chronology."
+  (let ((selected (copy-tree (benedict-skills--selected-from-history session))))
+    (setf (plist-get (benedict-skills--state session) :selected) nil)
+    (dolist (origin selected)
+      (unless (condition-case nil
+                  (benedict-skills--restore-origin session origin)
+                ((benedict-skills-error file-error) nil))
+        (unless (plist-get origin :inactive)
+          (let ((removed (plist-put (copy-sequence origin) :inactive t)))
+            (benedict-skills--event
+             session removed
+             (format "Skill %s is unavailable or relocated. Its earlier instructions are no longer active."
+                     (plist-get origin :name)))))))
+    (let ((visible (benedict-skills--visible-context session))
+          (active (mapcar #'benedict-skill-name (benedict-skills-selected session))))
+      (dolist (origin selected)
+        (let ((name (plist-get origin :name)))
+          (when (and (stringp name) (gethash name visible) (not (member name active)))
+            (benedict-skills--revoke-visible-context session name)
+            (remhash name visible)))))))
 
 (defun benedict-skills--prepare (request next _fail)
   "Refresh selected skills before passing REQUEST to NEXT."
   (let* ((session benedict-current-session)
-         (selected (copy-tree (benedict-skills--selected-from-history session))))
-    ;; Reconstruct executable state from current files every time.  A selected
-    ;; definition that vanished or became malformed stays only in history.
-    (setf (plist-get (benedict-skills--state session) :selected) nil)
-    (dolist (origin selected)
-      (condition-case nil
-          (benedict-skills--restore-origin session origin)
-        ((benedict-skills-error file-error) nil)))
+         (before (benedict-session-head session)))
+    (benedict-project--publish-context session)
+    (benedict-skills--refresh session)
+    (unless (equal before (benedict-session-head session))
+      (let* ((path (benedict-session-path session))
+             (new (if before
+                      (cdr (seq-drop-while
+                            (lambda (entry) (not (equal (benedict-entry-id entry) before)))
+                            path))
+                    path)))
+        (setq request (copy-sequence request))
+        (plist-put request :entries
+                   (append (plist-get request :entries)
+                           (seq-filter (lambda (entry)
+                                         (or (benedict-skills--origin entry)
+                                             (benedict-entry-meta-get entry :benedict-skill-revocation)))
+                                       new)))))
     (setq request (copy-sequence request))
     (plist-put request :entries
-               (benedict-skills--filter (plist-get request :entries) session))
+               (benedict-skills--reconcile-request-entries
+                session (benedict-skills--filter (plist-get request :entries) session)))
     (funcall next request))
   nil)
 
@@ -426,19 +771,20 @@ missing or relocated definitions remain inactive historical data.  Return SESSIO
     (benedict-session-put session :benedict-skills-user-directory
                           benedict-skills-user-directory)
     (benedict-skills-discover session)
-    (setf (plist-get (benedict-skills--state session) :selected) nil)
-    (dolist (origin (benedict-skills--selected-from-history session))
-      (condition-case nil
-          (benedict-skills--restore-origin session origin)
-        ((benedict-skills-error file-error) nil)))
+    (benedict-skills--refresh session)
     (dolist (name (plist-get settings :selected))
       (benedict-skills-load session name)))
   (benedict-session-add-hook session 'benedict-context-filter-functions
                              #'benedict-skills--filter)
+  (benedict-session-add-hook session 'benedict-context-filter-functions
+                             #'benedict-project--order-context-events 100)
   (benedict-session-add-hook session 'benedict-request-prepare-functions
                              #'benedict-skills--prepare -90)
+  (benedict-session-add-hook session 'benedict-request-execution-guard-functions
+                             #'benedict-skills--guard-request most-positive-fixnum)
   (benedict-session-add-hook session 'benedict-tool-dispatch-functions
                              #'benedict-skills--route-resource)
+  (benedict-project--install-context-queue session)
   session)
 
 (defun benedict-skills-detach (session _root _settings)
@@ -447,6 +793,8 @@ missing or relocated definitions remain inactive historical data.  Return SESSIO
                                 #'benedict-skills--filter)
   (benedict-session-remove-hook session 'benedict-request-prepare-functions
                                 #'benedict-skills--prepare)
+  (benedict-session-remove-hook session 'benedict-request-execution-guard-functions
+                                #'benedict-skills--guard-request)
   (benedict-session-remove-hook session 'benedict-tool-dispatch-functions
                                 #'benedict-skills--route-resource)
   (benedict-session-put session benedict-skills--state-key nil)

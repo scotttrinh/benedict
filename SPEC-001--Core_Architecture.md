@@ -2198,26 +2198,41 @@ are excluded from the catalog with inspectable diagnostics, and every listing
 refreshes the catalog so a running session sees additions and repairs.
 
 Loading is explicit. It reads the complete `SKILL.md` as inert text and appends
-a context-flagged note carrying the name, source, canonical directory, and
-SHA-256 identity of the literal `SKILL.md` bytes. Instruction text is decoded
+a context-flagged note carrying the name, source, canonical directory, captured
+project association for project skills, and SHA-256 identity of the literal
+`SKILL.md` bytes. Historical association roots are compared as saved text; they
+are not resolved or contacted when another project is current. Instruction text is decoded
 from that same single byte snapshot and remains inert, so body and identity
 cannot straddle a concurrent rewrite. A byte-level rewrite that decodes
-identically is still a visible source change. Selected skill notes are currently
-filtered so superseded versions stay in append-only history while only the
-current version enters provider context. Resource reads are separate and use
-normal Emacs file decoding. The note metadata also lets a later child-session
-extension receive selected skills explicitly, without copying closures or the
-parent's extension state.
+identically is still a visible source change. Applicable skill notes remain in
+chronological provider context: a later selection explicitly supersedes earlier
+instructions for that name. Project skill events from a different association are
+filtered after detachment or relocation, including events retained by compaction;
+user skills remain eligible. If the filtered selection leaves any earlier skill
+instructions for the same name visibly active while no skill is selected, a
+path-free removal event marks them inactive until selected again. If a context
+filter drops that event, preparation restores it at its reconstructed position
+without duplicating history or splitting tool calls and results. Boundary checks
+use adjacent tool groups, so completed turns may reuse call IDs. Ambiguous or
+unsafe placement is rejected rather than moving user content. Final prepared
+requests with stale, altered, missing, or foreign skill events are rejected.
+Existing conversation, tool output, and summary text are opaque and are not redacted. Selections made during tool execution
+are published in discovery order after the complete call/result group. An unchanged
+selection adds no note.
+Resource reads are separate and use normal Emacs file decoding. The note metadata
+also lets a later child-session extension receive selected skills explicitly,
+without copying closures or the parent's extension state.
 
 Resume resolves definitions from the current filesystem. When selected bytes
 changed it appends a visible reload note before continuing; unavailable skills
-remain inert history and are never fabricated or evaluated. Request preparation
-rechecks selected definitions, preserving their current instructions across the
-compaction contract in §5.6. Each refresh rebuilds active selection from the
-definitions that resolve successfully at that moment. A deleted, unreadable, or
-newly malformed skill is therefore removed from the same request's context while
-its old note remains inert history; restoring it makes the historical selection
-resolvable again.
+are never fabricated or evaluated. Request preparation rechecks selected
+definitions, preserving their current instructions across the compaction contract
+in §5.6. Each refresh rebuilds active selection from definitions that resolve at
+the recorded canonical directory and, for project skills, association. A deleted,
+unreadable, newly malformed, or relocated skill receives a removal event; earlier
+text is no longer active. Same-association events remain in provider context,
+while foreign project events do not. Restoring the recorded definition and
+association makes the historical selection resolvable again.
 
 Supporting resources resolve relative to an actively selected canonical skill
 directory and may not escape it through `..` or symlinks. Resolution rechecks the

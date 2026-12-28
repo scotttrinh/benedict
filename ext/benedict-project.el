@@ -56,19 +56,27 @@ Signal `benedict-project-error' when the directory does not exist."
   "Return VALUE if it is an absolute root string, otherwise nil."
   (and (stringp value) (file-name-absolute-p value) value))
 
+(defun benedict-project--advance-history-association (association entry)
+  "Return ASSOCIATION advanced by ENTRY without accessing the filesystem.
+ASSOCIATION has `:seen', `:project-event', and `:root' fields.  An explicit
+project event permanently supersedes legacy roots, including when nil or invalid."
+  (if (benedict-entry-meta-member entry :benedict-project-association)
+      (list :seen t :project-event t :root
+            (benedict-project--history-root-value
+             (benedict-entry-meta-get entry :benedict-project-association)))
+    (let ((legacy (benedict-entry-meta-get entry :benedict-workspace)))
+      (if (and (not (plist-get association :project-event)) (proper-list-p legacy)
+               (plist-member legacy :root))
+          (list :seen t :project-event nil :root
+                (benedict-project--history-root-value (plist-get legacy :root)))
+        association))))
+
 (defun benedict-project--history-association (path)
   "Return (PROJECT-EVENT-P . ROOT) for chronological history PATH."
-  (let (project-event project-root legacy-root)
+  (let (association)
     (dolist (entry path)
-      (when (benedict-entry-meta-member entry :benedict-project-association)
-        (let ((root (benedict-entry-meta-get entry :benedict-project-association)))
-          (setq project-event t
-                project-root (benedict-project--history-root-value root))))
-      (let ((legacy (benedict-entry-meta-get entry :benedict-workspace)))
-        (when (and (proper-list-p legacy) (plist-member legacy :root))
-          (let ((root (plist-get legacy :root)))
-            (setq legacy-root (benedict-project--history-root-value root))))))
-    (cons project-event (if project-event project-root legacy-root))))
+      (setq association (benedict-project--advance-history-association association entry)))
+    (cons (plist-get association :project-event) (plist-get association :root))))
 
 (defun benedict-project-history-root (path)
   "Return the project root in selected chronological history PATH, or nil.
@@ -255,7 +263,7 @@ descendant, so later entries have more specific precedence.  Signal
   (or (benedict-session-get session benedict-project--instructions-key)
       (benedict-session-put
        session benedict-project--instructions-key
-       (list :pending nil :pending-run nil))))
+       (list :attached t))))
 
 (defun benedict-project--context-history (session)
   "Return SESSION's applicable context history in chronological order.
@@ -349,42 +357,67 @@ Signal `benedict-project-error' for a missing session root or out-of-root PATH."
                      :removed removed :superseded superseded)))))
     records))
 
-(defun benedict-project--select-instructions (session scope)
-  "Select SCOPE for SESSION, queueing publication during a run."
-  (if (benedict-session-run session)
-      (let ((state (benedict-project--state session)))
-        (unless (eq (plist-get state :pending-run) (benedict-session-run session))
-          (setf (plist-get state :pending) nil))
-        (push scope (plist-get state :pending))
-        (setf (plist-get state :pending-run) (benedict-session-run session))
-        (benedict-session-put session benedict-project--instructions-key state))
-    (benedict-project-refresh-instructions session scope)))
+(defconst benedict-project--context-queue-key :benedict-project-context-queue
+  "Session property holding ordered, run-local context publications.")
 
-(defun benedict-project--publish-pending (session)
-  "Publish SESSION's pending scopes in order if owned by the current run."
-  (let* ((state (benedict-session-get session benedict-project--instructions-key))
-         (scopes (reverse (plist-get state :pending))))
-    (when scopes
+(defun benedict-project--queue-context (session owner-key function &rest args)
+  "Queue FUNCTION and ARGS for SESSION while OWNER-KEY retains its state."
+  (let* ((run (benedict-session-run session))
+         (queue (or (benedict-session-get session benedict-project--context-queue-key)
+                    (benedict-session-put session benedict-project--context-queue-key
+                                          (list :run nil :events nil :generation 0)))))
+    (unless (eq run (plist-get queue :run))
+      (setf (plist-get queue :events) nil (plist-get queue :run) run))
+    (push (list owner-key (benedict-session-get session owner-key) function args)
+          (plist-get queue :events))))
+
+(defun benedict-project--publish-context (session)
+  "Publish SESSION's queued context events in discovery order."
+  (let* ((queue (benedict-session-get session benedict-project--context-queue-key))
+         (run (benedict-session-run session))
+         (generation (plist-get queue :generation))
+         (events (and run (eq run (plist-get queue :run))
+                      (reverse (plist-get queue :events)))))
+    (when events
+      (setf (plist-get queue :events) nil)
       (unwind-protect
-          (cl-loop for scope in scopes
-                   while (and (eq state (benedict-session-get session benedict-project--instructions-key))
-                              (eq (plist-get state :pending-run) (benedict-session-run session)))
-                   do (benedict-project-refresh-instructions session scope))
-        (setf (plist-get state :pending) nil
-              (plist-get state :pending-run) nil)))))
+          (dolist (event events)
+            (when (and (eq run (benedict-session-run session))
+                       (equal generation (plist-get queue :generation))
+                       (eq (nth 1 event) (benedict-session-get session (car event))))
+              (apply (nth 2 event) session (nth 3 event))))
+        (when (and (equal generation (plist-get queue :generation))
+                   (null (plist-get queue :events)))
+          (setf (plist-get queue :run) nil))))))
 
-(defun benedict-project--publish-after-results (session entry)
-  "Publish SESSION's pending scopes after the final tool-result ENTRY."
+(defun benedict-project--context-after-results (session entry)
+  "Publish queued context for SESSION after the final tool-result ENTRY."
   (let ((run (benedict-session-run session)))
     (when (and run (benedict-entry-tool-result-p entry)
                (null (benedict-run-pending-calls run)))
-      (benedict-project--publish-pending session))))
+      (benedict-project--publish-context session))))
 
-(defun benedict-project--forget-pending-on-fork (session _old _new)
-  "Discard SESSION's pending scopes when its selected branch changes."
-  (when-let* ((state (benedict-session-get session benedict-project--instructions-key)))
-    (setf (plist-get state :pending) nil
-          (plist-get state :pending-run) nil)))
+(defun benedict-project--context-forked (session _old _new)
+  "Discard SESSION's pending context on an explicit branch change."
+  (when-let* ((queue (benedict-session-get session benedict-project--context-queue-key)))
+    (cl-incf (plist-get queue :generation))
+    (setf (plist-get queue :events) nil (plist-get queue :run) nil)))
+
+(defun benedict-project--install-context-queue (session)
+  "Install ordered context publication hooks on SESSION."
+  (benedict-session-add-hook session 'benedict-entry-end-functions
+                             #'benedict-project--context-after-results most-positive-fixnum)
+  (benedict-session-add-hook session 'benedict-run-end-functions
+                             #'benedict-project--publish-context most-positive-fixnum)
+  (benedict-session-add-hook session 'benedict-head-change-functions
+                             #'benedict-project--context-forked))
+
+(defun benedict-project--select-instructions (session scope)
+  "Select SCOPE for SESSION, queueing publication during a run."
+  (if (benedict-session-run session)
+      (benedict-project--queue-context session benedict-project--instructions-key
+                                       #'benedict-project-refresh-instructions scope)
+    (benedict-project-refresh-instructions session scope)))
 
 (defun benedict-project-record-access (session path)
   "Update SESSION's instruction scope for a structured access to PATH.
@@ -441,46 +474,48 @@ Signal `benedict-project-error' when PATH is outside the captured root."
                    (file-name-as-directory (file-truename root)))
                   :records)))))
 
+(defun benedict-project--context-event-p (entry)
+  "Return non-nil if ENTRY is a project-scope or skill event."
+  (or (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+      (benedict-entry-meta-get entry :benedict-skill)
+      (benedict-entry-meta-get entry :benedict-skill-revocation)))
+
+(defun benedict-project--order-context-events (entries session)
+  "Order project and skill events in ENTRIES by SESSION's source history."
+  (let ((rank (make-hash-table :test #'equal)) (index 0) events)
+    (dolist (entry (benedict-project--context-history session))
+      (puthash (benedict-entry-id entry) index rank)
+      (cl-incf index))
+    (dolist (entry entries)
+      (when (benedict-project--context-event-p entry) (push entry events)))
+    (setq events (sort events (lambda (a b)
+                                (< (gethash (benedict-entry-id a) rank most-positive-fixnum)
+                                   (gethash (benedict-entry-id b) rank most-positive-fixnum)))))
+    (mapcar (lambda (entry)
+              (if (benedict-project--context-event-p entry) (pop events) entry))
+            entries)))
+
 (defun benedict-project--filter-instructions (entries session)
-  "Filter project instructions from ENTRIES according to SESSION's attachment.
-Remove all instruction notes when disabled, otherwise remove legacy and foreign
-notes and preserve current scope events in source order after reconstruction."
+  "Remove disabled, legacy, and foreign project instructions from ENTRIES for SESSION."
   (let* ((root (and (benedict-session-get session benedict-project--instructions-key)
                     (benedict-session-get session :benedict-project-root)))
-         (root (and root (file-name-as-directory (file-truename root))))
-         (entries (seq-remove
-                   (lambda (entry)
-                     (or (benedict-entry-meta-member entry :benedict-project-instruction)
-                         (and (benedict-entry-meta-member entry :benedict-project-instruction-scope)
-                              (or (null root)
-                                  (not (equal root (plist-get
-                                                    (benedict-entry-meta-get entry :benedict-project-instruction-scope)
-                                                    :root)))))))
-                   entries))
-         (rank (make-hash-table :test #'equal))
-         (index 0) events)
-    (when root
-      (dolist (entry (benedict-project--context-history session))
-        (puthash (benedict-entry-id entry) index rank)
-        (cl-incf index))
-      (dolist (entry entries)
-        (when (benedict-entry-meta-get entry :benedict-project-instruction-scope)
-          (push entry events)))
-      (setq events (sort events (lambda (a b)
-                                  (< (gethash (benedict-entry-id a) rank most-positive-fixnum)
-                                     (gethash (benedict-entry-id b) rank most-positive-fixnum)))))
-      (setq entries (mapcar (lambda (entry)
-                              (if (benedict-entry-meta-get entry :benedict-project-instruction-scope)
-                                  (pop events) entry))
-                            entries)))
-    entries))
+         (root (and root (file-name-as-directory (file-truename root)))))
+    (seq-remove
+     (lambda (entry)
+       (or (benedict-entry-meta-member entry :benedict-project-instruction)
+           (and (benedict-entry-meta-member entry :benedict-project-instruction-scope)
+                (or (null root)
+                    (not (equal root (plist-get
+                                      (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                                      :root)))))))
+     entries)))
 
 (defun benedict-project--prepare-instructions (request next _fail)
   "Refresh instruction scopes before continuing REQUEST through NEXT."
   (let* ((session benedict-current-session)
          (before (benedict-session-head session)))
     (when (benedict-session-get session benedict-project--instructions-key)
-      (benedict-project--publish-pending session)
+      (benedict-project--publish-context session)
       (when (benedict-session-get session benedict-project--instructions-key)
         (benedict-project-refresh-instructions session)))
     (if (not (benedict-session-get session benedict-project--instructions-key))
@@ -501,7 +536,7 @@ notes and preserve current scope events in source order after reconstruction."
                              (seq-filter
                               (lambda (entry)
                                 (and (benedict-entry-context-p entry)
-                                     (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
+                                     (benedict-project--context-event-p entry)))
                               new))))))
     (funcall next request))
   nil)
@@ -543,6 +578,8 @@ instruction scope; propagate file conditions."
       (signal 'benedict-project-error (list "Session root mismatch" root))))
   (benedict-session-add-hook session 'benedict-context-filter-functions
                              #'benedict-project--filter-instructions)
+  (benedict-session-add-hook session 'benedict-context-filter-functions
+                             #'benedict-project--order-context-events 100)
   (benedict-session-add-hook session 'benedict-request-execution-guard-functions
                              #'benedict-project--guard-disabled-request most-positive-fixnum)
   (benedict-session-add-hook session 'benedict-run-end-functions
@@ -552,12 +589,7 @@ instruction scope; propagate file conditions."
         (benedict-project--state session)
         (benedict-session-add-hook session 'benedict-request-prepare-functions
                                    #'benedict-project--prepare-instructions -100)
-        (benedict-session-add-hook session 'benedict-entry-end-functions
-                                   #'benedict-project--publish-after-results most-positive-fixnum)
-        (benedict-session-add-hook session 'benedict-run-end-functions
-                                   #'benedict-project--publish-pending most-positive-fixnum)
-        (benedict-session-add-hook session 'benedict-head-change-functions
-                                   #'benedict-project--forget-pending-on-fork)
+        (benedict-project--install-context-queue session)
         (benedict-project-refresh-instructions session))
     (when-let* ((run (benedict-session-run session))
                 ((benedict-run-preparation-active run)))
@@ -565,12 +597,6 @@ instruction scope; propagate file conditions."
                             (benedict-run-generation run)))
     (benedict-session-remove-hook session 'benedict-request-prepare-functions
                                   #'benedict-project--prepare-instructions)
-    (benedict-session-remove-hook session 'benedict-entry-end-functions
-                                  #'benedict-project--publish-after-results)
-    (benedict-session-remove-hook session 'benedict-run-end-functions
-                                  #'benedict-project--publish-pending)
-    (benedict-session-remove-hook session 'benedict-head-change-functions
-                                  #'benedict-project--forget-pending-on-fork)
     (benedict-session-put session benedict-project--instructions-key nil))
   session)
 
