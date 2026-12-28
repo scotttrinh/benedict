@@ -100,6 +100,42 @@
   "The retired workspace implementation is absent from the checkout."
   (should-not (file-exists-p (expand-file-name "ext/benedict-workspace.el" benedict-test-root))))
 
+(ert-deftest benedict-packaging-straight-bundle ()
+  "The Doom declaration installs precisely distro plus the Vercel provider."
+  (let* ((closure (delete-dups
+                   (append (benedict-packaging-test--dependency-closure
+                            (benedict-packaging-test--spec 'benedict-distro))
+                           (benedict-packaging-test--dependency-closure
+                            (benedict-packaging-test--spec 'benedict-vercel)))))
+         (sources (cl-loop for spec in closure
+                           append (plist-get (cdr spec) :files)))
+         (recipe (with-temp-buffer
+                   (insert-file-contents
+                    (expand-file-name "recipes/benedict-distro" benedict-test-root))
+                   (read (current-buffer))))
+         (files (plist-get (cdr recipe) :files))
+         (descriptor "recipes/benedict-distro-pkg.el"))
+    (with-temp-buffer
+      (insert-file-contents
+       (expand-file-name "examples/doom/packages.el" benedict-test-root))
+      (should (equal (seq-take (read (current-buffer)) 2) '(package! vui)))
+      (let ((form (read (current-buffer))))
+        (should (equal (seq-take form 2) '(package! benedict-distro)))
+        (should (equal (eval (plist-get (cddr form) :recipe)
+                             `((doom-user-dir . ,benedict-test-root)))
+                       (cdr recipe)))))
+    (should (eq (car recipe) 'benedict-distro))
+    (should (equal (plist-get (cdr recipe) :repo) "scotttrinh/benedict"))
+    (should (equal (plist-get (cdr recipe) :branch) "first-release"))
+    (should (equal (sort (copy-sequence files) #'string<)
+                   (sort (cons descriptor sources) #'string<)))
+    (should (equal (length files)
+                   (length (delete-dups (mapcar #'file-name-nondirectory files)))))
+    (with-temp-buffer
+      (insert-file-contents (expand-file-name descriptor benedict-test-root))
+      (should (equal (nth 4 (read (current-buffer)))
+                     '(quote ((emacs "31.1") (vui "1.3.0"))))))))
+
 (ert-deftest benedict-packaging-distro-closure-excludes-workspace ()
   "The distro's installed dependency closure does not include workspace."
   (should-not (assq 'benedict-workspace

@@ -13,6 +13,21 @@ Emacs 29.1 or newer. The offline Nix suite exercises Emacs 31.1, **not** the
 29.1 floor; that floor remains unverified and must be qualified before release.
 A system `curl` executable must be on Emacs's `exec-path` for gateway requests.
 
+### Doom and Straight
+
+For the coding distro, use the [Straight recipe](recipes/benedict-distro)
+instead of installing the split tarballs. Copy it to `$DOOMDIR/recipes/benedict-distro`
+and add the [Doom declarations](examples/doom/packages.el) to `$DOOMDIR/packages.el`.
+Run `doom sync` and restart Emacs. The recipe tracks `first-release`; when pinning,
+use the recipe from the same revision as the package. The bundle includes the
+Vercel provider; register it with `(after! benedict-chat (require 'benedict-vercel))`
+in `config.el`. The project chat commands and distro constructors autoload.
+
+[Check the recipe offline](scripts/check-straight.el) with local copies of Doom,
+Straight and `vui`. The packaging suite checks the file list against the manifest.
+
+### Split packages
+
 From the checkout, build the tarballs (requires `tar`):
 
 ```sh
