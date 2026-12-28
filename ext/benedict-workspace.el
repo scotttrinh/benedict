@@ -391,11 +391,10 @@ and quits from individual cleanup callbacks."
       (run-next))))
 
 (defun benedict-workspace--prepare-request (request next fail)
-  "Gate and root-bind workspace REQUEST before calling NEXT or FAIL."
+  "Gate workspace REQUEST before calling NEXT or FAIL."
   (let ((issues (benedict-session-get benedict-current-session
                                       :benedict-recovery-issues))
-        (workspace (benedict-session-get benedict-current-session :benedict-workspace))
-        (root (benedict-session-get benedict-current-session :benedict-project-root)))
+        (workspace (benedict-session-get benedict-current-session :benedict-workspace)))
     (cond
      ((and workspace (benedict-workspace-closed workspace))
       (funcall fail (list 'benedict-workspace-closed "Workspace is closed")))
@@ -407,15 +406,13 @@ and quits from individual cleanup callbacks."
       (condition-case condition
           (benedict-store-verify-publication benedict-current-session)
         (error (funcall fail condition))))
-     (t (benedict-project-with-root root (funcall next request)))))
+     (t (funcall next request))))
   nil)
 
-(defun benedict-workspace--dispatch-in-root (invocation next)
-  "Dispatch INVOCATION through NEXT with the workspace root as cwd."
+(defun benedict-workspace--guard-dispatch (invocation next)
+  "Guard workspace INVOCATION before continuing through NEXT."
   (benedict-store-guard-intent benedict-current-session invocation)
-  (benedict-project-with-root
-      (benedict-session-get benedict-current-session :benedict-project-root)
-    (funcall next invocation)))
+  (funcall next invocation))
 
 (defun benedict-workspace--attach-runtime (session root issues unknown)
   "Attach ROOT, ISSUES, UNKNOWN recovery state and operation hooks to SESSION."
@@ -427,7 +424,8 @@ and quits from individual cleanup callbacks."
   (benedict-session-add-hook session 'benedict-request-prepare-functions
                              #'benedict-workspace--prepare-request most-positive-fixnum)
   (benedict-session-add-hook session 'benedict-tool-dispatch-functions
-                             #'benedict-workspace--dispatch-in-root most-positive-fixnum)
+                             #'benedict-workspace--guard-dispatch most-positive-fixnum)
+  (benedict-project-install-runtime session)
   (benedict-session-set-terminal-hook session 'benedict-tool-execution-guard-functions
                                       #'benedict-store-guard-intent)
   (benedict-session-set-terminal-hook session 'benedict-request-execution-guard-functions

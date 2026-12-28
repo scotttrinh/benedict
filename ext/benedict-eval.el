@@ -99,8 +99,11 @@ invalid root or a buffer that is already dead."
   "Attach a captured eval context to SESSION and return it.
 
 PROJECT-ROOT and TARGET-BUFFER have the meanings documented by
-`benedict-eval-context-create'.  Later tool calls never consult the ambient
-current buffer or `default-directory'."
+`benedict-eval-context-create'.  Without project runtime binding, later tool
+calls use this captured root and never consult the ambient current buffer.
+With project runtime binding, calls use the bound operation directory instead;
+a detached project uses the operation caller's directory.  TARGET-BUFFER
+remains captured in either case."
   (let ((context (benedict-eval-context-create
                   :project-root project-root :target-buffer target-buffer)))
     (benedict-session-put session :benedict-eval-context context)
@@ -270,7 +273,13 @@ use `benedict-eval-attach' instead."
         (benedict-eval--run source)
       (if-let ((context (benedict-session-get
                          benedict-current-session :benedict-eval-context)))
-          (benedict-eval-run source context)
+          (benedict-eval-run
+           source
+           (if (benedict-session-get benedict-current-session :benedict-project-runtime)
+               (benedict-eval-context-create
+                :project-root default-directory
+                :target-buffer (benedict-eval-context-target-buffer context))
+             context))
         (benedict-tool-result-error
          "No eval execution context is attached to this session; call `benedict-eval-attach' with an explicit project root and optional target buffer")))))
 

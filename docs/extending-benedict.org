@@ -44,11 +44,19 @@ recorded; inspecting it does not replay the old profile or other configuration.
 
 =benedict-project-bind= associates a session with an existing directory, resolved
 through =project.el= (or the directory itself outside a project).  It captures
-the root in the session and appends a non-context event only when needed.  Pass
-nil as the directory for an explicit detach.  It works without a store writer;
-to persist the event, attach a writer before binding.  A caller resuming a
-missing root must explicitly choose relocation or detachment rather than
-silently using its current directory.
+the root in the session, installs directory binding around request preparation
+and tool dispatch, and appends a non-context event only when needed.  The root
+is checked again when asynchronous preparation or approval resumes.  Pass nil
+as the directory for an explicit detach; later operations use the caller's
+directory rather than the former root.  Attached eval retains its selected
+buffer but uses the project operation directory, including after relocation or
+detachment.  It works without a store writer; to persist the event, attach a
+writer before binding.  Bind only when the session is idle with no active run;
+even an unchanged association or detach is rejected during a run, so a pending
+approval cannot be redirected.  A caller resuming a missing root must explicitly
+choose relocation or detachment rather than silently using its current directory.
+Configure root-specific extensions such as approval policies for the chosen root;
+binding does not reconfigure them.
 
 When a session supplies =:benedict-recovery-journal=, binding verifies its
 current published head and any newly appended association.  If appending or
@@ -65,8 +73,9 @@ or =benedict-compact-history-path= on an attached stored session.  Pass that
 selected source history to both lookup and the optional HISTORY argument of
 =benedict-project-bind=; raw summary paths omit replaced events.  The caller is
 responsible for selecting the desired branch and validating stored history.
-These are association APIs only: the current workspace launch and operation
-dispatch remain unchanged until their later migration.
+The existing workspace launch uses the same project runtime binding without
+writing a new association event; its recovery and publication guards remain in
+place until its later migration.
 
 * Why extend Benedict
 
@@ -295,6 +304,7 @@ returns this guide's path.
 | Extension state | =benedict-session-get= / =benedict-session-put= | Owned by the extension and lives with the session. |
 | Request transformation | =benedict-request-filter-functions= | Return a replacement canonical request plist, never wire JSON. |
 | Asynchronous request preparation | =benedict-request-prepare-functions= | Call =next= with a canonical request or =fail= with condition data; return a cancel thunk for held work. |
+| Final operation context | =benedict-operation-context-functions= | Bind synchronous context around =next= exactly once; runs after asynchronous continuations. |
 | Tool interception | =benedict-tool-dispatch-functions= | Call =next= at most once, or retain it for a later callback. |
 | Context shaping | =benedict-context-filter-functions= | Return canonical entries; compaction is a non-destructive fork. |
 | Persistence | Store observation hooks plus =benedict-session-note= | The store is opaque; notes carry declarative state for reconstruction. |

@@ -85,10 +85,12 @@ PATH must include the validated source entries, in chronological order."
   "Mutate SESSION by associating DIRECTORY, or detaching when it is nil.
 
 Resolve a non-nil DIRECTORY with `benedict-project-root' and capture the result
-in the `:benedict-project-root' session property.  Append a non-context project
-association note only when the association changes; an initial explicit detach
-is recorded so legacy metadata cannot later take precedence.  Return the root
-or nil.  HISTORY, when non-nil, is SESSION's selected chronological source
+in the `:benedict-project-root' session property.  Install project runtime
+binding for request preparation and tool dispatch, including asynchronous
+resumptions.  A detached session uses the operation caller's directory.  Append
+a non-context project association note only when the association changes; an
+initial explicit detach is recorded so legacy metadata cannot later take
+precedence.  Return the root or nil.  HISTORY, when non-nil, is SESSION's selected chronological source
 history; otherwise use `benedict-session-path'.  Pass validated source history
 when the selected path contains compaction summaries, including without a writer.
 When SESSION has a `:benedict-recovery-journal' callback, call it with
@@ -96,12 +98,16 @@ When SESSION has a `:benedict-recovery-journal' callback, call it with
 If history inspection, event creation, hooks or verification exit nonlocally,
 discard SESSION and reload its published history;
 further binding on it signals `benedict-project-error'.  Signal that condition
-also if DIRECTORY does not exist; entry hooks and the journal may signal their
-own conditions."
+also if DIRECTORY does not exist or SESSION has an active run; entry hooks and
+the journal may signal their own conditions."
+  (unless (and (eq (benedict-session-state session) 'idle)
+               (null (benedict-session-run session)))
+    (signal 'benedict-project-error (list "Cannot bind a project during an active run")))
   (when (benedict-session-get session :benedict-project-bind-uncertain)
     (signal 'benedict-project-error (list "Project association is uncertain; reload")))
   (let ((root (and directory (benedict-project-root directory)))
         (verify (benedict-session-get session :benedict-recovery-journal)))
+    (benedict-project-install-runtime session)
     (benedict-session-put session :benedict-project-bind-uncertain t)
     (when verify (funcall verify session))
     (let ((association (benedict-project--history-association
@@ -127,6 +133,47 @@ This is the operation boundary for project work.  Signal
              (signal 'benedict-project-error
                      (list "Captured project root does not exist" captured-root)))))
      ,@body))
+
+(defun benedict-project--runtime-root (session)
+  "Return SESSION's root, refusing an uncertain association."
+  (when (benedict-session-get session :benedict-project-bind-uncertain)
+    (signal 'benedict-project-error (list "Project association is uncertain; reload")))
+  (benedict-session-get session :benedict-project-root))
+
+(defun benedict-project--operation-context (session next)
+  "Call NEXT with SESSION's current project directory in effect."
+  (let ((root (benedict-project--runtime-root session)))
+    (if root
+        (benedict-project-with-root root (funcall next))
+      (funcall next))))
+
+(defun benedict-project--prepare-request (request next _fail)
+  "Continue REQUEST through NEXT in the captured project directory."
+  (benedict-project--operation-context
+   benedict-current-session (lambda () (funcall next request)))
+  nil)
+
+(defun benedict-project--dispatch-in-root (invocation next)
+  "Continue INVOCATION through NEXT in the captured project directory."
+  (benedict-project--operation-context
+   benedict-current-session (lambda () (funcall next invocation))))
+
+(defun benedict-project-install-runtime (session)
+  "Mutate SESSION by installing project directory operation boundaries.
+
+Install idempotently without changing or recording its association.  Operations
+use `:benedict-project-root'; nil means no directory binding.  An unavailable
+root or uncertain association signals `benedict-project-error' at the operation
+boundary.  Normally `benedict-project-bind' installs this automatically.  Return
+SESSION."
+  (benedict-session-put session :benedict-project-runtime t)
+  (benedict-session-add-hook session 'benedict-operation-context-functions
+                             #'benedict-project--operation-context most-positive-fixnum)
+  (benedict-session-add-hook session 'benedict-request-prepare-functions
+                             #'benedict-project--prepare-request most-positive-fixnum)
+  (benedict-session-add-hook session 'benedict-tool-dispatch-functions
+                             #'benedict-project--dispatch-in-root most-positive-fixnum)
+  session)
 
 (defun benedict-project--canonical-path (path)
   "Return canonical PATH, preserving suffixes below its nearest existing node.

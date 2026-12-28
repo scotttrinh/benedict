@@ -215,6 +215,18 @@ model-assisted compaction.  Ordinary synchronous context and request shaping
 belongs in `benedict-context-filter-functions' and
 `benedict-request-filter-functions'.  The kernel supplies no compaction policy.")
 
+(defvar benedict-operation-context-functions nil
+  "Synchronous wrappers around the final request or tool operation.
+
+Each function receives (SESSION NEXT) and calls the zero-argument NEXT once while
+its operation context is active.  NEXT returns the operation's value, including
+nil; wrapper return values are ignored.  These run after asynchronous
+preparation or dispatch resumes, immediately around request
+dispatch or tool execution.  NEXT must be called exactly once before the wrapper
+returns.  If it is not called, or if it exits nonlocally and the wrapper catches
+that exit and returns, signal `benedict-session-error'.  Errors follow the owning
+chain's failure path; an error after NEXT cannot undo an operation already run.")
+
 (defvar benedict-tool-result-filter-functions nil
   "Functions that transform a tool result, as (RESULT INVOCATION).
 
@@ -714,6 +726,49 @@ must return its input; there is no \"no opinion\" return here."
       (setq value (apply function value args))))
   value)
 
+(defun benedict-hook-operation-context (session thunk)
+  "Call THUNK inside SESSION's synchronous operation context wrappers.
+Return THUNK's value, including nil.  Conditions from wrappers or THUNK
+propagate unless a wrapper catches them.  Signal `benedict-session-error' if a
+wrapper returns without its continuation completing normally."
+  (let ((benedict-current-session session))
+    (letrec ((step (lambda (functions)
+                     (if (null functions)
+                         (funcall thunk)
+                       (let ((active t) called completed result)
+                         (unwind-protect
+                             (progn
+                               (funcall (car functions) session
+                                        (lambda ()
+                                          (unless (and active (not called))
+                                            (signal 'benedict-session-error
+                                                    (list "Invalid operation context continuation")))
+                                          (setq called t
+                                                result (funcall step (cdr functions))
+                                                completed t)
+                                          result))
+                               (unless completed
+                                 (signal 'benedict-session-error
+                                         (list "Operation context did not complete")))
+                               result)
+                           (setq active nil)))))))
+      (funcall step (benedict-session-hook-functions
+                     session 'benedict-operation-context-functions)))))
+
+(defun benedict-hook--guard-operation-context (session thunk fail)
+  "Call THUNK in SESSION's context; call FAIL on a nonlocal exit before THUNK."
+  (let (completed started)
+    (unwind-protect
+        (condition-case condition
+            (prog1
+                (benedict-hook-operation-context
+                 session (lambda () (setq started t) (funcall thunk)))
+              (setq completed t))
+          (error (setq completed t) (signal (car condition) (cdr condition))))
+      (when (and (not completed) (not started) fail)
+        (funcall fail '(benedict-session-error
+                        "Operation context exited nonlocally"))))))
+
 (defun benedict-hook-dispatch (session invocation done &optional valid-p fail)
   "Run INVOCATION through SESSION's dispatch chain, then call DONE with it.
 
@@ -727,7 +782,9 @@ no-ops, including those resumed after a replacement run.
 If a step signals an `error', call FAIL with the condition data, even after
 asynchronous resume.  FAIL must recheck ownership before acting, because a
 hook may invalidate its run before signaling.  With no FAIL, signal the
-original condition.
+original condition.  If an operation-context wrapper quits or throws before
+calling its continuation, call FAIL first with `benedict-session-error' when
+provided, then propagate the nonlocal exit.  FAIL must recheck ownership.
 
 This function rebinds `benedict-current-session' at each step so an asynchronous
 continuation receives the correct session.  Continuations remain valid only
@@ -741,7 +798,8 @@ while VALID-P returns non-nil (or, when omitted, for the lifetime of the chain).
               (let ((benedict-current-session session))
                 (condition-case condition
                     (if (null remaining)
-                        (funcall done current)
+                        (benedict-hook--guard-operation-context
+                         session (lambda () (funcall done current)) fail)
                       (let ((consumed nil))
                         (funcall (car remaining) current
                                  (lambda (next)
@@ -761,6 +819,9 @@ while VALID-P returns non-nil (or, when omitted, for the lifetime of the chain).
 Run `benedict-request-prepare-functions' as a continuation chain.  FAIL is
 called with condition data when a function signals, including after an
 asynchronous resume.  VALID-P, when non-nil, is checked before each step.
+If a final operation-context wrapper quits or throws before continuing, FAIL is
+called with `benedict-session-error' while the operation is current, and the
+nonlocal exit propagates.
 
 Return an idempotent cancellation thunk.  It cancels the currently suspended
 function when that function returned a thunk.  Every NEXT continuation and the
@@ -793,7 +854,11 @@ no-ops."
                   (condition-case condition
                       (progn
                         (setq finished t current-cancel nil current-stage nil)
-                        (funcall done current))
+                        (benedict-hook--guard-operation-context
+                         session (lambda () (funcall done current))
+                         (lambda (failure)
+                           (setq finished nil)
+                           (funcall reject failure))))
                     (error
                      (setq finished nil)
                      (funcall reject condition)))

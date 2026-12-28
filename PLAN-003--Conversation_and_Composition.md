@@ -2,7 +2,8 @@
 
 **Status:** Phase A verified at `28dfcdb`; B1 fixture verified at `f766aae`.
 B2 was verified at `1839331` with 849/849 offline tests and lint passing.
-C1 association work is in progress; the remaining C work and phases D–G remain open.
+C1 was verified at `444e986` with 859/859 offline tests and lint passing.
+C2 runtime binding has focused verification; the remaining C work and phases D–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -91,9 +92,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   unchanged association, project discovery, non-repository fallback and sessions
   without a writer. A read-only store load after repeated summaries exercises
   validated source history and detach preservation. Focused association, project
-  context, compact and workspace suites passed 65/65. Full suite and lint remain
-  for integration; Nix exercises Emacs 31.1, not 29.1. Directory dispatch wrappers,
-  skills/package consolidation and distro wiring remain later slices. The existing
+  context, compact and workspace suites passed 65/65. At `444e986` the full
+  offline suite passed 859/859 and lint passed; Nix exercises Emacs 31.1, not 29.1.
+  Skills/package consolidation and distro wiring remain later slices. The existing
   project library's compact dependency predates C1; association lookup and binding
   themselves do not require store operations. Callers must supply validated source
   history when compaction hides events.
@@ -105,6 +106,36 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   quit and throw before and after the writer hook, successful reload and retry,
   silent append failure, an already-unpublished head, and unstored sessions.
   The association, project context, compact and workspace suites passed 69/69.
+- **C2 evidence:** The standalone runtime regression first failed because the
+  provider used the ambient buffer's directory; missing-root dispatch and an
+  uncertain bind also ran effects before the fix. A real delayed approval then
+  exposed a second ambient-directory leak after the terminal hook resumed.
+  Project-owned runtime binding now covers preparation and dispatch and is
+  reapplied at the final operation after suspended continuations; the existing
+  workspace uses it without writing project association events. Tests exercise
+  relative process cwd, eval, relocation, detach, removed roots, uncertain bind,
+  delayed preparation, dispatch and approval, and workspace authorization.
+  The focused project, workspace, store, approval, eval, kernel and boundary
+  suites passed 251/251. Follow-up regressions first showed `quit` leaving both
+  resumed requests and tool dispatch stranded, an operation wrapper returning
+  its own value rather than the thunk's, and a pending approval allowing rebind.
+  Final-boundary cleanup now fails the still-current operation before propagating
+  `quit` or `throw`; replacement runs remain untouched. Managed-writer tests
+  check publication and preserve unanswered calls for recovery. Wrappers return
+  the thunk's value, and every bind requires an idle session without an active
+  run. The expanded focused project, workspace, store, approval, eval, kernel,
+  abort and boundary suites passed 282/282. Review follow-up first reproduced a
+  swallowed missing-root error stranding both resumed request and tool chains.
+  Each wrapper now tracks continuation completion separately from invocation;
+  tests cover nil results, caught failures, duplicate calls and replacement runs.
+  The expanded focused suites passed 287/287 and lint passed. A subsequent test
+  exposed NEXT returning t inside wrappers; NEXT now returns the actual inner
+  value, including nil. The affected suites passed 195/195 and lint passed.
+  The full C2 offline suite remains for integration; Nix exercises Emacs 31.1, not
+  29.1. Root-specific
+  extension policies must be configured for the selected root; binding does not
+  update them. The preexisting project → compact → store package dependency remains for
+  the packaging slice.
 
 ## D. Current model and quiet budgets — SPEC-003 §§2, 5
 

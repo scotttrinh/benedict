@@ -476,6 +476,17 @@ provider dispatch. `benedict-tool-execution-guard-functions` receives
 `(session invocation)` immediately before tool execution. A request invalidated
 by a guard is not dispatched.
 
+**Synchronous operation context** — `benedict-operation-context-functions`
+receives `(session next)` and calls the zero-argument `next` exactly once before
+returning. Its dynamic bindings surround the final provider or tool operation,
+including after asynchronous preparation or authorization has resumed. Invalid,
+repeated, retained, or caught-but-incomplete continuations signal
+`benedict-session-error`; hook failures follow the owning operation's failure
+path. A quit or throw before the operation begins fails its still-current run
+before propagating; cleanup must not fail a replacement run. Wrapper return
+values are ignored in favor of the
+operation's result. The kernel supplies the boundary, not a directory policy.
+
 **Async intercept** — continuation-passing chain:
 
 | Hook | Signature |

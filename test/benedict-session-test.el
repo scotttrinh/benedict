@@ -34,6 +34,47 @@
      ((:text "done")))
    :tools '(benedict-test-whoami)))
 
+(ert-deftest benedict-session-operation-context-is-scoped-and-synchronous ()
+  "Operation wrappers nest in scope order and cannot retain or repeat NEXT."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)) events held)
+      (add-hook 'benedict-operation-context-functions
+                (lambda (owner next)
+                  (should (eq owner session))
+                  (should (eq benedict-current-session session))
+                  (push 'global-before events)
+                  (prog1 (funcall next) (push 'global-after events))))
+      (benedict-session-add-hook
+       session 'benedict-operation-context-functions
+       (lambda (owner next)
+         (should (eq owner session))
+         (setq held next)
+         (push 'local-before events)
+         (prog1 (funcall next) (push 'local-after events))))
+      (should (eq 'result
+                  (benedict-hook-operation-context
+                   session (lambda () (push 'body events) 'result))))
+      (should (equal (nreverse events)
+                     '(global-before local-before body local-after global-after)))
+      (should-error (funcall held) :type 'benedict-session-error)))
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)) (calls 0))
+      (benedict-session-add-hook
+       session 'benedict-operation-context-functions
+       (lambda (_owner next) (funcall next) (funcall next)))
+      (should-error (benedict-hook-operation-context
+                     session (lambda () (cl-incf calls)))
+                    :type 'benedict-session-error)
+      (should (= calls 1))))
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)) held)
+      (benedict-session-add-hook
+       session 'benedict-operation-context-functions
+       (lambda (_owner next) (setq held next) nil))
+      (should-error (benedict-hook-operation-context session #'ignore)
+                    :type 'benedict-session-error)
+      (should-error (funcall held) :type 'benedict-session-error))))
+
 ;;;; Exit criterion: two concurrent sessions
 
 (ert-deftest benedict-session-scoping-separates-two-sessions ()

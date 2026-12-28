@@ -283,6 +283,7 @@ so that concurrent sessions in one test do not pollute each other."
     benedict-context-filter-functions
     benedict-request-filter-functions
     benedict-request-prepare-functions
+    benedict-operation-context-functions
     benedict-request-execution-guard-functions
     benedict-tool-execution-guard-functions
     benedict-tool-result-filter-functions
