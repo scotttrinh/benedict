@@ -15,8 +15,9 @@ verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
   at `e725de7` with 926/926 offline tests, lint and GitHub verification passing.
   E4b2 was verified at `ec41c50` with 918/918 offline tests, lint and GitHub
   verification passing. E4b3 was verified at `3cce275` with 898/898 offline
-  tests, lint and GitHub verification passing. E4c removal is implemented; its
-  full-suite and GitHub verification remain pending. Phases F–G remain open.
+  tests, lint and GitHub verification passing. E4c was verified at `9112a28`
+  with 900/900 offline tests, lint and GitHub verification passing. Phase E is
+  complete; phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -411,8 +412,8 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   store legacy fixture and lifecycle suites passed 68/68. Lint passed. Legacy root
   metadata, fixture generation, absence assertions and historical records remain;
   current behavior is documented in SPEC-001/002 and the extension guide. Nix uses
-  Emacs 31.1, not the headless 29.1 floor. Full offline and GitHub verification are
-  pending; the parent runs the full suite.
+  Emacs 31.1, not the headless 29.1 floor. At `9112a28` the full offline suite
+  passed 900/900, lint and GitHub verification passed. Phase E is complete.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,
@@ -427,6 +428,58 @@ Use fake providers and manual defer, never credentials or timing in ERT.
 - **Exit:** Compare serialized `input` prefixes and ordered native tools, not just
   transcript order. Confirm superseded rules no longer govern writes, the guard
   stops an unseen rule change, and unchanged requests add no duplicate notes.
+- **F1 evidence:** The new Responses JSON prefix test first failed on a nested
+  read (23/24 focused tests passed); the old filter moved newly discovered rules
+  ahead of prior input. Chronological project scope snapshots now name current
+  rules and explicitly supersede or remove prior origins. A stronger wire test
+  then exposed scope notes splitting calls from results and producing the
+  synthetic `No result provided`; publication now waits until all results in a
+  turn or run end. Tests cover multiple calls, real outputs, ordered native
+  tools, unchanged repeats, sibling scopes, edits, removal and reversion; final
+  filtered and text-tampered requests fail closed for mutations. Empty initial
+  requests, abort, active fork and unstored sessions are covered. Repeated summary
+  reconstruction, nested scopes, resume and an old selected branch are covered;
+  scope events are reordered into source order when summary reconstruction
+  interleaves inherited notes. Empty scopes also have an event, so filtering one
+  cannot authorize a write; repeated empty requests do not add notes. The focused
+  project, compact, distro safety, association, runtime, skills, budget and
+  installed-package suites passed 122/122, including bounded compaction. Lint
+  passed. Nix uses Emacs 31.1, not the 29.1 floor. F2 still owns skills' prepend behavior;
+  F1 does not establish a stable prefix across skill loads. The parent runs the
+  full suite; F1 full-suite verification is pending.
+- **F1 review follow-up:** The serialized sibling-call regression first failed
+  because only the last of two requested scopes reached the next request. A
+  separate manual-summary regression first exposed both old scoped and legacy
+  rule text after detachment. Run-local pending scopes now publish in discovery
+  order after the complete result group, retaining each blocked mutation's
+  reconsideration while the final scope alone governs future writes. Manual
+  summaries exclude separately retained context notes from their payload, using
+  validated stored entries and keeping real prior summaries. They still retain
+  all replaced IDs and durable note IDs; an unpublished head is rejected before
+  provider dispatch. The tests cover both read/write orders, two blocked writes,
+  real serialized tool outputs, a blocked retry in a different active scope,
+  detach/relocation and resumed compacted history. Prior summary and ordinary
+  conversation text are opaque and may already contain old rules; this change
+  does not redact them. The focused project, distro safety, compact, store
+  summary/session/race, files, boundaries, budget, skills and packaging suites
+  passed 187/187. The additional serialized-summary assertion passed in the
+  distro safety suite (3/3); lint and `git diff --check` passed. Nix exercises
+  Emacs 31.1, not the 29.1 floor.
+- **F1 second review follow-up:** The forged-context summary regression first
+  sent a stored non-context private note, and a separate disabled-attachment
+  regression first sent the current root's instruction note. Summary selection
+  now derives eligibility, ordering and content solely from the validated stored
+  path, retaining stored tool-call and result content. Disabling instructions
+  filters all legacy and scope notes, regardless of the retained association;
+  snapshots do not re-enable discovery. Tests also exposed stale scopes when
+  disabling during queued publication or suspended request preparation. Queued
+  publication now stops on disable; a request disabled during preparation is
+  rejected before dispatch even when a later hook strips its origin metadata.
+  Reattachment, snapshots, ordinary and compacted histories, actual serialized
+  requests, and real disabled mutations are covered. The focused project, distro
+  safety, association/runtime, compact, store summary/session/race, files,
+  boundaries, budget, skills and packaging suites passed 216/216; lint and
+  `git diff --check` passed. Nix exercises Emacs 31.1, not the 29.1 floor.
 
 ## G. Installed experience — A–F; SPEC-003 §§1–6
 

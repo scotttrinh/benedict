@@ -255,27 +255,7 @@ descendant, so later entries have more specific precedence.  Signal
   (or (benedict-session-get session benedict-project--instructions-key)
       (benedict-session-put
        session benedict-project--instructions-key
-       (list :scope nil :active nil))))
-
-(defun benedict-project--instruction-text (record)
-  "Return the provider-facing note text for instruction RECORD."
-  (format "Project instructions from %s:\n\n%s"
-          (plist-get record :path) (plist-get record :text)))
-
-(defun benedict-project--instruction-note (session record)
-  "Append RECORD as an active instruction note to SESSION."
-  (benedict-session-note
-   session
-   (benedict-project--instruction-text record)
-   (list :context t
-         :source 'benedict-project
-         :benedict-project-instruction
-         (list :path (plist-get record :path)
-               :identity (plist-get record :identity)))))
-
-(defun benedict-project--instruction-origin (entry)
-  "Return ENTRY's project instruction origin metadata, or nil."
-  (benedict-entry-meta-get entry :benedict-project-instruction))
+       (list :pending nil :pending-run nil))))
 
 (defun benedict-project--context-history (session)
   "Return SESSION's applicable context history in chronological order.
@@ -287,50 +267,124 @@ unvalidated history."
       (benedict-compact-context-history session)
     (seq-filter #'benedict-entry-context-p (benedict-session-path session))))
 
-(defun benedict-project--matching-note (session record)
-  "Return SESSION's newest durable note matching instruction RECORD."
-  (seq-find
-   (lambda (entry)
-     (let ((origin (benedict-project--instruction-origin entry)))
-       (and origin
-            (equal (plist-get origin :path) (plist-get record :path))
-            (equal (plist-get origin :identity) (plist-get record :identity)))))
-   (reverse (benedict-project--context-history session))))
+(defun benedict-project--scope-text (scope records &optional removed superseded)
+  "Render active SCOPE and RECORDS, noting REMOVED and SUPERSEDED origins."
+  (concat
+   (format "Project instruction scope: %s\nThis replaces all earlier project instruction scopes. Only the rules below are active; omitted rules are no longer active."
+           scope)
+   (when removed
+     (format "\n\nNo longer active (removed or outside scope): %s"
+             (mapconcat #'identity removed ", ")))
+   (when superseded
+     (format "\n\nSuperseded by changed instructions: %s"
+             (mapconcat #'identity superseded ", ")))
+   (if records
+       (mapconcat (lambda (record)
+                    (format "\n\nProject instructions from %s:\n\n%s"
+                            (plist-get record :path) (plist-get record :text)))
+                  records "")
+     "\n\nNo project instructions apply.")))
+
+(defun benedict-project--scope-event (entry root)
+  "Return ENTRY's valid instruction scope for ROOT, or nil."
+  (let ((event (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
+    (when (and (benedict-entry-note-p entry)
+               (benedict-entry-context-p entry)
+               (equal (plist-get event :root) root)
+               (stringp (plist-get event :scope))
+               (equal (benedict-entry-content entry)
+                      (benedict-entry-normalize-content
+                       (benedict-project--scope-text (plist-get event :scope)
+                                                     (plist-get event :records)
+                                                     (plist-get event :removed)
+                                                     (plist-get event :superseded)))))
+      event)))
+
+(defun benedict-project--latest-scope (entries root)
+  "Return ENTRIES' latest instruction scope for ROOT, or nil if invalid.
+Do not fall back to an earlier scope when the latest event is invalid."
+  (when-let* ((entry (seq-find
+                      (lambda (item)
+                        (benedict-entry-meta-get item :benedict-project-instruction-scope))
+                      (reverse entries))))
+    (benedict-project--scope-event entry root)))
 
 (defun benedict-project-refresh-instructions (session &optional path)
-  "Refresh SESSION's instructions for PATH and return applicable records.
+  "Mutate SESSION by refreshing PATH's instructions; return applicable records.
 
-PATH defaults to the captured project root.  The root AGENTS.md and only the
-nested AGENTS.md files on PATH's ancestor chain are read.  Changed files are
-appended as new durable context notes; superseded and removed notes remain in
-history but are excluded from later provider context.  Instruction contents
-are inert text: this function neither evaluates them nor changes permissions.
+PATH defaults to the most recent selected scope, or the captured root.  Append a
+contextual scope event when the applicable scope or contents change.  Each event
+supersedes earlier project instructions, including removed rules.  Instruction
+contents are inert text and do not grant permissions.  Refreshing does not
+attach instruction handling; use `benedict-project-attach-instructions' for that.
 Signal `benedict-project-error' for a missing session root or out-of-root PATH."
   (let* ((root (or (benedict-session-get session :benedict-project-root)
                    (signal 'benedict-project-error
                            (list "Session has no captured project root"))))
-         (target (or path root))
-         (state (benedict-project--state session))
-         (scope (benedict-project--canonical-path target))
+         (root (file-name-as-directory (file-truename root)))
+         (history (benedict-project--context-history session))
+         (previous (benedict-project--latest-scope history root))
+         (target (or path (plist-get previous :scope) root))
+         (canonical (benedict-project--canonical-path target))
+         (scope (file-name-as-directory
+                 (if (file-directory-p canonical) canonical
+                   (file-name-directory canonical))))
          (records (mapcar #'benedict-project--read-instruction
-                          (benedict-project--instruction-files root target)))
-         (active (plist-get state :active)))
-    ;; One active scope prevents instructions from a previously accessed
-    ;; sibling from leaking into work on the current path.
-    (setf (plist-get state :scope) scope)
-    (let ((all records))
-      (dolist (record records)
-        (let ((old (seq-find
-                    (lambda (item)
-                      (equal (plist-get item :path) (plist-get record :path)))
-                    active)))
-          (unless (or (and old (equal (plist-get old :identity)
-                                      (plist-get record :identity)))
-                      (benedict-project--matching-note session record))
-            (benedict-project--instruction-note session record))))
-      (setf (plist-get state :active) all))
-    (benedict-session-put session benedict-project--instructions-key state)
+                          (benedict-project--instruction-files root target))))
+    (unless (and previous (equal scope (plist-get previous :scope))
+                 (equal records (plist-get previous :records)))
+      (let (removed superseded)
+        (dolist (old (plist-get previous :records))
+          (let ((current (seq-find (lambda (record)
+                                     (equal (plist-get record :path) (plist-get old :path)))
+                                   records)))
+            (cond ((null current) (push (plist-get old :path) removed))
+                  ((not (equal old current)) (push (plist-get old :path) superseded)))))
+        (setq removed (nreverse removed) superseded (nreverse superseded))
+        (benedict-session-note
+         session (benedict-project--scope-text scope records removed superseded)
+         (list :context t :source 'benedict-project
+               :benedict-project-instruction-scope
+               (list :root root :scope scope :records records
+                     :removed removed :superseded superseded)))))
     records))
+
+(defun benedict-project--select-instructions (session scope)
+  "Select SCOPE for SESSION, queueing publication during a run."
+  (if (benedict-session-run session)
+      (let ((state (benedict-project--state session)))
+        (unless (eq (plist-get state :pending-run) (benedict-session-run session))
+          (setf (plist-get state :pending) nil))
+        (push scope (plist-get state :pending))
+        (setf (plist-get state :pending-run) (benedict-session-run session))
+        (benedict-session-put session benedict-project--instructions-key state))
+    (benedict-project-refresh-instructions session scope)))
+
+(defun benedict-project--publish-pending (session)
+  "Publish SESSION's pending scopes in order if owned by the current run."
+  (let* ((state (benedict-session-get session benedict-project--instructions-key))
+         (scopes (reverse (plist-get state :pending))))
+    (when scopes
+      (unwind-protect
+          (cl-loop for scope in scopes
+                   while (and (eq state (benedict-session-get session benedict-project--instructions-key))
+                              (eq (plist-get state :pending-run) (benedict-session-run session)))
+                   do (benedict-project-refresh-instructions session scope))
+        (setf (plist-get state :pending) nil
+              (plist-get state :pending-run) nil)))))
+
+(defun benedict-project--publish-after-results (session entry)
+  "Publish SESSION's pending scopes after the final tool-result ENTRY."
+  (let ((run (benedict-session-run session)))
+    (when (and run (benedict-entry-tool-result-p entry)
+               (null (benedict-run-pending-calls run)))
+      (benedict-project--publish-pending session))))
+
+(defun benedict-project--forget-pending-on-fork (session _old _new)
+  "Discard SESSION's pending scopes when its selected branch changes."
+  (when-let* ((state (benedict-session-get session benedict-project--instructions-key)))
+    (setf (plist-get state :pending) nil
+          (plist-get state :pending-run) nil)))
 
 (defun benedict-project-record-access (session path)
   "Update SESSION's instruction scope for a structured access to PATH.
@@ -343,40 +397,30 @@ PATH may be a file or the requested directory of a search.  Signal
     (let ((root (or (benedict-session-get session :benedict-project-root)
                     (signal 'benedict-project-error
                             (list "Session has no captured project root")))))
-      (benedict-project-refresh-instructions
+      (benedict-project--select-instructions
        session (if (benedict-project--path-in-root-p path root) path root)))))
 
 (defun benedict-project-check-mutation (session path)
-  "Refresh SESSION on a rules mismatch and return a reconsideration plist.
+  "Mutate SESSION on a rules mismatch and return a reconsideration plist.
 
 PATH is the final canonical target.  Outside-root targets use only root rules.
-On mismatch, select the applicable scope for the next request; do not mutate
-PATH.  Return nil when discovery is unattached or the sent rules match.  Signal
-`benedict-project-error' if the captured project root is unavailable."
+Only the latest complete scope event actually sent in the producing request can
+authorize a mutation.  On mismatch select the scope for the next request and
+leave PATH unchanged.  Return nil when discovery is unattached or rules match.
+Signal `benedict-project-error' if the root is unavailable."
   (when (benedict-session-get session benedict-project--instructions-key)
     (let* ((root (or (benedict-session-get session :benedict-project-root)
                      (signal 'benedict-project-error
                              (list "Session has no captured project root"))))
+           (root (file-name-as-directory (file-truename root)))
            (scope (if (benedict-project--path-in-root-p path root) path root))
            (records (mapcar #'benedict-project--read-instruction
                             (benedict-project--instruction-files root scope)))
-           (expected
-            (mapcar (lambda (record)
-                      (list (plist-get record :path) (plist-get record :identity)
-                            (benedict-project--instruction-text record)))
-                    records))
            (run (benedict-session-run session))
-           (sent (and run
-                      (delq nil
-                            (mapcar (lambda (entry)
-                                      (when-let* (((benedict-entry-context-p entry))
-                                                  (origin (benedict-project--instruction-origin entry)))
-                                        (list (plist-get origin :path)
-                                              (plist-get origin :identity)
-                                              (benedict-entry-text entry))))
-                                    (benedict-run-request-entries run))))))
-      (unless (and run (equal expected sent))
-        (benedict-project-refresh-instructions session scope)
+           (sent (and run (benedict-project--latest-scope
+                           (benedict-run-request-entries run) root))))
+      (unless (and sent (equal records (plist-get sent :records)))
+        (benedict-project--select-instructions session scope)
         (list :status 'instructions-changed :path path
               :instruction-paths (mapcar (lambda (record) (plist-get record :path)) records)
               :action "Reconsider the mutation after reading the project instructions in this request.")))))
@@ -390,49 +434,106 @@ Signal `benedict-project-error' when PATH is outside the captured root."
   (copy-tree
    (if path
        (benedict-project-refresh-instructions session path)
-     (plist-get (benedict-session-get session benedict-project--instructions-key) :active))))
+     (when-let* (((benedict-session-get session benedict-project--instructions-key))
+                 (root (benedict-session-get session :benedict-project-root)))
+       (plist-get (benedict-project--latest-scope
+                   (benedict-project--context-history session)
+                   (file-name-as-directory (file-truename root)))
+                  :records)))))
 
 (defun benedict-project--filter-instructions (entries session)
-  "Replace project instruction notes in ENTRIES with SESSION's active set.
-
-Active notes are emitted exactly once in root-to-nested record order, ahead of
-ordinary conversation and attachment entries."
-  (let* ((active (plist-get (benedict-session-get session benedict-project--instructions-key) :active))
-         (ordinary (seq-remove #'benedict-project--instruction-origin entries))
-         (seen nil)
-         notes)
-    (dolist (record active)
-      (let ((key (cons (plist-get record :path)
-                       (plist-get record :identity))))
-        (unless (member key seen)
-          (push key seen)
-          (when-let* ((note (benedict-project--matching-note session record)))
-            (setq notes (append notes (list note)))))))
-    (append notes ordinary)))
+  "Filter project instructions from ENTRIES according to SESSION's attachment.
+Remove all instruction notes when disabled, otherwise remove legacy and foreign
+notes and preserve current scope events in source order after reconstruction."
+  (let* ((root (and (benedict-session-get session benedict-project--instructions-key)
+                    (benedict-session-get session :benedict-project-root)))
+         (root (and root (file-name-as-directory (file-truename root))))
+         (entries (seq-remove
+                   (lambda (entry)
+                     (or (benedict-entry-meta-member entry :benedict-project-instruction)
+                         (and (benedict-entry-meta-member entry :benedict-project-instruction-scope)
+                              (or (null root)
+                                  (not (equal root (plist-get
+                                                    (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                                                    :root)))))))
+                   entries))
+         (rank (make-hash-table :test #'equal))
+         (index 0) events)
+    (when root
+      (dolist (entry (benedict-project--context-history session))
+        (puthash (benedict-entry-id entry) index rank)
+        (cl-incf index))
+      (dolist (entry entries)
+        (when (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+          (push entry events)))
+      (setq events (sort events (lambda (a b)
+                                  (< (gethash (benedict-entry-id a) rank most-positive-fixnum)
+                                     (gethash (benedict-entry-id b) rank most-positive-fixnum)))))
+      (setq entries (mapcar (lambda (entry)
+                              (if (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                                  (pop events) entry))
+                            entries)))
+    entries))
 
 (defun benedict-project--prepare-instructions (request next _fail)
-  "Refresh known instruction scopes before continuing REQUEST through NEXT."
+  "Refresh instruction scopes before continuing REQUEST through NEXT."
   (let* ((session benedict-current-session)
-         (state (benedict-project--state session)))
-    (if (plist-get state :scope)
-        (benedict-project-refresh-instructions session (plist-get state :scope))
-      (benedict-project-refresh-instructions session))
-    ;; The kernel built REQUEST before asynchronous preparation began.  Replace
-    ;; that snapshot so this very request sees an edit or removal just read.
-    (setq request (copy-sequence request))
-    (plist-put request :entries
-               (benedict-project--filter-instructions
-                (plist-get request :entries) session))
+         (before (benedict-session-head session)))
+    (when (benedict-session-get session benedict-project--instructions-key)
+      (benedict-project--publish-pending session)
+      (when (benedict-session-get session benedict-project--instructions-key)
+        (benedict-project-refresh-instructions session)))
+    (if (not (benedict-session-get session benedict-project--instructions-key))
+        (progn
+          (setq request (copy-sequence request))
+          (plist-put request :entries
+                     (benedict-project--filter-instructions (plist-get request :entries) session)))
+      (unless (equal before (benedict-session-head session))
+        (let* ((path (benedict-session-path session))
+               (new (if before
+                        (cdr (seq-drop-while
+                              (lambda (entry) (not (equal (benedict-entry-id entry) before)))
+                              path))
+                      path)))
+          (setq request (copy-sequence request))
+          (plist-put request :entries
+                     (append (plist-get request :entries)
+                             (seq-filter
+                              (lambda (entry)
+                                (and (benedict-entry-context-p entry)
+                                     (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
+                              new))))))
     (funcall next request))
   nil)
+
+(defun benedict-project--guard-disabled-request (session request)
+  "Reject REQUEST if SESSION was disabled after its context was built."
+  (let ((run (benedict-session-run session)))
+    (when (or (and run (equal (benedict-run-generation run)
+                              (benedict-session-get session :benedict-project-disabled-generation)))
+              (and (not (benedict-session-get session benedict-project--instructions-key))
+                   (seq-some (lambda (entry)
+                               (or (benedict-entry-meta-member entry :benedict-project-instruction)
+                                   (benedict-entry-meta-member entry :benedict-project-instruction-scope)))
+                             (plist-get request :entries))))
+      (signal 'benedict-project-error
+              (list "Project instructions were disabled during request preparation")))))
+
+(defun benedict-project--clear-disabled-generation (session)
+  "Clear SESSION's completed disabled-preparation generation."
+  (when (benedict-session-get session :benedict-project-disabled-generation)
+    (benedict-session-put session :benedict-project-disabled-generation nil)))
 
 (defun benedict-project-attach-instructions (session root)
   "Mutate SESSION by attaching project instruction handling for ROOT.
 
 For an absolute ROOT, initialize instructions and install refresh and context
-filter hooks.  A nil ROOT filters historical project instructions without
-performing discovery or enabling mutation checks.  Return SESSION.  No project
-Lisp is loaded.  Signal `benedict-project-error' for a root mismatch or invalid
+filter hooks.  A nil ROOT filters all project instruction notes without
+performing discovery or enabling mutation checks, even if SESSION retains a
+project association.  A request whose preparation was underway when disabled
+is rejected before dispatch, even if a later hook changes its entries.  A request
+guard and run-end cleanup remain attached to enforce this boundary.  Return
+SESSION.  No project Lisp is loaded.  Signal `benedict-project-error' for a root mismatch or invalid
 instruction scope; propagate file conditions."
   (when root
     (unless (equal (file-name-as-directory (file-truename root))
@@ -442,13 +543,34 @@ instruction scope; propagate file conditions."
       (signal 'benedict-project-error (list "Session root mismatch" root))))
   (benedict-session-add-hook session 'benedict-context-filter-functions
                              #'benedict-project--filter-instructions)
+  (benedict-session-add-hook session 'benedict-request-execution-guard-functions
+                             #'benedict-project--guard-disabled-request most-positive-fixnum)
+  (benedict-session-add-hook session 'benedict-run-end-functions
+                             #'benedict-project--clear-disabled-generation most-positive-fixnum)
   (if root
       (progn
+        (benedict-project--state session)
         (benedict-session-add-hook session 'benedict-request-prepare-functions
                                    #'benedict-project--prepare-instructions -100)
-        (benedict-project-refresh-instructions session root))
+        (benedict-session-add-hook session 'benedict-entry-end-functions
+                                   #'benedict-project--publish-after-results most-positive-fixnum)
+        (benedict-session-add-hook session 'benedict-run-end-functions
+                                   #'benedict-project--publish-pending most-positive-fixnum)
+        (benedict-session-add-hook session 'benedict-head-change-functions
+                                   #'benedict-project--forget-pending-on-fork)
+        (benedict-project-refresh-instructions session))
+    (when-let* ((run (benedict-session-run session))
+                ((benedict-run-preparation-active run)))
+      (benedict-session-put session :benedict-project-disabled-generation
+                            (benedict-run-generation run)))
     (benedict-session-remove-hook session 'benedict-request-prepare-functions
                                   #'benedict-project--prepare-instructions)
+    (benedict-session-remove-hook session 'benedict-entry-end-functions
+                                  #'benedict-project--publish-after-results)
+    (benedict-session-remove-hook session 'benedict-run-end-functions
+                                  #'benedict-project--publish-pending)
+    (benedict-session-remove-hook session 'benedict-head-change-functions
+                                  #'benedict-project--forget-pending-on-fork)
     (benedict-session-put session benedict-project--instructions-key nil))
   session)
 
@@ -466,7 +588,8 @@ instruction scope; propagate file conditions."
 SOURCE is the absolute source path, KIND identifies the snapshot type, and
 REVISION identifies the editor revision from which it was copied.  The note
 records a SHA-256 content identity and survives context compaction through its
-`:context' metadata.  Signal `benedict-project-context-too-large' when TEXT
+`:context' metadata.  Refresh instructions for SOURCE only when instruction
+handling is attached.  Signal `benedict-project-context-too-large' when TEXT
 exceeds BYTE-LIMIT, or `benedict-project-error' when SOURCE is outside the
 session project."
   (let* ((root (benedict-session-get session :benedict-project-root))
@@ -475,9 +598,8 @@ session project."
       (signal 'benedict-project-error
               (list "Attachment source is outside the session project" source root)))
     (benedict-project--check-snapshot-size text byte-limit)
-    ;; Registering the path surfaces newly applicable nested instructions
-    ;; before the scoped snapshot enters model context.
-    (benedict-project-refresh-instructions session source)
+    (when (benedict-session-get session benedict-project--instructions-key)
+      (benedict-project-refresh-instructions session source))
     (let ((identity (secure-hash 'sha256 text)))
       (benedict-session-note
        session

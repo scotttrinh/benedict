@@ -10,6 +10,13 @@
 (require 'flymake)
 (require 'benedict-files)
 (require 'benedict-distro)
+(require 'benedict-api-openai-responses)
+
+(defun benedict-project-context-test--wire (request)
+  "Return serialized Responses JSON parsed as a plist for REQUEST."
+  (json-parse-string
+   (benedict-api-openai-responses--build request (plist-get request :model))
+   :object-type 'plist :array-type 'list))
 
 (defconst benedict-project-context-test--file-tools
   (mapcar #'benedict-tool-get '(read-file search write-file edit-file))
@@ -36,12 +43,15 @@
     session))
 
 (defun benedict-project-context-test--instruction-texts (request)
-  "Return project instruction texts from fake provider REQUEST."
-  (mapcar #'benedict-entry-text
-          (seq-filter (lambda (entry)
-                        (benedict-entry-meta-get
-                         entry :benedict-project-instruction))
-                      (plist-get request :entries))))
+  "Return active rule texts from the latest scope event in REQUEST."
+  (let* ((entry (seq-find (lambda (item)
+                            (benedict-entry-meta-get item :benedict-project-instruction-scope))
+                          (reverse (plist-get request :entries))))
+         (event (and entry (benedict-entry-meta-get entry :benedict-project-instruction-scope))))
+    (mapcar (lambda (record)
+              (format "Project instructions from %s:\n\n%s"
+                      (plist-get record :path) (plist-get record :text)))
+            (plist-get event :records))))
 
 (defun benedict-project-context-test--assert-snapshot-meta (entry kind path text)
   "Assert ENTRY metadata describes KIND, PATH, and TEXT completely."
@@ -156,8 +166,10 @@
                          session)))
           (should-not (equal (plist-get first :identity)
                              (plist-get second :identity)))
-          (should (= (length context) 1))
-          (should (string-match-p "second" (benedict-entry-text (car context)))))))))
+          (should (= (length context) 2))
+          (should (string-match-p "first" (benedict-entry-text (car context))))
+          (should (string-match-p "second" (benedict-entry-text (cadr context))))
+          (should (string-match-p "replaces all earlier" (benedict-entry-text (cadr context)))))))))
 
 (ert-deftest benedict-project-current-request-sees-edits-and-removals ()
   "Preparation refreshes instructions in the request already being dispatched."
@@ -185,6 +197,241 @@
           (benedict-test-drain)
           (should-not (benedict-project-context-test--instruction-texts
                        (cadr (benedict-provider-fake-requests script)))))))))
+
+(ert-deftest benedict-project-disable-instructions-filters-current-root ()
+  "Disabling instruction handling hides current-root notes even after compaction."
+  (dolist (compact '(nil t))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-store-dir store-dir
+        (benedict-project-context-test--with-project root
+          (let* ((rules (expand-file-name "AGENTS.md" root))
+                 (target (expand-file-name "file" root))
+                 (identity (secure-hash 'sha256 "before"))
+                 (script (benedict-provider-fake-script
+                          `(((:text "initial reply"))
+                            ((:tool-call write-file (:path ,target :content "after"
+                                                          :expected_identity ,identity) :id "write"))
+                            ((:text "disabled reply")) ((:text "enabled reply")))))
+                 (model (benedict-provider-fake-model script)) session)
+            (unwind-protect
+                (progn
+                  (benedict-project-context-test--write rules "ROOT-SECRET-RULE")
+                  (benedict-project-context-test--write target "before")
+                  (setq session (benedict-distro-new-session
+                                 :directory root :model model
+                                 :configure (lambda (s)
+                                              (benedict-project-attach-instructions s root)
+                                              (benedict-compact-attach s)
+                                              (setf (benedict-session-tool-selection s)
+                                                    benedict-project-context-test--file-tools))))
+                  (benedict-session-note session "LEGACY-SECRET-RULE"
+                                         '(:context t :benedict-project-instruction
+                                           (:path "/legacy/AGENTS.md" :identity "legacy")))
+                  (benedict-session-note session "ROOTLESS-SCOPE-SECRET"
+                                         '(:context t :benedict-project-instruction-scope (:root nil)))
+                  (benedict-session-note session "NIL-SCOPE-SECRET"
+                                         '(:context t :benedict-project-instruction-scope nil))
+                  (benedict-test-with-manual-defer
+                    (benedict-session-submit session "initial")
+                    (benedict-test-drain)
+                    (when compact
+                      (let* ((store (benedict-store-for-session session))
+                             (path (benedict-session-path session))
+                             (notes (seq-filter (lambda (entry)
+                                                  (and (benedict-entry-note-p entry)
+                                                       (benedict-entry-context-p entry))) path)))
+                        (benedict-store-publish-summary
+                         store (copy-tree (benedict-store-cursor store)) (benedict-session-head session)
+                         (mapcar #'benedict-entry-id path) nil (mapcar #'benedict-entry-id notes)
+                         (benedict-entry-create :role 'note :content "safe summary" :meta '(:context t)))))
+                    (cl-letf (((symbol-function 'benedict-project--instruction-files)
+                               (lambda (&rest _) (error "disabled instruction discovery"))))
+                      (benedict-project-attach-instructions session nil)
+                      (should-not (benedict-session-get session :benedict-project-instructions))
+                      (should-not (benedict-project-record-access session target))
+                      (should-not (benedict-project-check-mutation session target))
+                      (benedict-project-attach-snapshot session "snapshot" :source target :kind 'buffer :revision 1)
+                      (should-not (benedict-session-get session :benedict-project-instructions))
+                      (benedict-session-submit session "write while disabled")
+                      (benedict-test-drain))
+                    (let* ((requests (benedict-provider-fake-requests script))
+                           (wire (benedict-api-openai-responses--build (nth 1 requests) model))
+                           (result (benedict-project-context-test--result (nth 2 requests) "write")))
+                      (should-not (string-match-p "ROOT-SECRET-RULE" wire))
+                      (should-not (string-match-p "LEGACY-SECRET-RULE" wire))
+                      (should-not (string-match-p "ROOTLESS-SCOPE-SECRET" wire))
+                      (should-not (string-match-p "NIL-SCOPE-SECRET" wire))
+                      (should-not (string-match-p "Project instruction scope:" wire))
+                      (should-not (plist-get result :error-p))
+                      (should (equal (plist-get (benedict-files-read target) :content) "after")))
+                    (dolist (hook '(benedict-project--prepare-instructions
+                                    benedict-project--publish-after-results
+                                    benedict-project--publish-pending
+                                    benedict-project--forget-pending-on-fork))
+                      (dolist (name '(benedict-request-prepare-functions benedict-entry-end-functions
+                                      benedict-run-end-functions benedict-head-change-functions))
+                        (should-not (memq hook (benedict-session-hook-functions session name)))))
+                    (benedict-project-context-test--write rules "CURRENT-RULE")
+                    (benedict-project-attach-instructions session root)
+                    (should (equal (mapcar (lambda (record) (plist-get record :text))
+                                           (benedict-project-active-instructions session))
+                                   '("CURRENT-RULE")))
+                    (benedict-session-submit session "enabled")
+                    (benedict-test-drain)
+                    (let ((wire (benedict-api-openai-responses--build
+                                 (benedict-provider-fake-last-request script) model)))
+                      (should (string-match-p "CURRENT-RULE" wire))
+                      (should-not (string-match-p "LEGACY-SECRET-RULE" wire)))))
+              (when session (benedict-store-close-session session)))))))))
+
+(ert-deftest benedict-project-disable-discards-pending-scopes-during-run ()
+  "Disabling during tool dispatch discards queued scopes without resurrecting them."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "ROOT-RULE") ("a/AGENTS.md" "A-RULE")
+                       ("b/AGENTS.md" "B-RULE") ("a/file" "alpha") ("b/file" "beta")))
+        (benedict-project-context-test--write (expand-file-name (car entry) root) (cadr entry)))
+      (pcase-let* ((`(,session ,script)
+                    (benedict-project-context-test--model-session
+                     root `(((:tool-call read-file (:path ,(expand-file-name "a/file" root)) :id "a")
+                             (:tool-call read-file (:path ,(expand-file-name "b/file" root)) :id "b"))
+                            ((:text "disabled reply")) ((:text "enabled reply"))))))
+        (benedict-session-add-hook
+         session 'benedict-tool-end-functions
+         (lambda (s invocation _result)
+           (when (equal (benedict-invocation-id invocation) "a")
+             (should (plist-get (benedict-session-get s :benedict-project-instructions) :pending))
+             (benedict-project-attach-instructions s nil)
+             (should-not (benedict-session-get s :benedict-project-instructions)))))
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "read both")
+          (benedict-test-drain)
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (body (benedict-project-context-test--wire request))
+                 (wire (benedict-api-openai-responses--build request (plist-get request :model)))
+                 (outputs (seq-filter (lambda (item)
+                                        (equal (plist-get item :type) "function_call_output"))
+                                      (plist-get body :input))))
+            (dolist (rule '("ROOT-RULE" "A-RULE" "B-RULE"))
+              (should-not (string-match-p rule wire)))
+            (should (equal (mapcar (lambda (item) (plist-get item :call_id)) outputs) '("a" "b")))
+            (should (string-match-p "alpha" (plist-get (car outputs) :output)))
+            (should (string-match-p "beta" (plist-get (cadr outputs) :output))))
+          (benedict-project-attach-instructions session root)
+          (should-not (plist-get (benedict-session-get session :benedict-project-instructions) :pending))
+          (benedict-session-submit session "enabled")
+          (benedict-test-drain)
+          (let ((wire (benedict-api-openai-responses--build
+                       (benedict-provider-fake-last-request script)
+                       (plist-get (benedict-provider-fake-last-request script) :model))))
+            (should (string-match-p "ROOT-RULE" wire))
+            (should-not (string-match-p "A-RULE" wire))
+            (should-not (string-match-p "B-RULE" wire))))))))
+
+(ert-deftest benedict-project-disable-while-publishing-pending-scopes ()
+  "A disable hook interrupts pending publication without rediscovery or leaks."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "ROOT-RULE") ("a/AGENTS.md" "A-RULE")
+                       ("b/AGENTS.md" "B-RULE") ("a/file" "alpha") ("b/file" "beta")))
+        (benedict-project-context-test--write (expand-file-name (car entry) root) (cadr entry)))
+      (pcase-let* ((`(,session ,script)
+                    (benedict-project-context-test--model-session
+                     root `(((:tool-call read-file (:path ,(expand-file-name "a/file" root)) :id "a")
+                             (:tool-call read-file (:path ,(expand-file-name "b/file" root)) :id "b"))
+                            ((:text "done"))))))
+        (benedict-session-add-hook
+         session 'benedict-entry-end-functions
+         (lambda (s entry)
+           (when (and (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                      (string-match-p "A-RULE" (benedict-entry-text entry)))
+             (benedict-project-attach-instructions s nil))))
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "read both")
+          (benedict-test-drain))
+        (should-not (benedict-session-get session :benedict-project-instructions))
+        (should-not (seq-some (lambda (entry) (string-match-p "B-RULE" (benedict-entry-text entry)))
+                              (benedict-session-path session)))
+        (let ((request (benedict-provider-fake-last-request script)))
+          (should request)
+          (should-not (string-match-p "A-RULE"
+                                      (benedict-api-openai-responses--build request (plist-get request :model)))))))))
+
+(ert-deftest benedict-project-disable-during-suspended-preparation ()
+  "A captured request cannot send disabled rules after either preparation stage."
+  (dolist (depth '(-200 0))
+    (benedict-test-with-clean-registries
+      (benedict-project-context-test--with-project root
+        (benedict-project-context-test--write (expand-file-name "AGENTS.md" root) "SUSPENDED-SECRET")
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root '(((:text "done")) ((:text "next")))))
+                     (first t) (resume nil))
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (if first
+                 (setq first nil resume (lambda () (funcall next request)))
+               (funcall next request))
+             nil) depth)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "start")
+            (benedict-test-drain)
+            (should resume)
+            (should-not (benedict-provider-fake-requests script))
+            (benedict-project-attach-instructions session nil)
+            (cl-letf (((symbol-function 'benedict-project--instruction-files)
+                       (lambda (&rest _) (error "disabled instruction discovery"))))
+              (funcall resume)
+              (benedict-test-drain))
+            (should-not (benedict-session-get session :benedict-project-instructions))
+            (should-not (benedict-provider-fake-requests script))
+            (should (eq (car (benedict-session-last-error session)) 'benedict-project-error))
+            (should-not (benedict-session-get session :benedict-project-disabled-generation))
+            (dolist (request (benedict-provider-fake-requests script))
+              (should-not (string-match-p
+                           "SUSPENDED-SECRET"
+                           (benedict-api-openai-responses--build request (plist-get request :model)))))
+            (benedict-session-submit session "next")
+            (benedict-test-drain)
+            (let ((request (benedict-provider-fake-last-request script)))
+              (should request)
+              (should-not (string-match-p
+                           "SUSPENDED-SECRET"
+                           (benedict-api-openai-responses--build request (plist-get request :model)))))))))))
+
+(ert-deftest benedict-project-disable-rejects-prepared-request-with-stripped-origin ()
+  "A later hook cannot hide the origin of a request prepared before disable."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (benedict-project-context-test--write (expand-file-name "AGENTS.md" root) "STRIPPED-SECRET")
+      (pcase-let* ((`(,session ,script)
+                    (benedict-project-context-test--model-session root '(((:text "done")))))
+                   (resume nil))
+        (benedict-session-add-hook
+         session 'benedict-request-prepare-functions
+         (lambda (request next _fail)
+           (setq resume
+                 (lambda ()
+                   (let ((modified (copy-sequence request)))
+                     (plist-put modified :entries
+                                (mapcar (lambda (entry)
+                                          (if (benedict-entry-meta-member entry :benedict-project-instruction-scope)
+                                              (benedict-entry-with entry :role 'user :meta nil)
+                                            entry))
+                                        (plist-get request :entries)))
+                     (funcall next modified))))
+           nil) 0)
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "start")
+          (benedict-test-drain)
+          (should resume)
+          (benedict-project-attach-instructions session nil)
+          (funcall resume)
+          (benedict-test-drain)
+          (should-not (benedict-provider-fake-requests script))
+          (should (eq (car (benedict-session-last-error session)) 'benedict-project-error))
+          (should-not (benedict-session-get session :benedict-project-disabled-generation)))))))
 
 (ert-deftest benedict-project-instructions-are-session-scoped ()
   "Two project sessions cannot see one another's roots or instructions."
@@ -263,7 +510,7 @@
                (instruction
                 (seq-find (lambda (entry)
                             (benedict-entry-meta-get
-                             entry :benedict-project-instruction))
+                             entry :benedict-project-instruction-scope))
                           path))
                (instruction-position
                 (seq-position path instruction #'eq))
@@ -451,6 +698,459 @@
     (benedict-project-attach-instructions session root)
     (list session script)))
 
+(defun benedict-project-context-test--wire-scope-texts (body)
+  "Return serialized project scope text items in BODY."
+  (let (texts)
+    (dolist (item (plist-get body :input))
+      (when (equal (plist-get item :type) "message")
+        (dolist (part (plist-get item :content))
+          (when-let* ((text (plist-get part :text))
+                      ((string-prefix-p "Project instruction scope:" text)))
+            (push text texts)))))
+    (nreverse texts)))
+
+(ert-deftest benedict-project-wire-prefix-survives-scope-changes ()
+  "Nested and sibling reads append serialized scopes and preserve native tools."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "root rule")
+                       ("a/AGENTS.md" "a rule")
+                       ("a/n/AGENTS.md" "nested rule")
+                       ("b/AGENTS.md" "b rule")
+                       ("a/n/file" "one") ("b/file" "two")))
+        (benedict-project-context-test--write
+         (expand-file-name (car entry) root) (cadr entry)))
+      (pcase-let* ((`(,session ,script)
+                    (benedict-project-context-test--model-session
+                     root `(((:tool-call read-file (:path ,(expand-file-name "a/n/file" root)) :id "a"))
+                            ((:tool-call read-file (:path ,(expand-file-name "a/n/file" root)) :id "again"))
+                            ((:tool-call read-file (:path ,(expand-file-name "b/file" root)) :id "b"))
+                            ((:text "done"))))))
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "inspect")
+          (benedict-test-drain))
+        (should-not (benedict-session-last-error session))
+        (let* ((bodies (mapcar #'benedict-project-context-test--wire
+                               (benedict-provider-fake-requests script)))
+               (scopes (mapcar #'benedict-project-context-test--wire-scope-texts bodies)))
+          (should (= (length bodies) 4))
+          (should (equal (mapcar (lambda (tool) (plist-get tool :name))
+                                 (plist-get (car bodies) :tools))
+                         '("read-file" "search" "write-file" "edit-file")))
+          (should (equal (mapcar #'length scopes) '(1 2 2 3)))
+          (should (string-match-p "nested rule" (car (last (nth 1 scopes)))))
+          (should (string-match-p "b rule" (car (last (nth 3 scopes)))))
+          (should-not (string-match-p "nested rule" (car (last (nth 3 scopes)))))
+          (should (string-match-p "omitted rules are no longer active" (car (last (nth 3 scopes)))))
+          (cl-loop for (first second) on bodies while second do
+                   (let ((before (plist-get first :input))
+                         (after (plist-get second :input)))
+                     (should (equal before (seq-take after (length before))))
+                     (should (equal (plist-get first :tools)
+                                    (plist-get second :tools)))))
+          (let* ((items (plist-get (nth 1 bodies) :input))
+                 (call (seq-position items "a" (lambda (item id)
+                                                   (and (equal (plist-get item :type) "function_call")
+                                                        (equal (plist-get item :call_id) id)))))
+                 (output (seq-position items "a" (lambda (item id)
+                                                     (and (equal (plist-get item :type) "function_call_output")
+                                                          (equal (plist-get item :call_id) id)))))
+                 (scope (seq-position items "nested rule"
+                                      (lambda (item text)
+                                        (string-match-p text (format "%S" item))))))
+            (should (and call output scope (< call output scope)))
+            (should (string-match-p "one" (plist-get (nth output items) :output)))
+            (should-not (equal "No result provided" (plist-get (nth output items) :output)))
+            (should (= 1 (seq-count (lambda (item) (equal (plist-get item :call_id) "a"))
+                                    (seq-filter (lambda (item) (equal (plist-get item :type) "function_call_output")) items))))))))))
+
+(ert-deftest benedict-project-wire-edits-removal-and-reversion-append ()
+  "Changed, removed and restored rules append complete superseding snapshots."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((rules (expand-file-name "AGENTS.md" root))
+             (script (benedict-provider-fake-script
+                      '(((:text "one")) ((:text "two")) ((:text "three"))
+                        ((:text "four")) ((:text "five")))))
+             (session (benedict-session-create
+                       :model (benedict-provider-fake-model script)
+                       :tools benedict-project-context-test--file-tools)))
+        (benedict-project-context-test--write rules "original rule")
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (benedict-test-with-manual-defer
+          (dolist (state '(original changed removed original unchanged))
+            (pcase state
+              ('changed (benedict-project-context-test--write rules "changed rule"))
+              ('removed (delete-file rules))
+              ('original (benedict-project-context-test--write rules "original rule")))
+            (benedict-session-submit session (symbol-name state))
+            (benedict-test-drain)))
+        (should-not (benedict-session-last-error session))
+        (let* ((bodies (mapcar #'benedict-project-context-test--wire
+                               (benedict-provider-fake-requests script)))
+               (scopes (mapcar #'benedict-project-context-test--wire-scope-texts bodies)))
+          (should (equal (mapcar #'length scopes) '(1 2 3 4 4)))
+          (should (string-match-p "changed rule" (car (last (nth 1 scopes)))))
+          (should (string-match-p "Superseded by changed instructions" (car (last (nth 1 scopes)))))
+          (should (string-match-p "No longer active (removed or outside scope)" (car (last (nth 2 scopes)))))
+          (should (string-match-p (regexp-quote (file-truename (expand-file-name "AGENTS.md" root)))
+                                  (car (last (nth 1 scopes)))))
+          (should (string-match-p "No project instructions apply" (car (last (nth 2 scopes)))))
+          (should (string-match-p "original rule" (car (last (nth 3 scopes)))))
+          (cl-loop for (first second) on bodies while second do
+                   (let ((before (plist-get first :input))
+                         (after (plist-get second :input)))
+                     (should (equal before (seq-take after (length before))))
+                     (should (equal (plist-get first :tools) (plist-get second :tools))))))))))
+
+(ert-deftest benedict-project-wire-multiple-calls-publish-final-scope ()
+  "A blocked mutation after sibling reads preserves all results and its scope."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule")
+                       ("b/AGENTS.md" "b rule") ("a/file" "before") ("b/file" "other")))
+        (benedict-project-context-test--write
+         (expand-file-name (car entry) root) (cadr entry)))
+      (let ((a (expand-file-name "a/file" root))
+            (b (expand-file-name "b/file" root))
+            (identity (secure-hash 'sha256 "before")))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call read-file (:path ,a) :id "ra")
+                               (:tool-call read-file (:path ,b) :id "rb")
+                               (:tool-call write-file (:path ,a :content "after"
+                                                             :expected_identity ,identity) :id "blocked"))
+                              ((:tool-call write-file (:path ,a :content "after"
+                                                             :expected_identity ,identity) :id "allowed"))
+                              ((:text "done"))))))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "read and write")
+            (benedict-test-drain))
+          (should-not (benedict-session-last-error session))
+          (let* ((requests (benedict-provider-fake-requests script))
+                 (body (benedict-project-context-test--wire (cadr requests)))
+                 (items (plist-get body :input))
+                 (outputs (seq-filter (lambda (item)
+                                        (equal (plist-get item :type) "function_call_output")) items))
+                 (scope (car (last (benedict-project-context-test--wire-scope-texts body)))))
+            (should (equal (mapcar (lambda (item) (plist-get item :call_id)) outputs)
+                           '("ra" "rb" "blocked")))
+            (should (string-match-p "before" (plist-get (nth 0 outputs) :output)))
+            (should (string-match-p "other" (plist-get (nth 1 outputs) :output)))
+            (should (string-match-p "instructions-changed" (plist-get (nth 2 outputs) :output)))
+            (should (string-match-p "a rule" scope))
+            (should-not (string-match-p "b rule" scope))
+            (should-not (plist-get (benedict-project-context-test--result (nth 2 requests) "allowed") :error-p))
+            (should (equal (plist-get (benedict-files-read a) :content) "after"))))))))
+
+(ert-deftest benedict-project-wire-keeps-each-reconsideration-scope ()
+  "Sibling accesses retain every reconsideration and the final active scope."
+  (dolist (case '(write-read read-write write-write))
+    (benedict-test-with-clean-registries
+      (benedict-project-context-test--with-project root
+        (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule")
+                         ("b/AGENTS.md" "b rule") ("a/file" "before-a") ("b/file" "before-b")))
+          (benedict-project-context-test--write
+           (expand-file-name (car entry) root) (cadr entry)))
+        (let* ((a (expand-file-name "a/file" root))
+               (b (expand-file-name "b/file" root))
+               (write-a `(:tool-call write-file (:path ,a :content "after-a"
+                                                      :expected_identity ,(secure-hash 'sha256 "before-a")) :id "a"))
+               (read-b `(:tool-call read-file (:path ,b) :id "b"))
+               (write-b `(:tool-call write-file (:path ,b :content "after-b"
+                                                      :expected_identity ,(secure-hash 'sha256 "before-b")) :id "b"))
+               (calls (pcase case
+                        ('write-read (list write-a read-b))
+                        ('read-write (list read-b write-a))
+                        ('write-write (list write-a write-b)))))
+          (pcase-let* ((`(,session ,script)
+                        (benedict-project-context-test--model-session
+                         root (list calls '((:text "done"))))))
+            (benedict-test-with-manual-defer
+              (benedict-session-submit session "work")
+              (benedict-test-drain))
+            (should-not (benedict-session-last-error session))
+            (let* ((requests (benedict-provider-fake-requests script))
+                   (first (benedict-project-context-test--wire (car requests)))
+                   (second (benedict-project-context-test--wire (cadr requests)))
+                   (input (plist-get second :input))
+                   (scopes (benedict-project-context-test--wire-scope-texts second))
+                   (outputs (seq-filter (lambda (item)
+                                          (equal (plist-get item :type) "function_call_output")) input))
+                   (expected (if (eq case 'read-write) '("b rule" "a rule") '("a rule" "b rule"))))
+              (should (equal (plist-get first :input)
+                             (seq-take input (length (plist-get first :input)))))
+              (should (equal (plist-get first :tools) (plist-get second :tools)))
+              (should (= (length scopes) 3))
+              (cl-loop for scope in (cdr scopes) for rule in expected do
+                       (should (string-match-p rule scope)))
+              (should (string-match-p "replaces all earlier" (car (last scopes))))
+              (should (= (length outputs) 2))
+              (dolist (output outputs)
+                (should-not (equal (plist-get output :output) "No result provided"))
+                (if (and (equal (plist-get output :call_id) "b") (not (eq case 'write-write)))
+                    (should (string-match-p "before-b" (plist-get output :output)))
+                  (should (string-match-p "instructions-changed" (plist-get output :output)))))
+              (should (< (seq-position input (car (last outputs)))
+                         (seq-position input (car (seq-filter
+                                                   (lambda (item)
+                                                     (string-match-p (car expected) (format "%S" item))) input)))))
+              (should (equal (plist-get (benedict-files-read a) :content) "before-a"))
+              (should (equal (plist-get (benedict-files-read b) :content) "before-b")))))))))
+
+(ert-deftest benedict-project-sibling-read-does-not-authorize-an-earlier-write ()
+  "An earlier reconsideration note cannot override the final sibling scope."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule")
+                       ("b/AGENTS.md" "b rule") ("a/file" "before") ("b/file" "read")))
+        (benedict-project-context-test--write
+         (expand-file-name (car entry) root) (cadr entry)))
+      (let* ((a (expand-file-name "a/file" root))
+             (b (expand-file-name "b/file" root))
+             (identity (secure-hash 'sha256 "before"))
+             (args `(:path ,a :content "after" :expected_identity ,identity)))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file ,args :id "first")
+                               (:tool-call read-file (:path ,b) :id "read"))
+                              ((:tool-call write-file ,args :id "retry"))
+                              ((:tool-call write-file ,args :id "allowed"))
+                              ((:text "done"))))))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((requests (benedict-provider-fake-requests script))
+                 (second (benedict-project-context-test--wire (nth 1 requests)))
+                 (third (nth 2 requests)) (fourth (nth 3 requests)))
+            (should (string-match-p "b rule" (car (last (benedict-project-context-test--wire-scope-texts second)))))
+            (should (plist-get (benedict-project-context-test--result (nth 1 requests) "first") :error-p))
+            (should (plist-get (benedict-project-context-test--result third "retry") :error-p))
+            (should-not (plist-get (benedict-project-context-test--result fourth "allowed") :error-p))
+            (should (equal (plist-get (benedict-files-read a) :content) "after"))))))))
+
+(ert-deftest benedict-project-aborted-access-survives-and-fork-drops-pending ()
+  "Abort publishes a selected scope; selecting another branch does not carry it."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule") ("a/file" "data")))
+        (benedict-project-context-test--write
+         (expand-file-name (car entry) root) (cadr entry)))
+      (pcase-let* ((`(,session ,script)
+                    (benedict-project-context-test--model-session
+                     root `(((:tool-call read-file (:path ,(expand-file-name "a/file" root)) :id "read"))
+                            ((:text "resumed")) ((:text "branch")))))
+                   (root-head (benedict-session-head session)))
+        (benedict-session-add-hook session 'benedict-tool-end-functions
+                                   (lambda (s _invocation _result) (benedict-session-abort s)))
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "read")
+          (benedict-test-drain)
+          (let* ((event (car (last (benedict-session-path session))))
+                 (scope (benedict-entry-meta-get event :benedict-project-instruction-scope)))
+            (should (string-match-p "a rule" (benedict-entry-text event)))
+            (should scope))
+          (benedict-session-submit session "resume")
+          (benedict-test-drain)
+          (should (string-match-p "a rule" (car (last (benedict-project-context-test--instruction-texts
+                                                        (benedict-provider-fake-last-request script))))))
+          (benedict-session-fork session root-head)
+          (benedict-session-submit session "other branch")
+          (benedict-test-drain)
+          (should (string-match-p "root rule" (car (benedict-project-context-test--instruction-texts
+                                                       (benedict-provider-fake-last-request script)))))
+          (should-not (string-match-p "a rule"
+                                      (format "%S" (plist-get (benedict-provider-fake-last-request script)
+                                                               :entries)))))))))
+
+(ert-deftest benedict-project-active-fork-clears-unsent-scope ()
+  "A scope selected by a tool cannot leak onto an actively selected branch."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule") ("a/file" "data")))
+        (benedict-project-context-test--write
+         (expand-file-name (car entry) root) (cadr entry)))
+      (pcase-let* ((`(,session ,_script)
+                    (benedict-project-context-test--model-session
+                     root `(((:tool-call read-file (:path ,(expand-file-name "a/file" root)) :id "read")))))
+                   (head (benedict-session-head session)))
+        (benedict-session-add-hook
+         session 'benedict-tool-end-functions
+         (lambda (s _invocation _result)
+           (benedict-session-fork s head)
+           (benedict-session-abort s)))
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "read")
+          (benedict-test-drain))
+        (should-not (string-match-p "a rule" (format "%S" (benedict-session-path session))))
+        (should-not (plist-get (benedict-session-get session :benedict-project-instructions) :pending))))))
+
+(ert-deftest benedict-project-new-rules-reach-empty-nil-submission ()
+  "Rules created after attachment reach an initially empty nil submission."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((script (benedict-provider-fake-script '(((:text "done")))))
+             (session (benedict-session-create :model (benedict-provider-fake-model script))))
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (benedict-session-fork session nil)
+        (should-not (benedict-session-head session))
+        (benedict-project-context-test--write (expand-file-name "AGENTS.md" root) "new rule")
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session nil)
+          (benedict-test-drain))
+        (should (string-match-p "new rule"
+                                (car (benedict-project-context-test--wire-scope-texts
+                                      (benedict-project-context-test--wire
+                                       (benedict-provider-fake-last-request script))))))))))
+
+(ert-deftest benedict-project-mutation-rejects-tampered-latest-scope ()
+  "A tampered final scope cannot fall back to an older matching scope."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((rules (expand-file-name "AGENTS.md" root))
+             (target (expand-file-name "file" root))
+             (identity (secure-hash 'sha256 "before")))
+        (benedict-project-context-test--write rules "original")
+        (benedict-project-context-test--write target "before")
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,target :content "after"
+                                                           :expected_identity ,identity) :id "write"))
+                              ((:text "done"))))))
+          (benedict-project-context-test--write rules "changed")
+          (benedict-project-refresh-instructions session root)
+          (benedict-project-context-test--write rules "original")
+          (benedict-project-refresh-instructions session root)
+          (let ((latest (benedict-session-head session)) (first t))
+            (benedict-session-add-hook
+             session 'benedict-request-prepare-functions
+             (lambda (request next _fail)
+               (when first
+                 (setq first nil request (copy-sequence request))
+                 (plist-put request :entries
+                            (mapcar (lambda (entry)
+                                      (if (equal (benedict-entry-id entry) latest)
+                                          (benedict-entry-with entry :content "tampered scope")
+                                        entry))
+                                    (plist-get request :entries))))
+               (funcall next request) nil) 0)
+            (benedict-test-with-manual-defer
+              (benedict-session-submit session "write")
+              (benedict-test-drain)))
+          (let* ((requests (benedict-provider-fake-requests script))
+                 (result (benedict-project-context-test--result (cadr requests) "write")))
+            (should (string-match-p "tampered scope"
+                                    (format "%s" (benedict-api-openai-responses--build
+                                                  (car requests) (plist-get (car requests) :model)))))
+            (should (plist-get result :error-p))
+            (should (string-match-p "instructions-changed" (plist-get result :content)))
+            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
+
+(ert-deftest benedict-project-mutation-rejects-tampered-scope-metadata ()
+  "Changing the latest root or identity cannot revive an older matching scope."
+  (dolist (tamper '(root identity role))
+    (benedict-test-with-clean-registries
+      (benedict-project-context-test--with-project root
+        (let* ((target (expand-file-name "file" root))
+               (nested (expand-file-name "nested/file" root))
+               (identity (secure-hash 'sha256 "before")))
+          (benedict-project-context-test--write (expand-file-name "AGENTS.md" root) "root rule")
+          (benedict-project-context-test--write target "before")
+          (make-directory (file-name-directory nested))
+          (pcase-let* ((`(,session ,script)
+                        (benedict-project-context-test--model-session
+                         root `(((:tool-call write-file (:path ,target :content "after"
+                                                             :expected_identity ,identity) :id "write"))
+                                ((:text "done"))))))
+            (benedict-project-refresh-instructions session nested)
+            (let ((latest (benedict-session-head session)) (first t))
+              (benedict-session-add-hook
+               session 'benedict-request-prepare-functions
+               (lambda (request next _fail)
+                 (when first
+                   (setq first nil request (copy-sequence request))
+                   (plist-put request :entries
+                              (mapcar
+                               (lambda (entry)
+                                 (if (not (equal (benedict-entry-id entry) latest)) entry
+                                   (let ((event (copy-tree (benedict-entry-meta-get
+                                                            entry :benedict-project-instruction-scope))))
+                                     (pcase tamper
+                                       ('root (setf (plist-get event :root) "/foreign/"))
+                                       ('identity (setf (plist-get (car (plist-get event :records)) :identity)
+                                                        "forged")))
+                                     (if (eq tamper 'role)
+                                         (benedict-entry-with entry :role 'tool-result)
+                                       (benedict-entry-with-meta entry :benedict-project-instruction-scope event)))))
+                               (plist-get request :entries))))
+                 (funcall next request) nil) 0)
+              (benedict-test-with-manual-defer
+                (benedict-session-submit session "write")
+                (benedict-test-drain)))
+            (let ((result (benedict-project-context-test--result
+                           (cadr (benedict-provider-fake-requests script)) "write")))
+              (should (plist-get result :error-p))
+              (should (string-match-p "instructions-changed" (plist-get result :content)))
+              (should (equal (plist-get (benedict-files-read target) :content) "before")))))))))
+
+(ert-deftest benedict-project-empty-scope-is-stable-on-ordinary-requests ()
+  "An empty scope is sent once and does not grow across unchanged requests."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((script (benedict-provider-fake-script
+                      '(((:text "one")) ((:text "two")) ((:text "three")))))
+             (session (benedict-session-create :model (benedict-provider-fake-model script))))
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (benedict-test-with-manual-defer
+          (dolist (prompt '("one" "two" "three"))
+            (benedict-session-submit session prompt)
+            (benedict-test-drain)))
+        (let ((bodies (mapcar #'benedict-project-context-test--wire
+                              (benedict-provider-fake-requests script))))
+          (should (equal (mapcar (lambda (body)
+                                   (length (benedict-project-context-test--wire-scope-texts body)))
+                                 bodies) '(1 1 1)))
+          (cl-loop for (first second) on bodies while second do
+                   (let ((input (plist-get first :input)))
+                     (should (equal input (seq-take (plist-get second :input) (length input)))))))))))
+
+(ert-deftest benedict-project-mutation-rejects-filtered-empty-scope ()
+  "Even an empty applicable rule set must have been sent before a write."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let ((target (expand-file-name "file" root))
+            (identity (secure-hash 'sha256 "before")))
+        (benedict-project-context-test--write target "before")
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,target :content "after"
+                                                           :expected_identity ,identity) :id "write"))
+                              ((:text "done")))))
+                     (first t))
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (when first
+               (setq first nil request (copy-sequence request))
+               (plist-put request :entries
+                          (seq-remove (lambda (entry)
+                                        (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+                                      (plist-get request :entries))))
+             (funcall next request) nil) 0)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((requests (benedict-provider-fake-requests script))
+                 (result (benedict-project-context-test--result (cadr requests) "write")))
+            (should-not (benedict-project-context-test--wire-scope-texts
+                         (benedict-project-context-test--wire (car requests))))
+            (should (plist-get result :error-p))
+            (should (string-match-p "instructions-changed" (plist-get result :content)))
+            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
+
 (ert-deftest benedict-project-model-mutations-compare-producing-request ()
   "Direct writes and sibling edits use the scope in the producing request."
   (benedict-test-with-clean-registries
@@ -598,7 +1298,7 @@
                (plist-put request :entries
                           (seq-remove (lambda (entry)
                                         (benedict-entry-meta-get
-                                         entry :benedict-project-instruction))
+                                         entry :benedict-project-instruction-scope))
                                       (plist-get request :entries))))
              (funcall next request) nil) 0)
           (benedict-test-with-manual-defer
@@ -637,7 +1337,7 @@
                (plist-put request :entries
                           (mapcar (lambda (entry)
                                     (if (benedict-entry-meta-get
-                                         entry :benedict-project-instruction)
+                                         entry :benedict-project-instruction-scope)
                                         (benedict-entry-with-meta entry :context nil)
                                       entry))
                                   (plist-get request :entries))))
@@ -648,7 +1348,7 @@
           (let* ((requests (benedict-provider-fake-requests script))
                  (sent (car (seq-filter
                              (lambda (entry) (benedict-entry-meta-get
-                                              entry :benedict-project-instruction))
+                                              entry :benedict-project-instruction-scope))
                              (plist-get (car requests) :entries))))
                  (result (benedict-project-context-test--result (cadr requests) "first")))
             (should sent)

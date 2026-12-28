@@ -213,6 +213,9 @@ Return a cancellation thunk and call CALLBACK once with one of these lists:
 when startup signals.
 The summary request has no tools and selects a prefix within
 `benedict-compact-input-limit' and the selected model's available window.
+Eligibility, ordering, and content come from the validated stored path.  Retained
+context notes are excluded from the request but remain in the summary branch.
+Previous validated summaries are included as conversation history.
 When budget policy is loaded, use its configured estimate and output reserve;
 otherwise require a known model window and reserve half of it.
 Signal `benedict-compact-error' for invalid settings, a busy or unstored
@@ -238,20 +241,32 @@ and store errors may also signal.  Attach with `benedict-compact-attach' first."
          (cursor (and store (copy-tree (benedict-store-cursor store))))
          (low 1)
          (high (max 0 (- (length path) benedict-compact-preserve-entries)))
-         (context (benedict-compact-context-path session))
-         prefix suffix-ids request
+         prefix suffix-ids request validated
          (output-limit benedict-compact-input-limit)
          (active t) (cancel-stream nil) (content "") (text-blocks (make-hash-table))
          (invalid nil))
     (unless (and (benedict-store-p store) (eq (benedict-store-state store) 'active)
                  (eq (benedict-store-transcript store) (benedict-session-transcript session)) model)
       (signal 'benedict-compact-error (list "A writable stored session and model are required")))
+    (setq validated (benedict-store-validated-transcript store))
+    (when (and head (not (benedict-transcript-entry validated head)))
+      (signal 'benedict-store-error (list "Unpublished compaction head" head)))
+    (let ((stored-path (and head (benedict-transcript-path validated head))))
+      (unless (equal (mapcar #'benedict-entry-id path)
+                     (mapcar #'benedict-entry-id stored-path))
+        (signal 'benedict-store-error (list "Unpublished compaction path" head)))
+      (setq path stored-path))
     (while (<= low high)
       (let* ((cut (/ (+ low high) 2))
              (parts (benedict-compact--split path cut))
              (candidate (car parts))
-             (ids (mapcar #'benedict-entry-id candidate))
-             (entries (seq-filter (lambda (entry) (member (benedict-entry-id entry) ids)) context))
+             (entries
+              (seq-filter
+               (lambda (entry)
+                 (or (benedict-compact--marker entry)
+                     (and (not (benedict-entry-note-p entry))
+                          (benedict-entry-context-p entry))))
+               candidate))
              (proposal (benedict-compact--request session model entries)))
         (if (or (null entries) (benedict-compact--fits-p proposal))
             (progn

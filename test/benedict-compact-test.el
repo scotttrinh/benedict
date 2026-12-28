@@ -21,6 +21,12 @@
                 session (benedict-entry-create :role role :content content :meta meta))))
     (benedict-store-append (benedict-store-for-session session) entry)))
 
+(defun benedict-compact-test--without-scopes (entries)
+  "Return ENTRIES without project scope snapshots."
+  (seq-remove (lambda (entry)
+                (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+              entries))
+
 (ert-deftest benedict-compact-project-history-propagates-validation-errors ()
   "Project and skills do not replace failed compact validation with raw history."
   (benedict-test-with-clean-registries
@@ -71,7 +77,7 @@
                   (benedict-session-submit session "next")
                   (benedict-test-drain)
                   (let* ((request (benedict-provider-fake-last-request script))
-                         (entries (plist-get request :entries)))
+                         (entries (benedict-compact-test--without-scopes (plist-get request :entries))))
                     (should request)
                     (should (equal (mapcar #'benedict-entry-id (butlast entries))
                                    (mapcar #'benedict-entry-id (list summary note call result))))
@@ -81,7 +87,8 @@
                   (setq session stored-session)
                   (benedict-session-submit session "resume")
                   (benedict-test-drain)
-                  (let ((entries (plist-get (benedict-provider-fake-last-request script) :entries)))
+                  (let ((entries (benedict-compact-test--without-scopes
+                                  (plist-get (benedict-provider-fake-last-request script) :entries))))
                     (should (equal (mapcar #'benedict-entry-id (seq-take entries 4))
                                    (mapcar #'benedict-entry-id (list summary note call result)))))))
             (when stored-session (benedict-store-close-session stored-session))
@@ -123,13 +130,15 @@
                                 (benedict-entry-create :role 'note :content "summary two"))))
                   (benedict-session-submit session "later")
                   (benedict-test-drain)
-                  (let ((entries (plist-get (benedict-provider-fake-last-request script) :entries)))
+                  (let ((entries (benedict-compact-test--without-scopes
+                                  (plist-get (benedict-provider-fake-last-request script) :entries))))
                     (should (equal (mapcar #'benedict-entry-id (butlast entries))
                                    (mapcar #'benedict-entry-id (list second note call result tail)))))
                   (benedict-session-fork session old-head)
                   (benedict-session-submit session "old branch")
                   (benedict-test-drain)
-                  (let ((entries (plist-get (benedict-provider-fake-last-request script) :entries)))
+                  (let ((entries (benedict-compact-test--without-scopes
+                                  (plist-get (benedict-provider-fake-last-request script) :entries))))
                     (should (equal (mapcar #'benedict-entry-id (butlast entries))
                                    (mapcar #'benedict-entry-id (list old note call result tail)))))))
             (when stored-session (benedict-store-close-session stored-session))
@@ -158,6 +167,7 @@
                 (let* ((session stored-session)
                        (id (benedict-session-id session)))
                   (benedict-skills-load session "helper")
+                  (benedict-compact-test--append session 'user "earlier conversation")
                   (benedict-compact-test--append session 'user "old conversation")
                   (benedict-compact-start session (lambda (value) (setq status value)))
                   (benedict-test-drain)
@@ -245,12 +255,12 @@
               (delete-directory user t))))))))
 
 (ert-deftest benedict-compact-project-note-matching-uses-source-order ()
-  "Repeated summaries retain the newest applicable project instruction note."
+  "Repeated summaries and branches restore the newest nested project scope."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (benedict-test-with-manual-defer
         (let* ((root (make-temp-file "benedict-compact-project-order-" t))
-               (script (benedict-provider-fake-script '(((:text "ok")) ((:text "again")))))
+               (script (benedict-provider-fake-script '(((:text "ok")) ((:text "again")) ((:text "branch")))))
                (model (benedict-provider-fake-model script :id "compact-project-order"))
                stored-session requests)
           (unwind-protect
@@ -262,7 +272,7 @@
                        (store (benedict-store-for-session session))
                        (id (benedict-session-id session))
                        (original (seq-find (lambda (entry)
-                                             (benedict-entry-meta-get entry :benedict-project-instruction))
+                                             (benedict-entry-meta-get entry :benedict-project-instruction-scope))
                                            (benedict-session-path session)))
                        (old (benedict-compact-test--append session 'user "old"))
                        (older (benedict-compact-test--append session 'note
@@ -272,9 +282,13 @@
                                store (copy-tree (benedict-store-cursor store)) (benedict-session-head session)
                                (list (benedict-entry-id old)) (list (benedict-entry-id older)) nil
                                (benedict-entry-create :role 'note :content "first summary")))
-                       (newer (benedict-compact-test--append session 'note
-                                                            (benedict-entry-content original)
-                                                            (copy-tree (benedict-entry-meta original)))))
+                       (newer (progn
+                                (make-directory (expand-file-name "nested" root) t)
+                                (write-region "NEW PROJECT RULE" nil
+                                              (expand-file-name "nested/AGENTS.md" root) nil 'silent)
+                                (benedict-project-refresh-instructions session
+                                                                      (expand-file-name "nested/file" root))
+                                (benedict-session-entry session (benedict-session-head session)))))
                   (benedict-store-publish-summary
                    store (copy-tree (benedict-store-cursor store)) (benedict-session-head session)
                    (mapcar #'benedict-entry-id (list first newer)) nil (list (benedict-entry-id newer))
@@ -290,10 +304,26 @@
                   (should (= 2 (length (benedict-provider-fake-requests script))))
                   (dolist (entries requests)
                     (let ((notes (seq-filter (lambda (entry)
-                                               (benedict-entry-meta-get entry :benedict-project-instruction))
+                                               (benedict-entry-meta-get entry :benedict-project-instruction-scope))
                                              entries)))
-                      (should (equal (mapcar #'benedict-entry-id notes)
-                                     (list (benedict-entry-id newer))))))))
+                      (should (equal (benedict-entry-id (car (last notes)))
+                                     (benedict-entry-id newer)))
+                      (should (string-match-p "NEW PROJECT RULE"
+                                              (benedict-entry-text (car (last notes)))))
+                      (should (string-match-p "/nested/"
+                                              (benedict-entry-text (car (last notes)))))))
+                  (benedict-session-fork session (benedict-entry-id older))
+                  (should (equal (mapcar (lambda (record) (plist-get record :text))
+                                         (benedict-project-active-instructions session))
+                                 '("PROJECT RULE")))
+                  (benedict-session-submit session "old branch")
+                  (benedict-test-drain)
+                  (let* ((entries (plist-get (benedict-provider-fake-last-request script) :entries))
+                         (scope (car (last (seq-filter (lambda (entry)
+                                                        (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+                                                      entries)))))
+                    (should (string-match-p "PROJECT RULE" (benedict-entry-text scope)))
+                    (should-not (string-match-p "NEW PROJECT RULE" (benedict-entry-text scope))))))
             (when stored-session (benedict-store-close-session stored-session))
             (delete-directory root t)))))))
 
@@ -470,6 +500,102 @@
           (should (equal (mapcar #'benedict-entry-id (butlast entries))
                          (list (benedict-entry-id entry)))))))))
 
+(ert-deftest benedict-compact-summary-uses-validated-note-metadata ()
+  "A mutated in-memory marker cannot send a retained note to the summarizer."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-summary-validated-" t))
+               (script (benedict-provider-fake-script '(((:text "summary")))))
+               (model (benedict-provider-fake-model script :id "summary-validated"))
+               (benedict-compact-preserve-entries 1) session status)
+          (unwind-protect
+              (progn
+                (setq session (benedict-distro-new-session
+                               :directory root :model model :configure #'benedict-compact-test--configure))
+                (let* ((note (benedict-compact-test--append session 'note "HIDDEN NOTE" '(:context t)))
+                       (_old (benedict-compact-test--append session 'user "summary source"))
+                       (_tail (benedict-compact-test--append session 'user "suffix")))
+                  (benedict-entry-meta-put note :benedict-store-compaction '(:forged t))
+                  (benedict-compact-start session (lambda (value) (setq status value)))
+                  (let ((input (benedict-entry-text
+                                (car (plist-get (benedict-provider-fake-last-request script) :entries)))))
+                    (should (string-match-p "summary source" input))
+                    (should-not (string-match-p "HIDDEN NOTE" input)))
+                  (benedict-test-drain)
+                  (should (eq (car status) 'success))
+                  (should (member (benedict-entry-id note)
+                                  (plist-get (benedict-entry-meta-get (cadr status) :benedict-store-compaction)
+                                             :note-ids)))))
+            (when session (benedict-store-close-session session))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-compact-summary-uses-validated-eligibility-and-order ()
+  "Mutated in-memory eligibility cannot expose notes or hide stored tool results."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-summary-eligibility-" t))
+               (script (benedict-provider-fake-script '(((:text "summary")))))
+               (model (benedict-provider-fake-model script :id "summary-eligibility"))
+               (benedict-compact-preserve-entries 1) session status)
+          (unwind-protect
+              (progn
+                (setq session (benedict-distro-new-session
+                               :directory root :model model :configure #'benedict-compact-test--configure))
+                (let* ((private (benedict-compact-test--append session 'note "PRIVATE NOTE"))
+                       (user (benedict-compact-test--append session 'user "STORED USER"))
+                       (call (benedict-compact-test--append
+                              session 'assistant (list (benedict-block-tool-call "pair-id" 'tool nil))))
+                       (result (benedict-compact-test--append
+                                session 'tool-result
+                                (list (benedict-block-tool-result "pair-id" 'tool "STORED RESULT"))))
+                       (_tail (benedict-compact-test--append session 'user "suffix")))
+                  (benedict-entry-meta-put private :context t)
+                  (setf (benedict-entry-role user) 'note
+                        (benedict-entry-content user) (benedict-entry-normalize-content "MUTATED USER")
+                        (benedict-entry-role result) 'note
+                        (benedict-entry-content result) (benedict-entry-normalize-content "MUTATED RESULT"))
+                  (benedict-compact-start session (lambda (value) (setq status value)))
+                  (let ((input (benedict-entry-text
+                                (car (plist-get (benedict-provider-fake-last-request script) :entries)))))
+                    (should-not (string-match-p "PRIVATE NOTE" input))
+                    (should-not (string-match-p "MUTATED" input))
+                    (should (string-match-p "STORED USER" input))
+                    (should (string-match-p "pair-id" input))
+                    (should (string-match-p "STORED RESULT" input))
+                    (should (< (string-match "STORED USER" input)
+                               (string-match "pair-id" input)
+                               (string-match "STORED RESULT" input))))
+                  (benedict-test-drain)
+                  (should (eq (car status) 'success))
+                  (let ((metadata (benedict-entry-meta-get (cadr status) :benedict-store-compaction)))
+                    (should (member (benedict-entry-id call) (plist-get metadata :replaced-ids)))
+                    (should (member (benedict-entry-id result) (plist-get metadata :replaced-ids)))
+                    (should-not (member (benedict-entry-id private) (plist-get metadata :note-ids))))))
+            (when session (benedict-store-close-session session))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-compact-refuses-unpublished-path-before-provider ()
+  "An unpublished selected head is rejected without sending a summary request."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-summary-unpublished-" t))
+               (script (benedict-provider-fake-script '(((:text "summary")))))
+               (model (benedict-provider-fake-model script :id "summary-unpublished")) session)
+          (unwind-protect
+              (progn
+                (setq session (benedict-distro-new-session
+                               :directory root :model model :configure #'benedict-compact-test--configure))
+                (benedict-session-append session (benedict-entry-create :role 'user :content "unpublished"))
+                (should-error (benedict-compact-start session #'ignore) :type 'benedict-store-error)
+                (should-not (benedict-provider-fake-requests script))
+                (should-error (benedict-store-close-session session) :type 'benedict-store-error)
+                (setq session nil))
+            (when session (benedict-store-close-session session))
+            (delete-directory root t)))))))
+
 (ert-deftest benedict-compact-manual-publishes-and-resumes ()
   "The public manual operation summarizes without tools and retains a suffix."
   (benedict-test-with-clean-registries
@@ -500,7 +626,8 @@
                           session stored-session)
                     (benedict-session-submit session "next")
                     (benedict-test-drain)
-                    (let ((entries (plist-get (benedict-provider-fake-last-request script) :entries)))
+                    (let ((entries (benedict-compact-test--without-scopes
+                                    (plist-get (benedict-provider-fake-last-request script) :entries))))
                       (should (equal (seq-take (mapcar #'benedict-entry-id entries) 3)
                                      (list summary-id (benedict-entry-id note) (benedict-entry-id tail))))))))
             (when stored-session (benedict-store-close-session stored-session))
@@ -561,7 +688,7 @@
                (script (benedict-provider-fake-script '(((:text "summary")))))
                (model (benedict-provider-fake-model script :id "bounded"))
                (benedict-compact-preserve-entries 1)
-               (benedict-compact-input-limit 250) stored-session status)
+               (benedict-compact-input-limit 800) stored-session status)
           (unwind-protect
               (progn
                 (setq stored-session (benedict-distro-new-session
@@ -572,7 +699,7 @@
                               (list (benedict-block-tool-call "pair" 'tool nil))))
                        (result (benedict-compact-test--append session 'tool-result
                                 (list (benedict-block-tool-result "pair" 'tool "ok"))))
-                       (large (benedict-compact-test--append session 'user (make-string 500 ?x)))
+                       (large (benedict-compact-test--append session 'user (make-string 5000 ?x)))
                        (_tail (benedict-compact-test--append session 'user "tail")))
                   (benedict-compact-start session (lambda (value) (setq status value)))
                   (benedict-test-drain)

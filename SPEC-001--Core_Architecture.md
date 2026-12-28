@@ -824,7 +824,12 @@ Compaction therefore changes the active context without destroying history.
 Context-flagged notes (§4.5) from the replaced range are re-emitted after the
 summary entry, so durable instructions survive.  A context filter may record
 the retained suffix and note ids in namespaced metadata for reconstruction; it
-does not mutate the transcript directly.
+does not mutate the transcript directly. The manual summary request uses
+validated source entries, excludes the contextual notes retained separately,
+and includes earlier validated summary entries. This avoids sending retained
+foreign project instructions to the summarizer after detach or relocation; it
+does not erase material already present in conversation or older summaries. A
+prefix containing only retained notes is not itself a summarizable prefix.
 
 #### Trigger points
 
@@ -1979,20 +1984,33 @@ precedence.  Files in sibling directories are not loaded.  Canonical path
 containment rejects paths outside the captured root, so sessions in the same
 Emacs image cannot exchange roots or instruction state accidentally.
 
-Instruction files are inert text.  They do not grant permissions, select tools,
-evaluate forms, or load project Lisp.  Discovery records the canonical origin
-and SHA-256 content identity.  `benedict-project-refresh-instructions` rereads
-the active scope deterministically before every provider request and before a
-new scoped editor snapshot.  Changed text is appended as a new durable context
-note.  Removed and superseded notes remain in append-only history but the
-session-local preparer replaces them in the already-built request context, so
-the request which observed a change cannot dispatch its earlier snapshot.
-Resume reuses a durable note with the same origin and identity.  Provider
-context contains each active note once in root-to-nested precedence order,
-independent of transcript chronology.  The active records, including their
-origin, identity, and text, are inspectable through
-`benedict-project-active-instructions`.  Their `:context` metadata is the seam
-that requires compaction to re-emit them under §5.6.
+Instruction files are inert text. They do not grant permissions, select tools,
+evaluate forms, or load project Lisp. Discovery records the canonical origin,
+SHA-256 content identity, and text. `benedict-project-refresh-instructions`
+rereads the selected scope before each provider request and scoped editor
+snapshot. A scope change, edit, removal, or reversion appends a contextual
+snapshot identifying the active scope, root-to-nested rules, and superseded or
+no-longer-active origins. Earlier snapshots remain in chronological context;
+the newest snapshot explicitly supersedes them. Unchanged scopes do not add
+notes. Scoped access during tool dispatch publishes after all results in that
+turn, so the notes do not split the call/result group; a stopped run publishes
+its pending selections at run end. Selections are published in discovery order,
+including every blocked mutation's rules; the last scope is active. Pending
+selections are run- and branch-local. Disabling instruction handling filters all
+historical project instruction notes even if the project association remains;
+snapshots do not rediscover rules while disabled. If instruction handling is
+disabled while a request is being prepared, that request is rejected before
+dispatch even if subsequent hooks alter its entries.
+
+For a structured mutation, compare current applicable records with the latest
+complete scope event in the producing request's actual filtered entries,
+including its rendered text and identities. A mismatch requires reconsideration
+and makes no change. Compaction and branch selection reconstruct the active
+scope from selected context history; detached or relocated sessions do not
+replay another root's instructions. `benedict-project-active-instructions`
+exposes the selected records. These contextual notes are retained through
+compaction under §5.6; project instruction handling preserves the ordinary
+conversation prefix.
 
 Every instruction candidate and editor source resolves existing symlinks before
 containment is checked.  A missing future source resolves its existing parent.
@@ -2184,9 +2202,9 @@ a context-flagged note carrying the name, source, canonical directory, and
 SHA-256 identity of the literal `SKILL.md` bytes. Instruction text is decoded
 from that same single byte snapshot and remains inert, so body and identity
 cannot straddle a concurrent rewrite. A byte-level rewrite that decodes
-identically is still a visible source change. Selected notes are filtered like
-project instructions: superseded versions stay in append-only history while only
-the current version enters provider context. Resource reads are separate and use
+identically is still a visible source change. Selected skill notes are currently
+filtered so superseded versions stay in append-only history while only the
+current version enters provider context. Resource reads are separate and use
 normal Emacs file decoding. The note metadata also lets a later child-session
 extension receive selected skills explicitly, without copying closures or the
 parent's extension state.
