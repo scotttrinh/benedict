@@ -463,8 +463,8 @@ eval, outside-root targets, and unknown capabilities.  PRESENTER is an async
 function of (REQUEST RESPOND), returning an optional cancellation thunk.
 RESPOND accepts the request id and `allow-once', `allow-session', or `deny'.
 Without a presenter an asked operation receives an immediate structured denial.
-In a durable workspace, pending requests and terminal decisions are published as
-inert notes before presentation and execution.  Grants are image-local and
+With an attached recovery journal, pending requests and terminal decisions are
+published as inert notes before presentation and execution.  Grants are image-local and
 are never restored on resume; a publication failure prevents authorization.
 A structured file session grant becomes effective only after the approved file
 operation succeeds.  A trusted presenter may call `benedict-approvals-inspect'

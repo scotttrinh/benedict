@@ -14,7 +14,9 @@ verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
   926/926 offline tests, lint and GitHub verification passing. E4b1 was verified
   at `e725de7` with 926/926 offline tests, lint and GitHub verification passing.
   E4b2 was verified at `ec41c50` with 918/918 offline tests, lint and GitHub
-  verification passing. E4b3–E4c and phases F–G remain open.
+  verification passing. E4b3 was verified at `3cce275` with 898/898 offline
+  tests, lint and GitHub verification passing. E4c removal is implemented; its
+  full-suite and GitHub verification remain pending. Phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -79,9 +81,8 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   including an installed store with only kernel, recovery and store installed. Existing `benedict-store-session-continue-rechecks-the-selected-cursor`,
   `benedict-store-race-*` and `benedict-store-effect-approval-rechecks-intent-at-handler-entry`
   cover preserved cursor, concurrent writer and effect-boundary contracts.
-- **Transitional limitation:** The existing workspace launch remains until E and
-  retains its own live registry and cleanup ownership. Do not open the same
-  conversation through both workspace and store lifecycle APIs in one image.
+- **B2 historical limitation:** At this point the workspace launch retained its
+  own live registry and cleanup ownership, separate from the store lifecycle.
   At `1839331` the full offline suite passed 849/849 and lint passed. Nix
   exercises Emacs 31.1, not the 29.1 floor.
 
@@ -171,10 +172,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   12/12, including separately installed models and headless without workspace,
   and compacted installed chat resume. At `452dbd9` the full offline suite passed
   891/891, lint passed and GitHub verification passed. These use Emacs 31.1, not
-  the 29.1 floor. The transitional workspace
-  launcher still assembles recorded workspace settings until E; it only uses the
-  branch switch as a model suggestion, and its recovery flow handles an
-  unavailable suggestion. The standalone store lifecycle does not replay it.
+  the 29.1 floor. At D1 the transitional workspace launcher still assembled
+  recorded settings, using the branch switch as a model suggestion; the
+  standalone store lifecycle did not replay them.
 - **D2:** Stop `benedict-budget--prepare` publishing routine estimates. Keep estimation,
   hard stops and warning transitions. Test the accessor separately from the UI.
 - **D2 evidence:** The new quiet-requests test first failed with two routine note
@@ -222,9 +222,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   recovery and workspace choice suites passed 112/112; lint passed. The parent
   runs the full suite. These use Emacs 31.1, not the 29.1 floor. Constructors require an
   already resolved model to avoid a provider catalog fetch during construction.
-  E2 moves discovery; E3 migrates chat launch and other callers; E4 removes workspace.
-  Until then, workspace and store live registries remain separate: do not open a
-  conversation through both paths in one image. Environment prompt work is G.
+  E2 moved discovery, E3 migrated chat launch and other callers, and E4 removes
+  workspace. At E1 the two live registries were still separate. Environment
+  prompt work remains in G.
 - **E1 review follow-up:** Persisted fake-provider regressions first reproduced
   detached requests sending old project rules, relocation reselecting a
   same-named project skill from a different directory, and a saved standalone
@@ -253,9 +253,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   Cases cover inert legacy configuration, damaged histories, detached and
   compacted associations, matching-tip recency, project-first completion,
   fallback, ambiguity, cancellation and byte-identical legacy pages. The existing
-  workspace launcher is unchanged; a conversation newly discoverable here may
-  still need the E3 launch migration before it can be resumed under current
-  configuration. Nix exercises Emacs 31.1, not the 29.1 floor.
+  workspace launcher was unchanged at E2; the E3 launch migration subsequently
+  enabled resumption under current configuration. Nix exercises Emacs 31.1, not
+  the 29.1 floor.
 - **E2 picker follow-up:** A real `-Q` terminal minibuffer first showed
   `branch` before `middle` despite the recency-ordered input. Completion now
   supplies identity display and cycling sort metadata while retaining required
@@ -273,9 +273,8 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   chat, discovery, model, store, distro, chooser and legacy-workspace suites
   passed 145/145; installed packaging passed 12/12, including autoloads,
   scripted coding and restart, and lint passed. The parent runs the full suite.
-  These checks use Emacs 31.1, not the headless 29.1 floor. Legacy workspace
-  constructors and their separate live registry remain until E4; do not mix
-  them with store-backed sessions for the same conversation in one image.
+  These checks use Emacs 31.1, not the headless 29.1 floor. At E3 legacy
+  workspace constructors and their separate live registry remained for E4.
 - **E4a evidence:** The new installed-closure regression first failed because the
   distro pulled in workspace; the built-in invalid-budget regression first found
   new pages written before rejection. Distro no longer registers workspace
@@ -306,8 +305,8 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   writer retirement, prevention of subsequent configuration, and prevention of
   provider dispatch when an association is unpublished. The store checks at the
   deferred dispatch boundary, not necessarily synchronously on submission.
-  The shared test helper still loads workspace, and its standalone artifact and
-  other historical suites remain for later E4 work. At `e725de7` the full offline
+  At E4b1 the shared test helper still loaded workspace, and its standalone artifact
+  and other historical suites remained for later E4 work. At `e725de7` the full offline
   suite passed 926/926, lint and GitHub verification passed. These checks use
   Emacs 31.1, not the 29.1 floor.
 - **E4b2 evidence:** Replaced the 17 workspace live tests with nine owner-level
@@ -316,7 +315,8 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   and chat composition suites passed 75/75. Lint passed. No production bug was
   discovered and no red regression was needed; preserved contracts had the old
   suite as their baseline. The parent runs the full suite. Checks use Emacs 31.1,
-  not the 29.1 floor. Workspace's artifact and other old suites remain for later E4 work.
+  not the 29.1 floor. At E4b2 the workspace artifact and other old suites remained
+  for later E4 work.
 - **E4b2 contract map:** Names below omit the `benedict-workspace-` prefix of
   the removed tests. `live-reuse-close-and-buffer-death` maps to
   `benedict-distro-live-reuse-close-and-buffer-death` (including alias lookup,
@@ -399,8 +399,20 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   Shared fixtures no longer require workspace, bind its live registry, or expose its
   close helper. The focused migrated and owner suites passed 183/183; lint passed. Existing owner tests were the preservation baseline; no new
   production issue was discovered and no red regression was necessary. Nix uses
-  Emacs 31.1, not the 29.1 floor. The parent runs the full suite. The workspace
-  implementation and manifest deliberately remain for E4c.
+  Emacs 31.1, not the 29.1 floor. At `3cce275` the full offline suite passed
+  898/898, lint passed and GitHub verification passed. The workspace implementation
+  and manifest remained at that checkpoint for E4c.
+- **E4c evidence:** The new package manifest and source absence regressions first
+  failed independently because both the standalone manifest entry and source file
+  remained; the other 13 packaging cases passed. Both are removed. The package
+  suite passed 15/15, including clean installed distro, store, project, models and
+  headless artifacts, the workspace-free distro closure and both absence checks.
+  The focused distro session/live, chat composition, discovery, project association,
+  store legacy fixture and lifecycle suites passed 68/68. Lint passed. Legacy root
+  metadata, fixture generation, absence assertions and historical records remain;
+  current behavior is documented in SPEC-001/002 and the extension guide. Nix uses
+  Emacs 31.1, not the headless 29.1 floor. Full offline and GitHub verification are
+  pending; the parent runs the full suite.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,

@@ -61,7 +61,7 @@ The project artifact contains both the `benedict-project` and `benedict-skills`
 libraries; there is no separate skills artifact. Instructions and skills work
 without a store or writer. When compaction is installed, project context uses its
 validated history reconstruction. `benedict-models` can also be installed with its
-kernel, transport and retry dependencies without installing a workspace.
+kernel, transport and retry dependencies independently of the distro.
 
 Markdown highlighting is optional. Nix supplies the `markdown` and
 `markdown-inline` tree-sitter grammars. Outside Nix, install both explicitly
@@ -123,9 +123,8 @@ The project-chat commands use these same store-backed sessions and return the
 kernel session. On resume, a live session and its buffer are reused without
 prompting for configuration. Otherwise chat inspects uncertain continuations,
 asks how to handle a missing project root, and selects a current model before
-attaching a writer. Historical profiles and grants are never replayed. The legacy
-workspace constructors still use a separate live registry until their removal;
-do not open one conversation through both lifecycles in the same image.
+attaching a writer. Historical profiles, prompts, extensions and grants are never
+replayed; old project roots remain readable as legacy data.
 
 ## Configure a provider
 

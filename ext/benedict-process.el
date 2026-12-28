@@ -225,8 +225,8 @@ CWD is required and captured explicitly.  Exactly one of ARGV, a nonempty list
 whose elements are strings, or SHELL, a command string, must be supplied.
 ARGV executes directly.  SHELL is explicitly labelled shell mode.  The
 environment is inherited for execution but is neither returned nor recorded.
-In a durable workspace, a pending job identity is published before spawning and
-a terminal note is published on completion.  Recovery never recreates a job;
+With an attached recovery journal, a pending job identity is published before
+spawning and a terminal note is published on completion.  Recovery never recreates a job;
 a missing terminal note leaves its state unknown.  Publication failure blocks
 spawning and retires the writer.  Signal `benedict-process-error' for invalid
 input or start failure."
@@ -259,9 +259,6 @@ input or start failure."
          stdout-attempted stderr-attempted registered journaled stderr-pipe process)
       (condition-case error
           (progn
-            ;; Public starts are safe even when a caller did not use workspace
-            ;; assembly.  The entire attachment and artifact setup is rolled
-            ;; back when no job can be returned.
             (benedict-process-attach session)
             (benedict-recovery-record-if-enabled session 'process id 'pending)
             (setq journaled t stdout-attempted t)

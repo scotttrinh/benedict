@@ -50,13 +50,15 @@ lifetimes in SPEC-001 §10.4. It asks the agent to inspect relevant code and rul
 preserve user edits, prefer structured tools, verify changes, and report what remains
 unverified. Tool descriptions explain individual operations. Tools and approval gates,
 not prompt text, enforce restrictions. An explicit prompt (including nil) replaces
-this default. Resume preserves the recorded choice.
+this default. On resume the caller supplies the current prompt; historical prompt
+choices are not replayed.
 
 New project chats default to a named `coding` profile: scoped reads and search,
 guarded file changes, process jobs and output inspection, and introspection. Loading
 another package cannot silently add tools. `eval-elisp` requires an explicitly chosen
 eval-enabled profile; approved eval uses the captured project root on create and
-resume. Restore the recorded profile rather than substituting today's default.
+resume. Resume uses the current configuration, not a recorded profile; an
+old eval-enabled conversation does not enable eval under ordinary coding.
 Reloading local config or reopening a buffer does not double-install hooks.
 
 Chat identifies the project and model. The user can tell whether Benedict is waiting
@@ -92,8 +94,8 @@ guarantee for a timer or approval callback as for a synchronous hook.
 ### R4. Resume one conversation without losing concurrent work
 
 A canonical store directory and session ID identify a conversation. Reopening it
-in one Emacs returns the live workspace and chat buffer. An independent Emacs
-can continue from the same published point on a fresh page. After both append
+in one Emacs returns the live session and chat buffer without reconfiguration.
+An independent Emacs can continue from the same published point on a fresh page. After both append
 and fork, strict replay of each choice shows its own head and ancestry. Across
 both histories every acknowledged entry has one identity and appears exactly
 once in the union. Neither writer can overwrite the other's work.

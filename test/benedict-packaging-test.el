@@ -85,6 +85,18 @@
         (when (string-prefix-p "Installed artifact " line)
           (message "%s" line))))))
 
+(ert-deftest benedict-packaging-retired-workspace-not-in-manifest ()
+  "No package artifact or declared source includes the retired workspace."
+  (should-not (assq 'benedict-workspace benedict-packages))
+  (dolist (spec benedict-packages)
+    (should-not (eq 'benedict-workspace (plist-get (cdr spec) :feature)))
+    (should-not (member "ext/benedict-workspace.el" (plist-get (cdr spec) :files)))
+    (should-not (assq 'benedict-workspace (plist-get (cdr spec) :requires)))))
+
+(ert-deftest benedict-packaging-retired-workspace-source-absent ()
+  "The retired workspace implementation is absent from the checkout."
+  (should-not (file-exists-p (expand-file-name "ext/benedict-workspace.el" benedict-test-root))))
+
 (ert-deftest benedict-packaging-distro-closure-excludes-workspace ()
   "The distro's installed dependency closure does not include workspace."
   (should-not (assq 'benedict-workspace

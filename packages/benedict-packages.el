@@ -87,11 +87,6 @@
      :feature benedict-files :files ("ext/benedict-files.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
                 (benedict-project "0.1.0")))
-    (benedict-workspace
-     :feature benedict-workspace :files ("ext/benedict-workspace.el")
-     :requires ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0")
-                (benedict-project "0.1.0") (benedict-recovery "0.1.0")
-                (benedict-retry "0.1.0") (benedict-store "0.1.0")))
     (benedict-models
      :feature benedict-models :files ("ext/benedict-models.el")
      :requires ((emacs "29.1") (benedict "0.1.0")

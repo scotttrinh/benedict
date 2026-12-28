@@ -137,10 +137,9 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-api-*.el` | provider | Wire protocol adapters |
 | `benedict-provider-*.el` | provider | Service catalog entries |
 | `benedict-auth.el` | provider | Credential store, OAuth refresh serialization |
-| `benedict-store.el` | distro | Append-only transcript log |
+| `benedict-store.el` | distro | Append-only transcript log and conversation lifecycle |
 | `benedict-eval.el` | distro | `eval-elisp` tool |
 | `benedict-project.el` | distro | Captured project identity, scoped instructions, editor snapshots |
-| `benedict-workspace.el` | distro | Durable project-session assembly and recovery |
 | `benedict-files.el` | distro | structured `read-file`, `write-file`, `edit-file`, and `search` tools |
 | `benedict-artifacts.el` | distro | session-owned retained output and ranged reads |
 | `benedict-process.el` | distro | asynchronous subprocess jobs and lifecycle cleanup |
@@ -148,7 +147,7 @@ a complete, testable agent runtime with zero tools and no UI.
 | `benedict-approvals.el` | distro | session-scoped dispatch approval policy and sanitized decision records |
 | `benedict-retry.el` | distro | Visible request-attempt retry policy above sessions |
 | `benedict-retry-http.el` | distro | Safe HTTP failure classification for request retry |
-| `benedict-compact.el` *(planned)* | distro | planned context compaction |
+| `benedict-compact.el` | distro | context compaction |
 | `benedict-skills.el` | distro | Agent Skills discovery, selection, and inert instruction loading |
 | `benedict-prompts.el` *(planned)* | distro | planned prompt template commands |
 | `benedict-chat*.el`, `ui/` | frontend | Chat buffer and render components |
@@ -722,8 +721,8 @@ parent against the current head, index it once and advance. A seal ends the page
 Reject unknown versions or events, missing dependencies, cycles, gaps, digest
 mismatches, duplicate IDs, impossible moves and records after seal. Strict load
 signals on damage. Inspection may show validated prefixes with diagnostics,
-never pass them off as clean. Never evaluate forms. An incomplete root without
-a workspace configuration is inspectable but cannot start a project session.
+never pass them off as clean. Never evaluate forms. A conversation does not
+require a recorded agent configuration to be inspected or resumed.
 
 #### Publication
 
@@ -779,15 +778,14 @@ silently advance a selection. A concurrent advance creates another branch.
 
 #### Session reconstruction
 
-Persistence records data, not executable session state.  An extension that
-supports resume writes namespaced, persistence-safe configuration in a note
-using `benedict-session-note'.  On reconstruction, the extension loads the
-transcript, selects the latest applicable configuration note on its active
-path, validates and migrates its own versioned data, resolves current-image
-models, tools, and named hooks, and creates a fresh session with `:transcript'.
-It then explicitly restores the session's properties and settings.  The log
-does not supply closures, pending callbacks, process objects, credentials, or
-other executable state, and recorded forms are never auto-evaluated.
+Persistence records conversation data, not executable session state. The store
+loads the selected transcript and creates a session with the original ID and the
+caller’s current model, tools, prompt and setup. History is not a recipe for
+restoring hooks, profiles, permissions or extensions. Project association is
+extension-owned data; old metadata remains inert. Closures, pending callbacks,
+process objects and credentials are never restored, and recorded forms are never
+auto-evaluated. Read-only inspection does not attach a writer. Live sessions are
+reused by store directory and ID without applying new settings.
 
 ### 5.5 Identity
 
@@ -1916,80 +1914,44 @@ removes those observers but does not clear session slots or close stores.
 Reinstalling resumes persistence for still-attached sessions, while detaching
 always makes persistence stop for that session.
 
-Reconstruction is an extension-owned operation, not transcript evaluation.
-The extension owns configuration-note versions and migrations and resolves
-models, hooks, and tools from the current image.  Credentials and executable
-state are never loaded from transcript metadata; closures, pending callbacks,
-process objects, and recorded forms therefore cannot be a resume mechanism.
+### 9.3.1 Conversation assembly and recovery
 
-### 9.3.1 Project workspace assembly and recovery
+`benedict-store-new-session` and `benedict-store-resume-session` own the stored
+session lifecycle independently of project, distro and chat. The caller supplies
+current behavior; recorded profiles, prompts, extensions and tools are not
+replayed. `benedict-distro-new-session` and `benedict-distro-resume-session`
+configure these ordinary kernel sessions with a current resolved model and an
+ordinary session configuration function. Requiring the distro does not create a
+session or contact a provider.
 
-`benedict-workspace-create` is the distro's explicit project-session
-constructor.  It resolves an absolute root once through `project.el`, using the
-explicit directory as fallback; attaches and installs the store before the
-first entry; and makes its extension assembly visible at one call site.  Project
-operations bind the captured root as `default-directory` rather than consulting
-the current buffer.
-
-The first entry is a non-context note carrying `:benedict-workspace`, a
-versioned, persistence-safe plist.  Version 1 records the absolute root, the
-provider-prefixed model name, a tool-profile name, named extension settings,
-the system prompt, and reserved parent/child identity fields.  It records no
-closures, credentials, buffers, processes, or forms.  Tool profiles and named
-extension assemblers are registries in the current image. Resume reuses an open
-workspace keyed by canonical store and session ID, including its live chat
-buffer. Recreate a killed buffer around the same session. Otherwise resume
-selects a snapshot (§5.4), resolves the model and each name afresh, creates a new executable session around
-the loaded transcript, and never evaluates transcript data.
-Extension name resolution is a side-effect-free preflight across the complete
-configuration.  Assembly begins only when root, model, tools, and every
-extension resolve.  If an assembler fails, the workspace restores session
-hooks and properties and invokes cleanup registered by earlier assemblers, so
-partial attachments do not become the runtime represented by durable config.
-Resolving a tool profile also resolves every returned tool spec against the
-current registry; a profile naming a removed tool becomes a tools recovery
-issue rather than an executable selection.
-Before either writing or reconstructing configuration, the workspace validates
-the complete record, including extension names, inert extension data, prompt,
-and identity fields.  Function values and image-local objects such as buffers,
-markers, processes, windows, overlays, and hash tables are invalid and never
-reach an assembler.  Strings carrying text properties are likewise rejected;
-their visible text cannot conceal image-local property values in the log.
+The project package captures an absolute root via `project.el`, falling back to
+the requested directory, and records association on the selected branch. On
+resume, it uses that branch's last association, including explicit detachment;
+legacy `:benedict-workspace` roots are read only until a project event supersedes
+them. If a saved root is missing, inspection remains possible and continuation
+requires explicit relocation or detachment. A recorded model, profile or
+extension being unavailable does not prevent inspection or continuation under
+current configuration.
 
 `benedict-store-list` discovers validated page snapshots without interpreting
-project or executable configuration.  Chat filters each tip using validated
-source history and project association, and sorts conversations by newest
-matching tip for display only.  Recency never selects a continuation. Resume keeps
-the transcript browsable when a recorded root, model, tool profile, or extension
-is unavailable and returns structured issues whose actions include choosing a
-replacement or browsing history.  Such a session cannot submit until its
-recovery issues are resolved.  The gate is a session-local request preparation
-hook, so direct, headless, retry, and frontend submissions all stop before
-provider or tool dispatch.  `benedict-workspace-repair` replaces selected
-root/model/tool-profile/extension data, validates and resolves the whole
-candidate, runs named assemblers only after successful resolution, and then
-persists a new configuration note on the active branch before lifting the gate.
-Candidate model, tools, prompt, root, hooks, and properties form one
-transaction. Before publication, assembly or persistence failure cleans candidate attachments,
-restores the old runtime and active head, and leaves recovery gating unchanged.
-If publication is uncertain, retire the writer and reload before further work.
-The previous gate remains installed during candidate assembly and note writing;
-it is cleared only after persistence succeeds.  Root-boundary hooks are then
-reinserted after candidate extension hooks at the final session-local depth.
-The chat recovery command exposes that operation for the current workspace,
-including replacement values and disabling only the extension names reported
-unavailable while retaining valid configured extensions.
-A single sealed tip with no unresolved work resumes silently. Otherwise
-`benedict-workspace-resume` signals `benedict-workspace-choice-required` with
-structured tips unless given `:tip`. Chat shows page, head, time, last message
-and reason, including "possibly still active" for unsealed pages. Offer refresh,
-inspect in separate read-only buffers, compare from the common cursor, continue
-and cancel. Preview never attaches a writer, runs assemblers or dispatches.
-Selection creates a child, not a merge. Other maximal tips remain choices on
-future opens. A live workspace wins over a new selection until explicitly closed.
-`benedict-workspace-close` refuses busy sessions, seals idle ones, detaches and
-unregisters by object identity. Repeat close is harmless. Buffer death is not
-close. Failed construction unwinds attachments and retires any claimed writer.
+project or executable configuration. Chat filters each tip using validated source
+history and project association, sorting conversations by newest matching tip for
+display only. Recency never selects a continuation. A single sealed tip with no
+unresolved work resumes silently. Otherwise `benedict-store-resume-session`
+signals `benedict-store-choice-required` unless given a selected `:tip`. Chat
+shows each tip's page, head, time, last message and reason, marking an unsealed
+page "possibly still active". Offer refresh, inspection in separate read-only
+buffers, comparison from the common cursor, explicit continuation and cancel.
+Selection creates a child, not a merge; other maximal tips remain. Inspection and
+cancellation do not attach a writer or write pages.
+
+A live session and its chat buffer win over new settings until closed. Killing
+the buffer does not close the session; recreate it around the same live session.
+`benedict-store-close-session` refuses busy sessions and retires idle writers.
+A repeated or stale close cannot unregister a replacement session. Uncertain
+publication retires the writer rather than permitting further effects; reload
+published history before continuing. Failed setup unwinds owned attachments and
+retires any claimed writer.
 
 Use the assistant entry ID and call ID together as intent before dispatch, and matching tool
 results as outcomes. Require a published intent before effects. Include pending
@@ -1998,9 +1960,8 @@ the call, with terminal notes on resolution. Missing outcomes remain unknown,
 including after selection. Never reconstruct grants, retry calls or restart
 processes. Show the uncertainty and warn that project changes are shared.
 
-Workspace request preparation, provider dispatch, tool handler entry, and
-extension assembly dynamically bind the captured absolute root as
-`default-directory`.  Final-depth session-local preparation and dispatch hooks
+Project request preparation, provider dispatch, and tool handler entry
+dynamically bind the captured absolute root as `default-directory`.  Final-depth session-local preparation and dispatch hooks
 place the binding directly around provider and handler entry, so an earlier
 asynchronous filter may resume from any ambient buffer without retargeting the
 operation.  Callbacks that initiate later project operations must
@@ -2098,9 +2059,8 @@ in a different directory.  Missing output signals
 hooks.  Entering `stopping` cancels owned jobs immediately, and an aborted
 run-end repeats cancellation harmlessly.  `benedict-process-detach` is the
 close/invalidation operation: it cancels every live job, increments generations,
-drops waiters and handles, and removes both hooks.  Workspace assembly registers
-this pair under the durable extension name `process`; rollback and workspace
-invalidation therefore use the same cleanup path.
+drops waiters and handles, and removes both hooks. Distro session setup and
+cleanup use this pair without recording an executable extension registry.
 
 Live jobs are indexed first by session object identity and then by stable job-id
 string.  Normal mutation of a session's transcript, hooks, queues, or properties
@@ -2198,16 +2158,12 @@ its wire shape.  Vercel advertises Responses reasoning effort and text verbosity
 only for its OpenAI GPT-5 family because its catalog has no general control
 capability field.  A `reasoning-p` hint alone never implies control support.
 
-`benedict-distro-new-project-session` is the default documented constructor.
-It installs retry and invokes the explicit workspace constructor with named
-process, approval, model-control, and skill attachments; loaded structured-file
-and introspection modules register their tools.  Requiring the distro performs no
-session construction.  Each package owns the autoloads for its commands; the
-kernel does not name UI or distro commands.  `benedict-chat-new-project-session` delegates to
-this constructor, so the normal interactive project-session path receives the
-same default assembly.
-The matching distro resume entrypoint loads and registers those named
-assemblers before workspace reconstruction, including in a fresh Emacs image.
+`benedict-distro-new-session` and `benedict-distro-resume-session` share current
+configuration for fresh and restored conversations. `coding` is the default;
+`coding-with-eval` is explicit, and callers can supply ordinary session functions.
+Chat selects a current model and handles project and continuation choices before
+attaching a writer. Live reuse does not reconfigure the session. Each package owns
+the autoloads for its commands; the kernel does not name UI or distro commands.
 
 ### 9.3.6 Agent Skill discovery and loading
 
@@ -2606,8 +2562,8 @@ benedict/
   providers/     benedict-provider-vercel.el, benedict-provider-fake.el, ...
   ext/           benedict-eval.el, benedict-retry.el, benedict-retry-http.el,
                  benedict-store.el, -files, -introspect, -approvals, -models,
-                 -process, -artifacts, -project, -workspace, -skills (current);
-                 benedict-compact and -prompts are planned extensions
+                 -process, -artifacts, -project, -skills, -compact (current);
+                 benedict-prompts is a planned extension
   ui/            benedict-chat*.el and render components
   docs/          extending-benedict.org (the shipped extension guide)
   skills/        repository placeholder; see §9.3.6 for runtime discovery
@@ -2628,7 +2584,7 @@ exact `Package-Requires`. The release package boundaries are:
 | `benedict` | Kernel in `core/` | Emacs 29.1; no sibling package |
 | `benedict-transport`, `benedict-auth`, `benedict-api`, `benedict-openai-responses` | Shared HTTP/logging, credentials, protocol lowering, and a reusable Responses adapter | Kernel and declared lower-layer packages; HTTP also needs system `curl` (D18) |
 | `benedict-vercel`, `benedict-fake` | Separate service and scripted providers | Vercel uses the Responses adapter, transport, and auth; the fake provider only needs the kernel |
-| First-party extensions | One package per extension | Declared lower-layer packages |
+| First-party extensions | Independently installable packages; project includes skills | Declared lower-layer packages |
 | `benedict-headless` | Independently installable headless frontend | Emacs 29.1 and declared first-party dependencies; no chat UI or `vui` |
 | `benedict-ui` | Interactive chat frontend | Emacs 31.1, `vui` 1.3.0, and declared first-party dependencies |
 | `benedict-distro` | Composes the default environment | Emacs 31.1, `benedict-ui`, `benedict-headless`, and declared kernel and extension packages; no provider package |

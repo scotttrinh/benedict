@@ -390,25 +390,12 @@ The root and optional buffer are captured at attachment time.  Nil BUFFER uses
 an isolated temporary buffer; a captured buffer that is later killed makes the
 tool fail instead of silently targeting whichever buffer is current.
 
-*Declarative-state reconstruction.* Store extension configuration as a
-context note, then rebuild hooks and properties from that note after loading
-the transcript.  Do not serialize closures or rely on a private store slot:
-
-#+begin_src emacs-lisp
-(benedict-session-note
- session "My extension configuration"
- '(:context t :my-extension (:project-root "/work" :mode safe)))
-
-(let* ((note (seq-find #'my-extension-config-note-p
-                       (reverse (benedict-transcript-path transcript))))
-       (config (benedict-entry-meta-get note :my-extension))
-       (session (benedict-session-create :transcript transcript :model model)))
-  (benedict-session-put session :project-root
-                        (plist-get config :project-root))
-  (benedict-session-add-hook session 'benedict-request-filter-functions
-                             #'my-extension-request-filter)
-  session)
-#+end_src
+*Conversation data and current behavior.* Extension notes can record inert facts
+about the selected history.  Do not treat recorded prompts, tool choices, grants
+or extension settings as authorization to recreate executable behavior.  The
+caller supplies current configuration to =benedict-store-resume-session=; a
+project association reader may use legacy root metadata as data.  Never serialize
+closures or rely on a private store slot.
 
 *Composed adapter callbacks.* Delegate every unchanged adapter slot through
 the public accessors.  Compose =:build= around the actual request/model
@@ -458,10 +445,6 @@ immediate abort response is not needed:
                            #'my-cleanup-on-run-end)
 #+end_src
 
-*Deferred capabilities.* These are intentionally future extension work, not
-promises of the current base: native OAuth in the shared resolver (the
-descriptor and headless interfaces exist, but resolution reports unsupported
-today); real skill discovery; automatic session assembly; UI model selection;
-first-party coding tools; and a first-party compaction policy.  The package
-split and generic asynchronous preparation seam are present; the kernel does
-not choose when or how to summarize.
+*Deferred capabilities.* Native OAuth in the shared resolver remains future
+extension work: descriptor and headless interfaces exist, but resolution reports
+unsupported today.  The kernel does not choose when or how to summarize.
