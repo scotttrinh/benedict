@@ -89,9 +89,7 @@ ordering never selects a continuation, and inspection does not attach a writer.
 The first-party chat uses store-backed kernel sessions with current model and
 configuration.  =benedict-store-select-tip= performs the read-only continuation
 check; pin its result across prompts before attaching a writer.  Live sessions
-are reused without applying current options again.  Legacy workspace constructors
-still have a separate live registry until their removal; do not open the same
-conversation through both lifecycles in one image.
+are reused without applying current options again.
 
 * Why extend Benedict
 

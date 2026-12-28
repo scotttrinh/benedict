@@ -9,7 +9,8 @@ verification passing. D1 was verified at `452dbd9` with 891/891 offline tests,
 lint and GitHub verification passing. D2 was verified at `bf6628a` with 894/894 offline tests,
 lint and GitHub verification passing. E1 was verified at `18ae9cf` with 914/914
 offline tests, lint and GitHub verification passing. E2 was verified at `0da8360` with 919/919 offline tests, lint and GitHub
-verification passing; E3–E4 and phases F–G remain open.
+verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
+  lint and GitHub verification passing; E4 and phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -271,6 +272,24 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   These checks use Emacs 31.1, not the headless 29.1 floor. Legacy workspace
   constructors and their separate live registry remain until E4; do not mix
   them with store-backed sessions for the same conversation in one image.
+- **E4a evidence:** The new installed-closure regression first failed because the
+  distro pulled in workspace; the built-in invalid-budget regression first found
+  new pages written before rejection. Distro no longer registers workspace
+  extensions or profiles, depends on workspace, or exposes the old constructors.
+  Budget and compaction tests now configure ordinary stored sessions with explicit
+  current models; built-in configurations validate the budget before a new writer,
+  while live reuse ignores new settings and anonymous configurations need no budget.
+  The budget, compact and model suites passed 61/61; installed packaging passed
+  13/13, including lazy chat autoloads and a closure with no workspace library.
+  The distro, project, skills and retained workspace suites passed 125/125; lint
+  passed. Preservation coverage includes
+  `benedict-budget-resume-keeps-transcript-budget`,
+  `benedict-compact-budget-keeps-replaced-tool-turns-after-resume`,
+  `benedict-distro-session-anonymous-and-live-reuse`, and
+  `benedict-distro-session-process-cleanup`. The historical workspace test suites
+  and standalone artifact remain for E4b/E4c. The dogfood script was migrated but
+  not run; it starts Emacs and the full suite, which are outside this slice.
+  Nix exercises Emacs 31.1, not the 29.1 floor. The parent runs the full suite.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,

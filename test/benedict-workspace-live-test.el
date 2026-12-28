@@ -23,8 +23,7 @@
               (make-symbolic-link dir alias)
               (cl-letf (((symbol-function 'benedict-store-snapshot)
                          (lambda (&rest _) (error "live lookup scanned the store"))))
-                (should (eq workspace (benedict-workspace-resume id :directory alias :tip 'ignored)))
-                (should (eq workspace (benedict-distro-resume-project-session id))))
+                (should (eq workspace (benedict-workspace-resume id :directory alias :tip 'ignored))))
               (with-current-buffer buffer
                 (let ((inhibit-read-only t)) (goto-char (point-max)) (insert "DRAFT")))
               (should (eq workspace (benedict-workspace-resume id)))
@@ -75,8 +74,6 @@
               (should (eq (benedict-workspace-session other)
                           (buffer-local-value 'benedict-chat--session second-buffer)))
               (should (eq other (benedict-workspace-resume id :directory other-dir)))
-              (should (eq other (benedict-distro-resume-project-session
-                                 id :directory other-dir :tip 'ignored)))
               (benedict-workspace-close other)
               (benedict-workspace-close workspace))
           (when (buffer-live-p first-buffer) (kill-buffer first-buffer))

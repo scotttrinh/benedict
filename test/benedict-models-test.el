@@ -567,14 +567,15 @@
              (second (benedict-provider-fake-model
                       (benedict-provider-fake-script
                        '(((:text "Continued after restart."))))
-                      :id "dogfood-b"))
-             (benedict-distro-default-extensions
-              '((process . nil) (approvals . ((write . allow))) (models . nil))))
+                      :id "dogfood-b")))
         (unwind-protect
             (benedict-test-with-manual-defer
-              (let* ((workspace (benedict-distro-new-project-session
-                                 :directory root :model first))
-                     (session (benedict-workspace-session workspace))
+              (let* ((session (benedict-distro-new-session
+                               :directory root :model first
+                               :configure (lambda (s)
+                                            (benedict-distro-coding s)
+                                            (benedict-approvals-detach s)
+                                            (benedict-approvals-attach s root '((write . allow))))))
                      (id (benedict-session-id session)))
                 (benedict-session-submit session "Implement a small extension.")
                 (benedict-test-drain)
@@ -588,9 +589,8 @@
                                           (benedict-block-get result :content)))
                   (should (string-match-p "^+" (benedict-block-get result :content))))
                 (benedict-models-switch session second)
-                (benedict-test-close-workspace-store workspace)
-                (let* ((resumed (benedict-workspace-resume id))
-                       (resumed-session (benedict-workspace-session resumed)))
+                (benedict-store-close-session session)
+                (let* ((resumed-session (benedict-distro-resume-session id :model second)))
                   (should (equal (benedict-model-id
                                   (benedict-session-model resumed-session))
                                  "dogfood-b"))
@@ -602,7 +602,8 @@
                     (should (eq (benedict-entry-role assistant) 'assistant))
                     (should (equal (plist-get (benedict-entry-origin assistant)
                                               :model)
-                                   "dogfood-b"))))))
+                                   "dogfood-b")))
+                  (benedict-store-close-session resumed-session))))
           (delete-directory root t))))))
 
 (ert-deftest benedict-models-invalid-switch-does-not-mutate-session ()

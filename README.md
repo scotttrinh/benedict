@@ -44,7 +44,7 @@ package is included; the distro does not load a provider for you.
                   benedict-introspect benedict-retry benedict-store
                   benedict-compact benedict-budget benedict-artifacts
                   benedict-process benedict-project benedict-files
-                  benedict-workspace benedict-models
+                  benedict-models
                   benedict-headless benedict-ui benedict-distro))
     (package-install-file
      (expand-file-name (format "%s-0.1.0.tar" name) dist))))

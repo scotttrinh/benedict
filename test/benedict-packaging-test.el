@@ -85,6 +85,12 @@
         (when (string-prefix-p "Installed artifact " line)
           (message "%s" line))))))
 
+(ert-deftest benedict-packaging-distro-closure-excludes-workspace ()
+  "The distro's installed dependency closure does not include workspace."
+  (should-not (assq 'benedict-workspace
+                    (benedict-packaging-test--dependency-closure
+                     (benedict-packaging-test--spec 'benedict-distro)))))
+
 (ert-deftest benedict-packaging-kernel-tar-installs-alone ()
   "The actual benedict artifact installs and loads with no sibling package."
   (let ((root (make-temp-file "benedict-installed-kernel-" t)))

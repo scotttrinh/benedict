@@ -70,9 +70,7 @@
   (let* ((benedict-store-directory store)
          (model (milestone-a--register '(((:text "Continued after restart.")))
                                        "dogfood-b")))
-    (ignore model)
-    (let* ((workspace (benedict-distro-resume-project-session session-id))
-           (session (benedict-workspace-session workspace)))
+    (let ((session (benedict-distro-resume-session session-id :model model)))
       (benedict-session-submit session "Continue on the switched model.")
       (milestone-a--drain-session session)
       (let ((assistant (car (last (benedict-session-path session)))))
@@ -81,10 +79,10 @@
          (list :image "image-2" :directory (file-name-nondirectory
                                              (directory-file-name directory))
                :model (benedict-models-spec (benedict-session-model session))
-               :issues (benedict-workspace-issues workspace)
+               :issues (benedict-session-get session :benedict-unknown-operations)
                :assistant (benedict-entry-text assistant)
                :origin (benedict-entry-origin assistant))))
-      (benedict-workspace-close workspace))))
+      (benedict-store-close-session session))))
 
 (defun milestone-a--image-one ()
   "Run image one, launch image two, and generate checkpoint evidence."
@@ -105,15 +103,16 @@
                     (:path ,fixture :content ,content :expected_identity "missing")))
                    ((:text "Extension implemented."))))
          (first (milestone-a--register script "dogfood-a"))
-         (second (milestone-a--register nil "dogfood-b"))
-         (benedict-distro-default-extensions
-          '((process . nil) (approvals . ((write . allow))) (models . nil))))
+         (second (milestone-a--register nil "dogfood-b")))
     (make-directory project t)
     (with-file-modes #o700 (make-directory store t))
     (unwind-protect
-        (let* ((workspace (benedict-distro-new-project-session
-                           :directory project :model first))
-               (session (benedict-workspace-session workspace)))
+        (let ((session (benedict-distro-new-session
+                        :directory project :model first
+                        :configure (lambda (s)
+                                     (benedict-distro-coding s)
+                                     (benedict-approvals-detach s)
+                                     (benedict-approvals-attach s project '((write . allow)))))))
           (benedict-session-submit session "Implement a small extension.")
           (milestone-a--drain-session session)
           (let* ((tool-entry (seq-find (lambda (entry)
@@ -133,7 +132,7 @@
                          (zerop (plist-get lint-job :exit-status)))
               (error "Milestone commands failed: %S %S" test-job lint-job))
             (benedict-models-switch session second)
-            (benedict-workspace-close workspace)
+            (benedict-store-close-session session)
             (let* ((note (car (last (benedict-session-path session))))
                    (session-id (benedict-session-id session))
                    (emacs (expand-file-name invocation-name invocation-directory))

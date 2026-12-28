@@ -5,8 +5,19 @@
 (require 'test-helper)
 (require 'benedict-distro)
 
+(defconst benedict-budget-test--distro-tools
+  (mapcar #'benedict-tool-get benedict-distro-coding-tools)
+  "Distro tools captured before registry isolation.")
+
+(defun benedict-budget-test--configure (session)
+  "Configure SESSION with the budget test tool."
+  (mapc #'benedict-tool-register benedict-budget-test--distro-tools)
+  (benedict-distro-coding session)
+  (setf (benedict-session-tool-selection session)
+        (and (benedict-tool-get 'budget-test-tool) '(budget-test-tool))))
+
 (ert-deftest benedict-budget-distro-stops-and-new-input-continues ()
-  "A distro workspace stops before the next request and accepts new input."
+  "A distro session stops before the next request and accepts new input."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (benedict-test-with-manual-defer
@@ -17,15 +28,15 @@
                           ((:tool-call budget-test-tool nil))
                           ((:text "continued")))))
                (model (benedict-provider-fake-model script :id "budget-test"))
-               workspace)
+               stored-session)
           (unwind-protect
               (progn
                 (benedict-deftool budget-test-tool :parameters nil :sync t
                   :handler (lambda (_) (benedict-tool-result :content "ok")))
-                (benedict-workspace-register-tool-profile 'budget-test (lambda () '(budget-test-tool)))
-                (setq workspace (benedict-distro-new-project-session
-                                 :directory root :model model :tool-profile 'budget-test))
-                (let* ((session (benedict-workspace-session workspace))
+
+                (setq stored-session (benedict-distro-new-session
+                                 :directory root :model model :configure #'benedict-budget-test--configure))
+                (let* ((session stored-session)
                        (collect (benedict-headless-run session "go")))
                   (benedict-test-drain)
                   (should (= 2 (length (benedict-provider-fake-requests script))))
@@ -41,7 +52,7 @@
                   (benedict-test-drain)
                   (should (= 3 (length (benedict-provider-fake-requests script))))
                   (should-not (benedict-session-stop-reason session))))
-            (when workspace (benedict-workspace-close workspace))
+            (when stored-session (benedict-store-close-session stored-session))
             (benedict-headless-uninstall)
             (delete-directory root t)))))))
 
@@ -56,15 +67,15 @@
                  (script (benedict-provider-fake-script
                           '(((:tool-call budget-test-tool nil)) ((:text "ok")))))
                  (model (benedict-provider-fake-model script :id "budget-steer"))
-                 workspace)
+                 stored-session)
             (unwind-protect
                 (progn
                   (benedict-deftool budget-test-tool :parameters nil :sync t
                     :handler (lambda (_) (benedict-tool-result :content "ok")))
-                  (benedict-workspace-register-tool-profile 'budget-test (lambda () '(budget-test-tool)))
-                  (setq workspace (benedict-distro-new-project-session
-                                   :directory root :model model :tool-profile 'budget-test))
-                  (let* ((session (benedict-workspace-session workspace))
+
+                  (setq stored-session (benedict-distro-new-session
+                                   :directory root :model model :configure #'benedict-budget-test--configure))
+                  (let* ((session stored-session)
                          (collect (benedict-headless-run session "go")))
                     (pcase method
                       ('steer (benedict-session-steer session "steering"))
@@ -74,12 +85,12 @@
                     (should-not (benedict-session-stop-reason session))
                     (should-not (string-match-p "tool turn limit" (funcall collect)))
                     (should (= 0 (benedict-budget-tool-turn-count session)))))
-              (when workspace (benedict-workspace-close workspace))
+              (when stored-session (benedict-store-close-session stored-session))
               (benedict-headless-uninstall)
               (delete-directory root t))))))))
 
 (ert-deftest benedict-budget-resume-keeps-transcript-budget ()
-  "Closing and resuming a distro workspace does not replenish its budget."
+  "Closing and resuming a distro session does not replenish its budget."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (benedict-test-with-manual-defer
@@ -88,22 +99,22 @@
                (script (benedict-provider-fake-script
                         '(((:tool-call budget-test-tool nil)) ((:text "continued")))))
                (model (benedict-provider-fake-model script :id "budget-resume"))
-               workspace)
+               stored-session)
           (unwind-protect
               (progn
                 (benedict-deftool budget-test-tool :parameters nil :sync t
                   :handler (lambda (_) (benedict-tool-result :content "ok")))
-                (benedict-workspace-register-tool-profile 'budget-test (lambda () '(budget-test-tool)))
-                (setq workspace (benedict-distro-new-project-session
-                                 :directory root :model model :tool-profile 'budget-test))
-                (let* ((session (benedict-workspace-session workspace))
+
+                (setq stored-session (benedict-distro-new-session
+                                 :directory root :model model :configure #'benedict-budget-test--configure))
+                (let* ((session stored-session)
                        (id (benedict-session-id session)))
                   (benedict-session-submit session "go")
                   (benedict-test-drain)
                   (should (= 1 (length (benedict-provider-fake-requests script))))
-                  (benedict-workspace-close workspace)
-                  (setq workspace (benedict-distro-resume-project-session id))
-                  (setq session (benedict-workspace-session workspace))
+                  (benedict-store-close-session stored-session)
+                  (setq stored-session (benedict-distro-resume-session id :model model :configure #'benedict-budget-test--configure))
+                  (setq session stored-session)
                   (benedict-session-submit session nil)
                   (benedict-test-drain)
                   (should (= 1 (length (benedict-provider-fake-requests script))))
@@ -111,40 +122,96 @@
                   (benedict-session-submit session "continue")
                   (benedict-test-drain)
                   (should (= 2 (length (benedict-provider-fake-requests script))))))
-            (when workspace (benedict-workspace-close workspace))
+            (when stored-session (benedict-store-close-session stored-session))
             (delete-directory root t)))))))
 
 (ert-deftest benedict-budget-rejects-invalid-limits ()
-  "Invalid limits cannot create a store or alter a live workspace on resume."
+  "Invalid setup retires its writer; live reuse does not reconfigure a session."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-budget-invalid-" t))
              (model (benedict-provider-fake-model
                      (benedict-provider-fake-script nil) :id "budget-invalid"))
-             workspace)
+             stored-session)
         (unwind-protect
             (progn
-              (benedict-workspace-register-tool-profile 'budget-test (lambda () nil))
+
               (dolist (limit '(nil 0 -1 1.5 "2"))
                 (let ((benedict-budget-tool-turn-limit limit))
-                  (should-error (benedict-distro-new-project-session
-                                 :directory root :model model :tool-profile 'budget-test)
+                  (should-error (benedict-distro-new-session
+                                 :directory root :model model :configure #'benedict-budget-test--configure)
                                 :type 'benedict-error)
-                  (should-not (directory-files store-dir nil directory-files-no-dot-files-regexp))))
-              (setq workspace (benedict-distro-new-project-session
-                               :directory root :model model :tool-profile 'budget-test))
-              (let* ((session (benedict-workspace-session workspace))
+                  (should (= 0 (hash-table-count benedict-store--live)))))
+              (setq stored-session (benedict-distro-new-session
+                               :directory root :model model :configure #'benedict-budget-test--configure))
+              (let* ((session stored-session)
                      (id (benedict-session-id session))
                      (head (benedict-session-head session))
                      (files (directory-files-recursively store-dir ".")))
                 (dolist (limit '(nil 0 -1 1.5 "2"))
                   (let ((benedict-budget-tool-turn-limit limit))
-                    (should-error (benedict-distro-resume-project-session id)
-                                  :type 'benedict-error)
+                    (should (eq session (benedict-distro-resume-session
+                                         id :model model :configure #'benedict-budget-test--configure)))
                     (should (equal head (benedict-session-head session)))
                     (should (equal files (directory-files-recursively store-dir ".")))))
-                (should (eq workspace (benedict-distro-resume-project-session id)))))
-          (when workspace (benedict-workspace-close workspace))
+                (should (eq stored-session (benedict-distro-resume-session id :model model :configure #'benedict-budget-test--configure)))))
+          (when stored-session (benedict-store-close-session stored-session))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-budget-built-in-invalid-limits-preserve-store ()
+  "Built-in configurations reject invalid limits before new or resumed writes."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-budget-built-in-" t))
+             (model (benedict-test-model)) session)
+        (unwind-protect
+            (progn
+              (mapc #'benedict-tool-register benedict-budget-test--distro-tools)
+              (setq session (benedict-distro-new-session :directory root :model model))
+              (let ((id (benedict-session-id session)))
+                (benedict-store-close-session session)
+                (setq session nil)
+                (dolist (configure '(coding coding-with-eval))
+                  (let ((before (mapcar (lambda (file)
+                                          (cons file (with-temp-buffer
+                                                       (insert-file-contents-literally file)
+                                                       (buffer-string))))
+                                        (directory-files-recursively store-dir ".")))
+                        (benedict-budget-tool-turn-limit 0))
+                    (should-error (benedict-distro-new-session
+                                   :directory root :model model :configure configure)
+                                  :type 'benedict-error)
+                    (should-error (benedict-distro-resume-session
+                                   id :model model :configure configure)
+                                  :type 'benedict-error)
+                    (should (equal before
+                                   (mapcar (lambda (file)
+                                             (cons file (with-temp-buffer
+                                                          (insert-file-contents-literally file)
+                                                          (buffer-string))))
+                                           (directory-files-recursively store-dir "."))))))))
+          (when session (benedict-store-close-session session))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-budget-invalid-default-does-not-block-custom-configuration ()
+  "A configuration without budget works despite an invalid default limit."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-budget-custom-" t))
+             (model (benedict-test-model))
+             (benedict-budget-tool-turn-limit 0)
+             (configure (lambda (_session) nil))
+             session)
+        (unwind-protect
+            (progn
+              (setq session (benedict-distro-new-session
+                             :directory root :model model :configure configure))
+              (let ((id (benedict-session-id session)))
+                (benedict-store-close-session session)
+                (setq session (benedict-distro-resume-session
+                               id :model model :configure configure))
+                (should (benedict-store-for-session session))))
+          (when session (benedict-store-close-session session))
           (delete-directory root t))))))
 
 (ert-deftest benedict-budget-counts-turns-not-tool-calls ()
@@ -183,7 +250,7 @@
                           ((:tool-call budget-test-tool nil))
                           ((:text "unexpected")))))
                (model (benedict-provider-fake-model script :id "budget-retry"))
-               timers workspace)
+               timers stored-session)
           (cl-letf (((symbol-function 'run-at-time)
                      (lambda (_delay _repeat callback &rest _args)
                        (let ((timer (list callback))) (push timer timers) timer)))
@@ -192,10 +259,10 @@
                 (progn
                   (benedict-deftool budget-test-tool :parameters nil :sync t
                     :handler (lambda (_) (benedict-tool-result :content "ok")))
-                  (benedict-workspace-register-tool-profile 'budget-test (lambda () '(budget-test-tool)))
-                  (setq workspace (benedict-distro-new-project-session
-                                   :directory root :model model :tool-profile 'budget-test))
-                  (let ((session (benedict-workspace-session workspace)))
+
+                  (setq stored-session (benedict-distro-new-session
+                                   :directory root :model model :configure #'benedict-budget-test--configure))
+                  (let ((session stored-session))
                     (benedict-session-submit session "go")
                     (benedict-test-drain)
                     (should (benedict-retry-pending-p session))
@@ -205,7 +272,7 @@
                     (should (= 2 (benedict-budget-tool-turn-count session)))
                     (should (string-match-p "tool turn limit" (benedict-session-stop-reason session)))
                     (should-not (benedict-retry-pending-p session))))
-              (when workspace (benedict-workspace-close workspace))
+              (when stored-session (benedict-store-close-session stored-session))
               (delete-directory root t))))))))
 
 (ert-deftest benedict-budget-context-checks-final-prepared-request ()

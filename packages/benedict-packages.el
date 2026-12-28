@@ -122,7 +122,6 @@
                 (benedict-process "0.1.0") (benedict-recovery "0.1.0")
                 (benedict-retry "0.1.0") (benedict-project "0.1.0")
                 (benedict-store "0.1.0")
-                (benedict-workspace "0.1.0")
                 (benedict-ui "0.1.0") (benedict-headless "0.1.0"))))
   "Ordered manifest for the independently installable Benedict packages.")
 

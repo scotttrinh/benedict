@@ -48,8 +48,8 @@
                     benedict-chat-resume-project-session benedict-chat-repair-workspace
                     benedict-chat-attach-region benedict-chat-attach-buffer
                     benedict-chat-attach-diagnostics benedict-chat-list-skills
-                    benedict-chat-load-skill benedict-distro-new-project-session
-                    benedict-distro-resume-project-session))
+                    benedict-chat-load-skill benedict-distro-new-session
+                    benedict-distro-resume-session))
     (should-not (fboundp symbol)))
   (defun benedict-chat-new-project-session () (interactive) 'user-command)
   (should (eq (call-interactively #'benedict-chat-new-project-session) 'user-command))
@@ -186,25 +186,26 @@
     (should (equal (nth 1 (symbol-function (car pair))) (cdr pair))))
   (should-not (featurep 'benedict-chat))
   (should-not (featurep 'benedict-distro))
+  (should-not (locate-library "benedict-workspace"))
   (require 'benedict-fake)
   (let* ((model (benedict-provider-fake-model
                  (benedict-provider-fake-script '(((:text "autoload reply"))))
                  :id "autoload-model"))
          (id-file (expand-file-name "autoload-session-id" user-emacs-directory))
-         (workspace (if resume
-                        (benedict-chat-resume-project-session
-                         (with-temp-buffer (insert-file-contents id-file) (buffer-string)) :model model)
-                      (benedict-chat-new-project-session default-directory model)))
-         (session workspace))
+         (session (if resume
+                      (benedict-chat-resume-project-session
+                       (with-temp-buffer (insert-file-contents id-file) (buffer-string)) :model model)
+                    (benedict-chat-new-project-session default-directory model))))
     (should (featurep 'benedict-chat))
     (should (featurep 'benedict-distro))
+    (should-not (featurep 'benedict-workspace))
     (should-not (fboundp 'benedict-chat-repair-workspace))
     (should (buffer-live-p (benedict-chat-buffer-for-session session)))
     (if resume
         (should (equal (benedict-session-id session)
                        (with-temp-buffer (insert-file-contents id-file) (buffer-string))))
       (with-temp-file id-file (insert (benedict-session-id session))))
-    (benedict-store-close-session workspace)))
+    (benedict-store-close-session session)))
 
 (defun benedict-installed-artifacts--select-model ()
   "Load the separately installed fake provider and register a scripted model."
@@ -782,6 +783,12 @@
             (switch-to-buffer buffer)))
       (when-let ((visited (get-file-buffer target))) (kill-buffer visited)))))
 
+(defun benedict-installed-artifacts--budget-configure (session)
+  "Configure SESSION with the installed budget test tool."
+  (benedict-distro-coding session)
+  (setf (cl-struct-slot-value 'benedict-session 'tool-selection session)
+        '(installed-budget-tool)))
+
 (defun benedict-installed-artifacts-budget ()
   "Exercise the installed distro's budget through chat, then resume headlessly."
   (let* ((model (benedict-installed-artifacts--select-model))
@@ -795,11 +802,9 @@
     (setcar (cdr (memq :script (benedict-model-meta model))) script)
     (benedict-deftool installed-budget-tool :parameters nil :sync t
       :handler (lambda (_) (benedict-tool-result :content "ok")))
-    (benedict-workspace-register-tool-profile 'installed-budget
-                                              (lambda () '(installed-budget-tool)))
-    (setq workspace (benedict-distro-new-project-session
-                     :directory default-directory :model model :tool-profile 'installed-budget))
-    (let* ((session (benedict-workspace-session workspace))
+    (setq workspace (benedict-distro-new-session
+                     :directory default-directory :model model :configure #'benedict-installed-artifacts--budget-configure))
+    (let* ((session workspace)
            (id (benedict-session-id session))
            (buffer (benedict-chat-for-session session)))
       (with-current-buffer buffer (benedict-chat-send "go"))
@@ -816,9 +821,9 @@
         (should-not queue))
       (with-current-buffer buffer
         (should (string-match-p "tool turn limit.*submit new user input" header-line-format)))
-      (benedict-workspace-close workspace)
-      (setq workspace (benedict-distro-resume-project-session id))
-      (setq session (benedict-workspace-session workspace))
+      (benedict-store-close-session workspace)
+      (setq workspace (benedict-distro-resume-session id :model model :configure #'benedict-installed-artifacts--budget-configure))
+      (setq session workspace)
       (let ((collect (benedict-headless-run session nil)))
         (let ((steps 0))
           (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
@@ -830,14 +835,14 @@
         (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
         (should-not queue))
       (should (= 2 (length (benedict-provider-fake-requests script))))
-      (benedict-workspace-close workspace))
+      (benedict-store-close-session workspace))
     (let* ((benedict-budget-output-reserve 10)
            (blocked-script (benedict-provider-fake-script '(((:text "unexpected")))))
            (small (benedict-provider-fake-model blocked-script :id "installed-small"
                                                :context-window 100))
-           (blocked (benedict-distro-new-project-session
-                     :directory default-directory :model small :tool-profile 'installed-budget))
-           (session (benedict-workspace-session blocked))
+           (blocked (benedict-distro-new-session
+                     :directory default-directory :model small :configure #'benedict-installed-artifacts--budget-configure))
+           (session blocked)
            (buffer (benedict-chat-for-session session)))
       (with-current-buffer buffer (benedict-chat-send (make-string 500 ?x)))
       (let ((steps 0))
@@ -851,7 +856,7 @@
       (should (eq 'benedict-budget-context-exhausted
                   (car (benedict-session-last-error session))))
       (should-not (benedict-retry-pending-p session))
-      (benedict-workspace-close blocked))
+      (benedict-store-close-session blocked))
     (let* ((benedict-budget-output-reserve 10)
            (quiet-script (benedict-provider-fake-script
                           '(((:text "first reply") (:done :reason stop :usage (:input 12 :output 3)))
@@ -860,9 +865,9 @@
                             ((:text "fourth reply")))))
            (large (benedict-provider-fake-model quiet-script :id "installed-large"
                                                 :context-window 1000000))
-           (quiet (benedict-distro-new-project-session
-                   :directory default-directory :model large :tool-profile 'installed-budget))
-           (session (benedict-workspace-session quiet))
+           (quiet (benedict-distro-new-session
+                   :directory default-directory :model large :configure #'benedict-installed-artifacts--budget-configure))
+           (session quiet)
            (buffer (benedict-chat-for-session session)))
       (dolist (input '("first" "second"))
         (with-current-buffer buffer (benedict-chat-send input))
@@ -893,7 +898,7 @@
                               (benedict-session-path session))))
       (with-current-buffer buffer
         (should (string-match-p "warning:.*fresh session" (buffer-string))))
-      (benedict-workspace-close quiet))
+      (benedict-store-close-session quiet))
     (benedict-installed-artifacts--path 'benedict-budget)))
 
 (defun benedict-installed-artifacts--compact-setup (turns)
@@ -903,8 +908,6 @@
                                               :context-window 3300)))
     (benedict-deftool installed-compact-tool :parameters nil :sync t
       :handler (lambda (_) (benedict-tool-result :content "compact tool result")))
-    (benedict-workspace-register-tool-profile 'installed-compact
-                                              (lambda () '(installed-compact-tool)))
     (cons model script)))
 
 (defun benedict-installed-artifacts--branch-record (entries)
@@ -1154,7 +1157,7 @@
     (should (benedict-session-p workspace))
     (benedict-store-close-session workspace)
     (should (= (length (benedict-store-snapshot-tips (benedict-store-snapshot id))) 2))
-    (mapc #'benedict-installed-artifacts--path '(benedict-workspace benedict-store benedict-chat))))
+    (mapc #'benedict-installed-artifacts--path '(benedict-store benedict-chat))))
 
 (provide 'benedict-installed-artifacts)
 ;;; benedict-installed-artifacts.el ends here
