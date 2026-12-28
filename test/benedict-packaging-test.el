@@ -79,6 +79,9 @@
     (copy-file (expand-file-name "test/fixtures/benedict-installed-coding.el"
                                  benedict-test-root)
                (expand-file-name "benedict-installed-coding.el" root) t)
+    (copy-file (expand-file-name "test/fixtures/benedict-installed-g2.el"
+                                 benedict-test-root)
+               (expand-file-name "benedict-installed-g2.el" root) t)
     (let ((result (benedict-packaging-test--emacs "-l" fixture "--eval" (prin1-to-string form))))
       (benedict-packaging-test--should-succeed result)
       (dolist (line (split-string (cdr result) "\n" t))
@@ -193,6 +196,50 @@
              root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
           (funcall function root))
       (delete-directory root t))))
+
+(defun benedict-packaging-test--file-bytes (directory)
+  "Return DIRECTORY's sorted file names and literal contents."
+  (mapcar (lambda (file)
+            (cons (file-relative-name file directory)
+                  (with-temp-buffer
+                    (set-buffer-multibyte nil)
+                    (insert-file-contents-literally file)
+                    (buffer-string))))
+          (sort (directory-files-recursively directory ".") #'string<)))
+
+(ert-deftest benedict-packaging-installed-legacy-chat ()
+  "Resume both captured branches through the installed chat, including choices."
+  (benedict-test-with-clean-registries
+    (benedict-packaging-test--with-installed-distro
+     (lambda (root)
+       (let* ((source (benedict-test-fixture "legacy-workspace/legacy-workspace.pages"))
+              (before (benedict-packaging-test--file-bytes source)))
+         (dolist (branch '(alpha beta))
+           (let* ((store (expand-file-name (symbol-name branch) root))
+                  (copy (expand-file-name "legacy-workspace.pages" store)))
+             (make-directory store t)
+             (set-file-modes store #o700)
+             (copy-directory source copy)
+             (set-file-modes copy #o700)
+             (dolist (file (directory-files-recursively copy "."))
+               (set-file-modes file #o600))
+             (benedict-packaging-test--installed-child
+              root `(benedict-installed-g2-legacy ,store ',branch nil))
+             (benedict-packaging-test--installed-child
+              root `(benedict-installed-g2-legacy ,store ',branch t))
+             (dolist (entry before)
+               (should (equal (cdr entry)
+                              (cdr (assoc (car entry)
+                                          (benedict-packaging-test--file-bytes copy))))))))
+         (should (equal before (benedict-packaging-test--file-bytes source))))))))
+
+(ert-deftest benedict-packaging-installed-selected-directory-and-local-function ()
+  "An interactively selected directory and a local function survive installed restart."
+  (benedict-test-with-clean-registries
+    (benedict-packaging-test--with-installed-distro
+     (lambda (root)
+       (benedict-packaging-test--installed-child root '(benedict-installed-g2-directory nil))
+       (benedict-packaging-test--installed-child root '(benedict-installed-g2-directory t))))))
 
 (ert-deftest benedict-packaging-installed-chat-autoloads-new-and-resume ()
   "Package-owned autoloads start and resume a chat in separate clean images."

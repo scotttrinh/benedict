@@ -619,12 +619,43 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   used as a marker. Multiple copies are ambiguous and filter-owned, so they remain
   unchanged and may contain the old model. Serialized tests cover these cases and
   a generator returning nil. The focused prompt, session, safety, budget, models
-  and packaging suites passed 89/89; lint passed. The full suite was not rerun.
+  and packaging suites passed 89/89; lint passed. G1 was published at `63d52c9`;
+  the full offline suite passed 974/974 and lint passed.
 - Run the old page fixture through installed chat. Verify tip-specific roots,
   missing-root handling, no replay, fresh configuration, live reuse and the first
   streamed reply. Start in one directory, choose another and compare chat,
   tool and model context. Repeat after restart. Verify a local named function
   can customize the experience without patching packages.
+  **G2 evidence:** The installed packaging harness copies the B1 pages into
+  private stores and selects each tip through chat. Both fictional missing roots
+  appear in the choice prompt; continuation and root cancellation preserve bytes
+  and do not prompt for a model. Alpha relocates, beta detaches, and both resume
+  again in fresh Emacs processes. The tests check the selected history, current
+  fake model and coding tools rather than the unavailable profile or old prompt,
+  no provider, tool or process dispatch on resume, live session and buffer reuse,
+  and the first incremental and completed reply. Original page records and the
+  source fixture remain byte-identical. The captured pages contain no historical
+  tool call; the existing installed coding workflow separately exercises interrupted
+  calls and no replay after restart. An interactive start from one directory
+  selects another; chat directory, approved local tool's actual working directory,
+  file result and model prompt agree before and after restart. A locally defined
+  named function restricts tools and replaces the prompt in new and resumed chats
+  without package edits. The focused offline packaging suite passed 17/17 and lint
+  passed on Nix Emacs 31.1. Initial failures were test-harness binding, setter and
+  duplicate-prompt mistakes, not reproduced production regressions; no production
+  change was needed. The full suite was not rerun for G2; 29.1 and live checks remain
+  unverified.
+  **G2 round-one follow-up:** Restart checks previously reused tool-call IDs and
+  reply text, allowing historical results or rendering to satisfy them. Expecting
+  a restart-specific ID first failed with `Missing tool result g2-directory-restart`;
+  expecting distinct resumed directory and local-configuration replies then failed
+  separately while their scripts still emitted the old text. The scripts now use
+  distinct IDs and replies on restart, and tests assert those IDs and replies are
+  absent before sending, then check the new results, rendered replies and final
+  transcript entries. The legacy streaming helper already searches after a distinct
+  user prompt for each run. The focused offline packaging suite passed 17/17 and
+  lint passed on Nix Emacs 31.1; no production code changed. The full suite and
+  Emacs 29.1 were not run, and live checks remain unverified.
 - **Exit:** Full offline tests and lint pass. Reconcile affected SPEC-001/002
   passages and PLAN-002 status against evidence. Record Emacs version coverage;
   do not infer 29.1 compatibility from 31.1. Keep paid `nix run .#live` checks
