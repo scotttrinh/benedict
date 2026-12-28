@@ -11,6 +11,22 @@
                 session (benedict-entry-create :role role :content content :meta meta))))
     (benedict-store-append (benedict-store-for-session session) entry)))
 
+(ert-deftest benedict-compact-project-history-propagates-validation-errors ()
+  "Project and skills do not replace failed compact validation with raw history."
+  (benedict-test-with-clean-registries
+    (let ((root (make-temp-file "benedict-project-validation-" t)))
+      (unwind-protect
+          (let ((session (benedict-session-create)))
+            (benedict-session-put session :benedict-project-root root)
+            (write-region "rules" nil (expand-file-name "AGENTS.md" root) nil 'silent)
+            (cl-letf (((symbol-function 'benedict-compact-context-history)
+                       (lambda (_session) (signal 'benedict-store-error '("invalid history")))))
+              (should-error (benedict-project-refresh-instructions session root)
+                            :type 'benedict-store-error)
+              (should-error (benedict-skills--selected-from-history session)
+                            :type 'benedict-store-error)))
+        (delete-directory root t)))))
+
 (ert-deftest benedict-compact-distro-request-and-resume ()
   "A published summary reconstructs provider context before budget and after resume."
   (benedict-test-with-clean-registries

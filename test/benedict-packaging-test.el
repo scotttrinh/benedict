@@ -108,6 +108,19 @@
            root `(benedict-installed-artifacts-store ',artifacts)))
       (delete-directory root t))))
 
+(ert-deftest benedict-packaging-project-installs-with-kernel-alone ()
+  "Project instructions and skills work without compact or store installed."
+  (let ((root (make-temp-file "benedict-installed-project-" t)))
+    (unwind-protect
+        (let ((artifacts
+               (mapcar (lambda (name)
+                         (benedict-package-build (benedict-packaging-test--spec name)
+                                                 (expand-file-name "tarballs" root)))
+                       '(benedict benedict-project))))
+          (benedict-packaging-test--installed-child
+           root `(benedict-installed-artifacts-project ',artifacts)))
+      (delete-directory root t))))
+
 (defun benedict-packaging-test--with-installed-distro (function)
   "Install artifacts in a disposable root and call FUNCTION with that root."
   (let* ((root (make-temp-file "benedict-installed-distro-" t))

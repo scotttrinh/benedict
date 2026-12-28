@@ -3,7 +3,8 @@
 **Status:** Phase A verified at `28dfcdb`; B1 fixture verified at `f766aae`.
 B2 was verified at `1839331` with 849/849 offline tests and lint passing.
 C1 was verified at `444e986` with 859/859 offline tests and lint passing.
-C2 runtime binding has focused verification; the remaining C work and phases D–G remain open.
+C2 was verified at `b1f4fcc` with 881/881 offline tests and lint passing.
+C3 packaging has focused verification; phases D–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -131,11 +132,20 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   The expanded focused suites passed 287/287 and lint passed. A subsequent test
   exposed NEXT returning t inside wrappers; NEXT now returns the actual inner
   value, including nil. The affected suites passed 195/195 and lint passed.
-  The full C2 offline suite remains for integration; Nix exercises Emacs 31.1, not
-  29.1. Root-specific
-  extension policies must be configured for the selected root; binding does not
-  update them. The preexisting project → compact → store package dependency remains for
-  the packaging slice.
+  At `b1f4fcc` the full offline suite passed 881/881 and lint passed; Nix
+  exercises Emacs 31.1, not 29.1. Root-specific extension policies must be
+  configured for the selected root; binding does not update them.
+- **C3 evidence:** A clean package.el installation of only kernel and project
+  first failed because `benedict-compact` was unavailable. The project artifact
+  now contains both project and skills libraries, depends only on kernel, and
+  falls back to ordinary session context when compact is absent. With compact
+  available, both libraries use its validated context history and propagate
+  validation errors. The installed test covers nested instructions, mutation
+  reconsideration, project/user precedence, skill loading and contained resources
+  without a writer, compact or store; the full-distro installed cases remain.
+  The packaging suite passed 10/10, the association, project context, skills and
+  compact suites passed 64/64, and lint passed. Full-suite integration remains for
+  the parent run; these checks use Emacs 31.1, not the 29.1 floor.
 
 ## D. Current model and quiet budgets — SPEC-003 §§2, 5
 

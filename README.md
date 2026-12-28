@@ -44,7 +44,7 @@ package is included; the distro does not load a provider for you.
                   benedict-introspect benedict-retry benedict-store
                   benedict-compact benedict-budget benedict-artifacts
                   benedict-process benedict-project benedict-files
-                  benedict-workspace benedict-models benedict-skills
+                  benedict-workspace benedict-models
                   benedict-headless benedict-ui benedict-distro))
     (package-install-file
      (expand-file-name (format "%s-0.1.0.tar" name) dist))))
@@ -55,6 +55,12 @@ for the gateway. Install just `benedict-0.1.0.tar` if you only need the kernel;
 it does not reserve chat or distro command names. The UI and distro packages
 provide their own generated autoloads when activated by `package.el`. The
 [extension guide](docs/extending-benedict.org) describes the public APIs.
+
+For projects without persistence, install only `benedict` and `benedict-project`.
+The project artifact contains both the `benedict-project` and `benedict-skills`
+libraries; there is no separate skills artifact. Instructions and skills work
+without a store or writer. When compaction is installed, project context uses its
+validated history reconstruction.
 
 Markdown highlighting is optional. Nix supplies the `markdown` and
 `markdown-inline` tree-sitter grammars. Outside Nix, install both explicitly

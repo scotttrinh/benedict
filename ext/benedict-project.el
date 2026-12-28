@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-compact "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -20,7 +20,8 @@
 (require 'benedict-message)
 (require 'benedict-session)
 (require 'benedict-core)
-(require 'benedict-compact)
+
+(declare-function benedict-compact-context-history "benedict-compact" (session))
 
 (define-error 'benedict-project-error "Benedict project error" 'benedict-error)
 (define-error 'benedict-project-context-too-large
@@ -266,6 +267,16 @@ descendant, so later entries have more specific precedence.  Signal
   "Return ENTRY's project instruction origin metadata, or nil."
   (benedict-entry-meta-get entry :benedict-project-instruction))
 
+(defun benedict-project--context-history (session)
+  "Return SESSION's applicable context history in chronological order.
+Use validated compaction history when the optional compact library is available;
+otherwise use context entries on the ordinary session path.  Signal
+`benedict-store-error' for invalid stored history rather than falling back to
+unvalidated history."
+  (if (require 'benedict-compact nil t)
+      (benedict-compact-context-history session)
+    (seq-filter #'benedict-entry-context-p (benedict-session-path session))))
+
 (defun benedict-project--matching-note (session record)
   "Return SESSION's newest durable note matching instruction RECORD."
   (seq-find
@@ -274,7 +285,7 @@ descendant, so later entries have more specific precedence.  Signal
        (and origin
             (equal (plist-get origin :path) (plist-get record :path))
             (equal (plist-get origin :identity) (plist-get record :identity)))))
-   (reverse (benedict-compact-context-history session))))
+   (reverse (benedict-project--context-history session))))
 
 (defun benedict-project-refresh-instructions (session &optional path)
   "Refresh SESSION's instructions for PATH and return applicable records.
