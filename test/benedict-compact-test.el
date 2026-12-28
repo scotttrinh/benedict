@@ -158,8 +158,7 @@
                   (dolist (prompt '("now" "resumed"))
                     (when (equal prompt "resumed")
                       (benedict-workspace-close workspace)
-                      (should (member id (mapcar #'benedict-workspace-summary-session-id
-                                                 (benedict-workspace-list root))))
+                      (should (member id (benedict-chat--conversation-ids root)))
                       (setq workspace (benedict-distro-resume-project-session id)
                             session (benedict-workspace-session workspace)))
                     (benedict-session-submit session prompt)

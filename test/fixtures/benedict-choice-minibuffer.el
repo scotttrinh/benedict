@@ -104,11 +104,46 @@
           (dolist (buffer buffers) (when (buffer-live-p buffer) (kill-buffer buffer)))
           (delete-directory root t))))))
 
+(defun benedict-choice-minibuffer--completion-order ()
+  "Check the actual completion display keeps the supplied recency order."
+  (let (failure selected)
+    (cl-letf (((symbol-function 'benedict-chat--conversation-ids)
+               (lambda (&rest _) '("middle" "branch")))
+              ((symbol-function 'benedict-distro-resume-project-session)
+               (lambda (id &rest _) (setq selected id) nil)))
+      (let ((minibuffer-setup-hook
+             (cons (lambda ()
+                     (local-set-key
+                      (kbd "<f12>")
+                      (lambda ()
+                        (interactive)
+                        (condition-case err
+                            (progn
+                              (minibuffer-completion-help)
+                              (let ((text (with-current-buffer "*Completions*"
+                                            (buffer-string))))
+                                (unless (and (string-match-p "middle" text)
+                                             (string-match-p "branch" text)
+                                             (< (string-match "middle" text)
+                                                (string-match "branch" text)))
+                                  (error "Wrong displayed completion order: %s" text))))
+                          (error (setq failure err)))
+                        (insert "middle")
+                        (exit-minibuffer)))
+                     (setq unread-command-events
+                           (append (listify-key-sequence (kbd "<f12>"))
+                                   unread-command-events)))
+                   minibuffer-setup-hook)))
+        (call-interactively #'benedict-chat-resume-project-session)))
+    (when failure (signal (car failure) (cdr failure)))
+    (unless (equal selected "middle") (error "Wrong selected ID: %S" selected))))
+
 (defun benedict-choice-minibuffer-run ()
   "Run the terminal probe and write its outcome for the parent ERT process."
   (let (failure)
     (condition-case err
-        (benedict-choice-minibuffer--exercise)
+        (progn (benedict-choice-minibuffer--completion-order)
+               (benedict-choice-minibuffer--exercise))
       ((error quit) (setq failure err)))
     (with-temp-file (getenv "BENEDICT_CHOICE_RESULT")
       (prin1 (or failure 'passed) (current-buffer)))

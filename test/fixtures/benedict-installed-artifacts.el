@@ -72,6 +72,11 @@
         (progn
           (benedict-session-note session "stored")
           (benedict-store-close-session session)
+          (should (equal (mapcar (lambda (snapshot)
+                                   (benedict-store-tip-session-id
+                                    (car (benedict-store-snapshot-tips snapshot))))
+                                 (benedict-store-list directory))
+                         (list id)))
           (let ((resumed (benedict-store-resume-session id :directory directory
                                                          :system-prompt "second")))
             (should (equal (benedict-session-system-prompt resumed) "second"))
@@ -1118,12 +1123,16 @@
          (before (directory-files page-dir nil "\\`[^.]"))
          (answers (list id "Cancel")) workspace)
     (should (= (length tips) 2))
-    (should (= (length (benedict-workspace-summary-tips
-                        (car (benedict-workspace-list default-directory)))) 2))
+    (should (member id (benedict-chat--conversation-ids default-directory)))
     (cl-letf (((symbol-function 'display-buffer) (lambda (&rest _) nil))
               ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer))
               ((symbol-function 'completing-read)
-               (lambda (_prompt collection &rest _)
+               (lambda (prompt collection predicate require-match &rest _)
+                 (when (string-prefix-p "Resume session:" prompt)
+                   (should require-match)
+                   (should (member id (all-completions "" collection predicate)))
+                   (should (test-completion id collection predicate))
+                   (should-not (test-completion "not-a-session" collection predicate)))
                  (let ((answer (pop answers)))
                    (if (eq answer 'tip) (caar collection) answer)))))
       (should-not (call-interactively #'benedict-chat-resume-project-session))

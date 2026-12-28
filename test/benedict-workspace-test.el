@@ -55,8 +55,7 @@
                                    "continued"))
                     (should (= (length attached-roots) 2))
                     (benedict-test-close-workspace-store resumed)
-                    (should (equal (mapcar #'benedict-workspace-summary-session-id
-                                           (benedict-workspace-list root))
+                    (should (equal (benedict-chat--conversation-ids root)
                                    (list id)))))))
           (delete-directory root t))))))
 
@@ -338,17 +337,19 @@
                                (benedict-workspace-session resumed))))))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-list-skips-malformed-configuration ()
-  "Session browsing excludes workspace notes that fail version validation."
-  (benedict-test-with-store-dir store-dir
-    (let* ((store (benedict-store-open "malformed-workspace"))
-           (session (benedict-session-create :transcript (benedict-store-transcript store))))
-      (benedict-store-install)
-      (benedict-store-attach session store)
-      (benedict-session-note session "bad"
-                             '(:benedict-workspace (:version 1 :root relative)))
-      (benedict-store-close store)
-      (should-not (benedict-workspace-list)))))
+(ert-deftest benedict-chat-discovery-ignores-malformed-root ()
+  "Malformed legacy root metadata does not match a project."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((store (benedict-store-open "malformed-workspace"))
+             (session (benedict-session-create :transcript (benedict-store-transcript store))))
+        (benedict-store-install)
+        (benedict-store-attach session store)
+        (benedict-session-note session "bad"
+                               '(:benedict-workspace (:version 1 :root relative)))
+        (benedict-store-close store)
+        (should-not (benedict-chat--conversation-ids store-dir))
+        (should (equal (benedict-chat--conversation-ids) '("malformed-workspace")))))))
 
 (ert-deftest benedict-workspace-collects-root-and-extension-issues-together ()
   "Compound recovery exposes every choice before invoking any assembler."

@@ -80,6 +80,12 @@ or =benedict-compact-history-path= on an attached stored session.  Pass that
 selected source history to both lookup and the optional HISTORY argument of
 =benedict-project-bind=; raw summary paths omit replaced events.  The caller is
 responsible for selecting the desired branch and validating stored history.
+For read-only discovery, =benedict-store-list= returns validated page snapshots
+without interpreting project or agent configuration.  Each tip identifies its
+conversation; load a selected tip and inspect its validated source history for
+project association.  Chat offers one ID per conversation, project matches first
+(or all conversations when none match), ordered by newest matching tip.  This
+ordering never selects a continuation, and inspection does not attach a writer.
 The existing workspace launch uses the same project runtime binding without
 writing a new association event; its recovery and publication guards remain in
 place until its later migration.

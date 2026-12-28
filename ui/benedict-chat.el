@@ -70,6 +70,7 @@
 (require 'benedict-retry)
 (require 'benedict-models)
 (require 'benedict-project)
+(require 'benedict-store)
 (require 'benedict-skills)
 (require 'benedict-workspace)
 (require 'benedict-approvals)
@@ -1043,13 +1044,38 @@ WINDOW is the view scrolled by `scroll-other-window' in the minibuffer."
       (when (buffer-live-p overview) (kill-buffer overview)))
     selected))
 
+(defun benedict-chat--conversation-ids (&optional root directory)
+  "Return conversation IDs in DIRECTORY by newest matching tip for ROOT.
+A nil ROOT includes all histories.  Recency never selects a continuation."
+  (let ((wanted (and root (file-name-as-directory (expand-file-name root)))) rows)
+    (dolist (snapshot (benedict-store-list directory))
+      (let (matches)
+        (dolist (tip (benedict-store-snapshot-tips snapshot))
+          (condition-case nil
+              (let* ((transcript (benedict-store-load
+                                  (benedict-store-tip-session-id tip)
+                                  :directory directory :tip tip))
+                     (history (benedict-store-transcript-history transcript))
+                     (project-root (and wanted (benedict-project-history-root history))))
+                (when (or (null wanted)
+                          (and project-root
+                               (equal wanted (file-name-as-directory
+                                              (expand-file-name project-root)))))
+                  (push (cons (benedict-store-tip-session-id tip)
+                              (benedict-store-tip-time tip)) matches)))
+            (error nil)))
+        (when matches
+          (push (car (sort matches (lambda (a b) (time-less-p (cdr b) (cdr a)))))
+                rows))))
+    (mapcar #'car (sort rows (lambda (a b) (time-less-p (cdr b) (cdr a)))))))
+
 ;;;###autoload
 (defun benedict-chat-resume-project-session (session-id)
   "Resume and display stored SESSION-ID without replaying side effects.
 
-Interactively, offer sessions for the current project by recency.  If no
-current project sessions exist, offer every stored workspace.  A single clean
-tip resumes without a continuation prompt; otherwise offer read-only inspection,
+Interactively, offer conversations with a tip in the current project, ordered
+by the newest matching tip.  If none match, offer all stored conversations.
+A single clean tip resumes without a continuation prompt; otherwise offer read-only inspection,
 comparison, overview, refresh, explicit continuation, and cancel, returning nil
 on cancel.  Use \\[scroll-other-window] in the minibuffer to scroll the current
 view.  Return the reconstructed or live workspace.  A noninteractive ambiguous
@@ -1057,11 +1083,17 @@ resume signals `benedict-workspace-choice-required' with the tips as condition
 data."
   (interactive
    (let* ((root (ignore-errors (benedict-project-root default-directory)))
-          (summaries (or (and root (benedict-workspace-list root))
-                         (benedict-workspace-list)))
-          (ids (mapcar #'benedict-workspace-summary-session-id summaries)))
+          (ids (or (and root (benedict-chat--conversation-ids root))
+                   (benedict-chat--conversation-ids))))
      (unless ids (user-error "No stored Benedict project sessions"))
-     (list (completing-read "Resume session: " ids nil t nil nil (car ids)))))
+     (list (completing-read
+            "Resume session: "
+            (lambda (string predicate action)
+              (if (eq action 'metadata)
+                  '(metadata (display-sort-function . identity)
+                             (cycle-sort-function . identity))
+                (complete-with-action action ids string predicate)))
+            nil t nil nil (car ids)))))
   (let* ((interactivep (called-interactively-p 'any))
          (workspace
           (condition-case condition

@@ -29,7 +29,7 @@
             (same (benedict-store-page-only-test--flat directory "same")))
         (should-error (benedict-store-load "orphan" :directory directory)
                       :type 'benedict-store-error)
-        (should-not (benedict-workspace-list nil directory))
+        (should-not (benedict-store-list directory))
         (let* ((store (benedict-store-open "same" :directory directory))
                (session (benedict-session-create
                          :transcript (benedict-store-transcript store) :store store))
@@ -52,8 +52,11 @@
                   (should (equal (benedict-transcript-head loaded)
                                  (benedict-transcript-head (benedict-store-transcript next))))
                   (benedict-store-close next))
-                (let ((summaries (benedict-workspace-list nil directory)))
-                  (should (equal (mapcar #'benedict-workspace-summary-session-id summaries)
+                (let ((summaries (benedict-store-list directory)))
+                  (should (equal (mapcar (lambda (snapshot)
+                                   (benedict-store-tip-session-id
+                                    (car (benedict-store-snapshot-tips snapshot))))
+                                 summaries)
                                  '("same")))))
             (benedict-store-uninstall)))
         (dolist (item `(("orphan" . ,orphan) ("same" . ,same)))

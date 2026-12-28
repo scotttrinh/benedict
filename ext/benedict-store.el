@@ -703,6 +703,21 @@ ancestry, with a seal marking its preceding position.  Signal
     (benedict-store-snapshot--create
      :tips (benedict-store--page-tips directory session-id page-dir))))
 
+(defun benedict-store-list (&optional directory)
+  "Return validated conversation snapshots in DIRECTORY without writing.
+DIRECTORY defaults to the store directory.  Only page histories are considered;
+invalid or damaged conversations are skipped independently.  Snapshot tips
+identify their conversation.  The order has no continuation-selection meaning.
+Signal `file-error' if DIRECTORY itself cannot be listed."
+  (let ((directory (or directory (benedict-store--directory))) snapshots)
+    (when (file-directory-p directory)
+      (dolist (file (directory-files directory t "\\.pages\\'" t))
+        (condition-case nil
+            (push (benedict-store-snapshot (file-name-base file) :directory directory)
+                  snapshots)
+          (error nil))))
+    snapshots))
+
 (defun benedict-store-transcript-history (transcript &optional head)
   "Return uncompacted source history in validated TRANSCRIPT at HEAD.
 Summary entries are omitted; their replaced ranges and suffixes are visited

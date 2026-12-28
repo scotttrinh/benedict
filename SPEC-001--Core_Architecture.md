@@ -1956,8 +1956,10 @@ markers, processes, windows, overlays, and hash tables are invalid and never
 reach an assembler.  Strings carrying text properties are likewise rejected;
 their visible text cannot conceal image-local property values in the log.
 
-`benedict-workspace-list` groups tips by conversation, filters by recorded
-project root per tip and sorts by recency for display only. Resume keeps
+`benedict-store-list` discovers validated page snapshots without interpreting
+project or executable configuration.  Chat filters each tip using validated
+source history and project association, and sorts conversations by newest
+matching tip for display only.  Recency never selects a continuation. Resume keeps
 the transcript browsable when a recorded root, model, tool profile, or extension
 is unavailable and returns structured issues whose actions include choosing a
 replacement or browsing history.  Such a session cannot submit until its

@@ -7,8 +7,9 @@ C2 was verified at `b1f4fcc` with 881/881 offline tests and lint passing.
 C3 was verified at `16f96a4` with 883/883 offline tests, lint and GitHub
 verification passing. D1 was verified at `452dbd9` with 891/891 offline tests,
 lint and GitHub verification passing. D2 was verified at `bf6628a` with 894/894 offline tests,
-lint and GitHub verification passing. E1 has focused verification; E2–E4 and
-phases F–G remain open.
+lint and GitHub verification passing. E1 was verified at `18ae9cf` with 914/914
+offline tests, lint and GitHub verification passing. E2 has focused verification;
+E3–E4 and phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -216,7 +217,7 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   recovery and workspace choice suites passed 112/112; lint passed. The parent
   runs the full suite. These use Emacs 31.1, not the 29.1 floor. Constructors require an
   already resolved model to avoid a provider catalog fetch during construction.
-  E2 moves the picker; E3 migrates chat and other callers; E4 removes workspace.
+  E2 moves discovery; E3 migrates chat launch and other callers; E4 removes workspace.
   Until then, workspace and store live registries remain separate: do not open a
   conversation through both paths in one image. Environment prompt work is G.
 - **E1 review follow-up:** Persisted fake-provider regressions first reproduced
@@ -237,6 +238,25 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   Setup failure retires the writer, while successful setup removes the guard and
   retains user hooks. Focused distro, store, kernel and retry suites passed
   137/137; lint passed.
+- **E2 evidence:** A public discovery regression first failed with
+  `void-function benedict-store-list`. Store discovery now returns validated page
+  snapshots without project or executable configuration semantics; chat reads
+  validated source history per tip and filters by project association. Focused
+  discovery, page-only, legacy fixture, workspace, choice and compaction suites
+  passed 51/51. Packaging passed
+  12/12, including installed store-only discovery and installed chat; lint passed.
+  Cases cover inert legacy configuration, damaged histories, detached and
+  compacted associations, matching-tip recency, project-first completion,
+  fallback, ambiguity, cancellation and byte-identical legacy pages. The existing
+  workspace launcher is unchanged; a conversation newly discoverable here may
+  still need the E3 launch migration before it can be resumed under current
+  configuration. Nix exercises Emacs 31.1, not the 29.1 floor.
+- **E2 picker follow-up:** A real `-Q` terminal minibuffer first showed
+  `branch` before `middle` despite the recency-ordered input. Completion now
+  supplies identity display and cycling sort metadata while retaining required
+  matching and predicate validation. The discovery and chooser suites passed
+  12/12, including the real completion display and existing scroll probe; the
+  installed packaging suite passed 12/12, and lint passed.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,
