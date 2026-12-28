@@ -933,8 +933,9 @@ COMPETING means another maximal tip is present."
                                    (lambda (entry) (memq (benedict-entry-role entry)
                                                          '(user assistant)))
                                    (benedict-session-path session)))))
-         (calls (benedict-recovery-unknown-tool-calls session))
-         (operations (benedict-recovery-unknown-operations session)))
+         (history (benedict-store-transcript-history transcript))
+         (calls (benedict-recovery-unknown-tool-calls session history))
+         (operations (benedict-recovery-unknown-operations session history)))
     (format "Page: %s  Head: %s\nTime: %s\nLast message: %s\nReason: %s%s%s\n"
             (car (benedict-store-tip-cursor tip)) (or (benedict-store-tip-head tip) "(empty)")
             (format-time-string "%Y-%m-%d %H:%M:%S %Z" (benedict-store-tip-time tip))

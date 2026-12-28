@@ -239,7 +239,7 @@
                              (benedict-session-head session) ids nil nil
                              (benedict-entry-create :role 'note :content "summary"))))
                 (let* ((loaded (benedict-store-load "project-compact" :directory directory))
-                       (history (benedict-compact-transcript-history loaded)))
+                       (history (benedict-store-transcript-history loaded)))
                   (should (equal root (benedict-project-history-root history)))
                   (should-not (benedict-project-history-root (benedict-transcript-path loaded)))
                   (let ((head (benedict-session-head session)))
@@ -254,7 +254,7 @@
                    (list (benedict-entry-id first) (benedict-entry-id detach)) nil nil
                    (benedict-entry-create :role 'note :content "second summary")))
                 (let* ((loaded (benedict-store-load "project-compact" :directory directory))
-                       (history (benedict-compact-transcript-history loaded))
+                       (history (benedict-store-transcript-history loaded))
                        (inspection (benedict-session-create :transcript loaded)))
                   (should-not (benedict-project-history-root history))
                   (should (= 3 (length history)))

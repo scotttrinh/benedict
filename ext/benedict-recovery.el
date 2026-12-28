@@ -25,8 +25,11 @@
 (require 'benedict-session)
 (require 'benedict-core)
 
-(defun benedict-recovery-unknown-tool-calls (session)
+(defun benedict-recovery-unknown-tool-calls (session &optional history)
   "Return reports for unanswered tools on SESSION's active path.
+HISTORY, if non-nil, is the selected chronological source history validated by
+the caller; supply it when compaction hides entries.  Never interpret summary
+metadata from an unvalidated transcript.
 
 Each result is a plist with `:entry-id', `:id', `:name', `:arguments',
 `:status' equal to `unknown', and a human-readable `:reason'.  Unknown means
@@ -35,7 +38,7 @@ effects.  Current results explicitly identify their assistant entry; older
 results match the latest preceding call with the same id and name.  This
 function is read-only and never retries an operation."
   (let ((pending nil))
-    (dolist (entry (benedict-session-path session))
+    (dolist (entry (or history (benedict-session-path session)))
       (dolist (block (benedict-entry-content entry))
         (pcase (benedict-block-type block)
           ('tool-call
@@ -87,13 +90,15 @@ Mutates SESSION by appending an inert note.  Propagate persistence errors."
       (funcall verify session entry)
       entry)))
 
-(defun benedict-recovery-unknown-operations (session)
+(defun benedict-recovery-unknown-operations (session &optional history)
   "Return unresolved approval and process identities on SESSION's active path.
-Each plist contains `:kind', `:id', `:status' equal to `unknown', and a
+HISTORY, if non-nil, is selected chronological source history validated by the
+caller; supply it when compaction hides entries.  Do not interpret unvalidated
+summary metadata.  Each plist contains `:kind', `:id', `:status' equal to `unknown', and a
 `:reason'.  A pending record without a later terminal record is uncertain;
 this function is read-only and never restores grants or restarts processes."
   (let (pending)
-    (dolist (entry (benedict-session-path session))
+    (dolist (entry (or history (benedict-session-path session)))
       (let* ((event (plist-get (benedict-entry-meta entry) :benedict-operation))
              (kind (plist-get event :kind))
              (id (plist-get event :id))

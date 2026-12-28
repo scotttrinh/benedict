@@ -184,7 +184,7 @@ Signal `benedict-workspace-error' when an argument is invalid."
 TRANSCRIPT must have been validated by the store.  Summary source history is
 visited before the summary so compacting a configuration does not lose it."
   (let (configuration)
-    (dolist (entry (benedict-compact-transcript-history transcript head))
+    (dolist (entry (benedict-store-transcript-history transcript head))
       (when-let* ((config (benedict-entry-meta-get entry :benedict-workspace)))
         (setq configuration config)))
     (copy-tree configuration)))
@@ -194,7 +194,7 @@ visited before the summary so compacting a configuration does not lose it."
 A later workspace configuration supersedes an earlier switch.  Compacted source
 history is included.  Malformed switch metadata is ignored."
   (let (model)
-    (dolist (entry (benedict-compact-transcript-history transcript))
+    (dolist (entry (benedict-store-transcript-history transcript))
       (when-let* ((config (benedict-entry-meta-get entry :benedict-workspace))
                   ((proper-list-p config)))
         (setq model (plist-get config :model)))
@@ -525,9 +525,10 @@ configuration exists, and propagate store conditions for invalid histories."
                                (let* ((history (benedict-store-load
                                                 session-id :directory directory
                                                 :tip (car tips)))
-                                      (session (benedict-session-create :transcript history)))
-                                 (and (null (benedict-recovery-unknown-tool-calls session))
-                                      (null (benedict-recovery-unknown-operations session)))))
+                                      (session (benedict-session-create :transcript history))
+                                      (source (benedict-store-transcript-history history)))
+                                 (and (null (benedict-recovery-unknown-tool-calls session source))
+                                      (null (benedict-recovery-unknown-operations session source)))))
                           (car tips)
                         (signal 'benedict-workspace-choice-required (list tips)))))
              (transcript (benedict-store-load session-id :directory directory :tip tip))
@@ -562,8 +563,9 @@ configuration exists, and propagate store conditions for invalid histories."
                 (let ((assembly (benedict-workspace--assemble-extensions session config issues)))
                   (setq issues (plist-get assembly :issues)
                         attached (plist-get assembly :attached))))
-              (let ((unknown (benedict-recovery-unknown-tool-calls session))
-                    (operations (benedict-recovery-unknown-operations session)))
+              (let* ((source (benedict-store-transcript-history transcript))
+                     (unknown (benedict-recovery-unknown-tool-calls session source))
+                     (operations (benedict-recovery-unknown-operations session source)))
                 (setq issues (nreverse issues))
                 (benedict-workspace--attach-runtime session root issues unknown)
                 (benedict-session-put session :benedict-unknown-operations operations)

@@ -47,8 +47,11 @@ workspace root when no project event exists.  A missing root is returned as
 recorded; inspecting it does not replay the old profile or other configuration.
 
 =benedict-project-bind= associates a session with an existing directory, resolved
-through =project.el= (or the directory itself outside a project).  It captures
-the root in the session, installs directory binding around request preparation
+through =project.el= (or the directory itself outside a project).  To preserve
+an already resolved absolute root without rediscovery, pass non-nil as its fourth
+argument; it must still exist.  Use this for a saved association so a newly
+appearing parent project cannot silently widen it.  Binding captures the root in
+the session, installs directory binding around request preparation
 and tool dispatch, and appends a non-context event only when needed.  The root
 is checked again when asynchronous preparation or approval resumes.  Pass nil
 as the directory for an explicit detach; later operations use the caller's
@@ -72,7 +75,7 @@ Without a writer, reconstruct a new session from known-good history instead.
 A session without a journal cannot independently verify durable publication.
 
 For an ordinary transcript use =benedict-session-path=.  When summaries are
-present, use =benedict-compact-transcript-history= on a store-validated transcript,
+present, use =benedict-store-transcript-history= on a store-validated transcript,
 or =benedict-compact-history-path= on an attached stored session.  Pass that
 selected source history to both lookup and the optional HISTORY argument of
 =benedict-project-bind=; raw summary paths omit replaced events.  The caller is

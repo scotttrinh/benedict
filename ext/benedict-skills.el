@@ -197,13 +197,13 @@ instead of pretending to implement a general YAML parser."
   "Refresh and return SESSION's available Agent Skills.
 
 Project skills in ROOT/.agents/skills take deterministic precedence over user
-skills with the same name.  Within one source, lexically first directories win.
+skills with the same name.  A detached session discovers only user skills.
+Within one source, lexically first directories win.
 Malformed entries are omitted and reported by `benedict-skills-errors'."
   (let* ((state (benedict-skills--state session))
-         (root (or (benedict-session-get session :benedict-project-root)
-                   (signal 'benedict-skills-error (list "Session has no project root"))))
-         (project (benedict-skills--scan-directory
-                   (expand-file-name ".agents/skills/" root) 'project))
+         (root (benedict-session-get session :benedict-project-root))
+         (project (and root (benedict-skills--scan-directory
+                             (expand-file-name ".agents/skills/" root) 'project)))
          (user-directory (or (benedict-session-get session
                                                    :benedict-skills-user-directory)
                              benedict-skills-user-directory))
@@ -297,6 +297,14 @@ Signal `benedict-skills-unknown' when the requested definition is unavailable."
     (benedict-session-put session benedict-skills--state-key state)
     skill))
 
+(defun benedict-skills--restore-origin (session origin)
+  "Restore SESSION's selected skill from ORIGIN only at its original directory."
+  (let* ((name (plist-get origin :name))
+         (source (plist-get origin :source))
+         (skill (benedict-skills--find session name source)))
+    (when (equal (benedict-skill-directory skill) (plist-get origin :directory))
+      (benedict-skills-load session name source))))
+
 (defun benedict-skills-selected (session)
   "Return SESSION's selected skills with loaded instruction bodies.
 
@@ -374,8 +382,7 @@ file."
     (setf (plist-get (benedict-skills--state session) :selected) nil)
     (dolist (origin selected)
       (condition-case nil
-          (benedict-skills-load session (plist-get origin :name)
-                                (plist-get origin :source))
+          (benedict-skills--restore-origin session origin)
         ((benedict-skills-error file-error) nil)))
     (setq request (copy-sequence request))
     (plist-put request :entries
@@ -408,10 +415,10 @@ The exact canonical path is added for terminal approval review."
 (defun benedict-skills-attach (session root settings)
   "Attach Agent Skill discovery to SESSION using durable SETTINGS.
 
-ROOT is the captured project directory.  SETTINGS accepts `:selected', a list
-of names, and `:user-directory'.  Existing durable selections are restored
-first.  Missing prior definitions remain in history without executing
-anything.  Return SESSION."
+ROOT is the captured project directory, or nil for user skills only.  SETTINGS
+accepts `:selected', a list of names, and `:user-directory'.  Restore a durable
+selection only when its current definition remains at its recorded directory;
+missing or relocated definitions remain inactive historical data.  Return SESSION."
   (unless (benedict-session-get session :benedict-project-root)
     (benedict-session-put session :benedict-project-root root))
   (let ((benedict-skills-user-directory
@@ -422,8 +429,7 @@ anything.  Return SESSION."
     (setf (plist-get (benedict-skills--state session) :selected) nil)
     (dolist (origin (benedict-skills--selected-from-history session))
       (condition-case nil
-          (benedict-skills-load session (plist-get origin :name)
-                                (plist-get origin :source))
+          (benedict-skills--restore-origin session origin)
         ((benedict-skills-error file-error) nil)))
     (dolist (name (plist-get settings :selected))
       (benedict-skills-load session name)))

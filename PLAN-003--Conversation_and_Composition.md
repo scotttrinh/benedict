@@ -6,8 +6,9 @@ C1 was verified at `444e986` with 859/859 offline tests and lint passing.
 C2 was verified at `b1f4fcc` with 881/881 offline tests and lint passing.
 C3 was verified at `16f96a4` with 883/883 offline tests, lint and GitHub
 verification passing. D1 was verified at `452dbd9` with 891/891 offline tests,
-lint and GitHub verification passing. D2 has focused verification; phases E–G
-remain open.
+lint and GitHub verification passing. D2 was verified at `bf6628a` with 894/894 offline tests,
+lint and GitHub verification passing. E1 has focused verification; E2–E4 and
+phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -178,8 +179,9 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   compaction suites passed 54/54, covering that sequence, repeated requests,
   pre-dispatch exhaustion and a deliberately unpublished real warning. The
   installed packaging suite passed 12/12, including quiet chat, the visible warning
-  and hard stop, and separate actual usage in the header. Lint passed. The parent
-  runs the full suite. These checks use Emacs 31.1, not the headless 29.1 floor.
+  and hard stop, and separate actual usage in the header. At `bf6628a` the full
+  offline suite passed 894/894, lint passed and GitHub verification passed. These
+  checks use Emacs 31.1, not the headless 29.1 floor.
   Warning state is session-local and resets on resume.
 - **Exit:** Switch models without workspace installed. Multiple normal requests
   add no estimate entries; warn once on crossing, re-arm below threshold, and
@@ -195,6 +197,46 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   first-party owners. Keep chat opinionated. Update headless and model callers,
   tests, recipes, installed artifacts and README. Replace workspace tests with
   equivalent owner-level coverage before deleting `ext/benedict-workspace.el`.
+- **E1 evidence:** The new public distro suite initially failed 3/3 with
+  `void-function benedict-distro-new-session`. A compacted-history regression
+  then showed a hidden pending operation and unanswered call bypassing the
+  continuation choice; a retry-install regression exposed a leaked writer and
+  partial global hooks. It now passes 14/14, exercising
+  stored eval history resumed under coding, a removed profile, current model and
+  explicit nil prompt, an actual session grant followed by a fresh decision,
+  anonymous configuration, live reuse, missing-root byte preservation, explicit
+  relocation and detach, interruption choice and recovery facts, no provider
+  catalog or chat buffer on construction, setup error/quit/throw cleanup, and
+  real process termination on failure and close. Validated source traversal now
+  belongs to the store and supplies both interruption checks and recovery facts;
+  hidden completed operations and matched calls do not create false warnings.
+  Retry installation rolls back partial hooks without clearing other sessions'
+  retry state, and configuration cannot start or queue work. The final distro,
+  store lifecycle, project association, approvals, skills, retry, compact,
+  recovery and workspace choice suites passed 112/112; lint passed. The parent
+  runs the full suite. These use Emacs 31.1, not the 29.1 floor. Constructors require an
+  already resolved model to avoid a provider catalog fetch during construction.
+  E2 moves the picker; E3 migrates chat and other callers; E4 removes workspace.
+  Until then, workspace and store live registries remain separate: do not open a
+  conversation through both paths in one image. Environment prompt work is G.
+- **E1 review follow-up:** Persisted fake-provider regressions first reproduced
+  detached requests sending old project rules, relocation reselecting a
+  same-named project skill from a different directory, and a saved standalone
+  root being rediscovered as its newly enclosing project. Detached instruction
+  filtering now remains active without discovery, historical skills restore only
+  at their original directory, and saved roots bind exactly without rediscovery.
+  Tests cover ordinary and compacted history with retained instruction and skill
+  notes, explicit relocation, no spurious association event, no indirect project
+  discovery, and approval of a parent file as outside the saved root. The distro,
+  project, skills, compact and approvals suites passed 110/110; lint passed.
+- **E1 second review follow-up:** Persisted new and resume tests first showed a
+  configuration callback dispatching and draining a provider run, returning idle
+  and escaping the post-setup check. A temporary session run-start guard blocks
+  dispatch and remembers attempts even when the callback catches errors; the
+  session epoch also catches a global observer failing before the local guard.
+  Setup failure retires the writer, while successful setup removes the guard and
+  retains user hooks. Focused distro, store, kernel and retry suites passed
+  137/137; lint passed.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,

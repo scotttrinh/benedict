@@ -201,13 +201,32 @@ active or its head is not a failed assistant attempt."
   (let ((benedict-retry--starting session))
     (benedict-session-submit session nil)))
 
+(defun benedict-retry--install-snapshot ()
+  "Return the current retry installation flags and hook membership."
+  (list benedict-retry--installed
+        (memq #'benedict-retry--on-run-start benedict-run-start-functions)
+        (memq #'benedict-retry--on-run-end benedict-run-end-functions)
+        (memq #'benedict-retry--on-head-change benedict-head-change-functions)))
+
+(defun benedict-retry--restore-installation (snapshot)
+  "Remove retry hooks absent from SNAPSHOT without touching pending retries."
+  (unless (nth 1 snapshot) (remove-hook 'benedict-run-start-functions #'benedict-retry--on-run-start))
+  (unless (nth 2 snapshot) (remove-hook 'benedict-run-end-functions #'benedict-retry--on-run-end))
+  (unless (nth 3 snapshot) (remove-hook 'benedict-head-change-functions #'benedict-retry--on-head-change))
+  (setq benedict-retry--installed (car snapshot)))
+
 (defun benedict-retry-install ()
-  "Install visible automatic retry observation hooks idempotently."
+  "Install visible automatic retry observation hooks idempotently.
+On a nonlocal exit, remove only hooks added by this call."
   (unless benedict-retry--installed
-    (add-hook 'benedict-run-start-functions #'benedict-retry--on-run-start)
-    (add-hook 'benedict-run-end-functions #'benedict-retry--on-run-end)
-    (add-hook 'benedict-head-change-functions #'benedict-retry--on-head-change)
-    (setq benedict-retry--installed t))
+    (let ((snapshot (benedict-retry--install-snapshot)) complete)
+      (unwind-protect
+          (progn
+            (add-hook 'benedict-run-start-functions #'benedict-retry--on-run-start)
+            (add-hook 'benedict-run-end-functions #'benedict-retry--on-run-end)
+            (add-hook 'benedict-head-change-functions #'benedict-retry--on-head-change)
+            (setq benedict-retry--installed t complete t))
+        (unless complete (benedict-retry--restore-installation snapshot)))))
   t)
 
 (defun benedict-retry-uninstall ()

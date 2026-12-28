@@ -92,8 +92,32 @@ uncertain histories, `benedict-store-resume-session` signals
 tip acknowledges uncertainty; it does not retry effects or restore grants.
 `benedict-store-load` remains read-only, and low-level `benedict-store-open`
 continues to create a writer rather than a session. Close a session only when
-idle. Setup callbacks must manage any external resources they create; the store
-rolls back session hooks and properties and retires the writer on failure.
+idle. A setup callback can pair external resources with `:cleanup`, called on
+failed setup and retirement; the store also rolls back session hooks and
+properties and retires the writer on failure.
+
+## Compose a first-party session
+
+`benedict-distro-new-session` and `benedict-distro-resume-session` return ordinary
+stored kernel sessions, without opening chat or contacting a provider. Supply an
+already resolved model object (for example, selected with `benedict-models-read`
+before construction). `:store-directory` selects the store; `:directory`
+selects the project. The current prompt can be replaced with `:system-prompt`,
+including nil. Configure with `coding` (the default), `coding-with-eval`, or an
+ordinary session function such as `(lambda (session) (benedict-distro-coding
+session) ...)`. The functions `benedict-distro-coding` and
+`benedict-distro-coding-with-eval` may also be composed directly.
+
+On resume, omitted `:directory` retains the saved branch's exact project root,
+without rediscovering a newly enclosing project; explicit nil detaches, and a
+directory relocates it using current project discovery. A missing root requires
+one of those explicit choices before continuation. Detached sessions exclude
+historical project rules and skills from provider context, and file targets are
+outside the approval root. A historical skill selection is restored only from
+its original directory, not a same-named skill in a relocated project. The store
+requires an explicit tip for competing or interrupted histories; such a
+choice acknowledges unknown outcomes, never restores grants or retries effects.
+Close idle sessions with `benedict-store-close-session`.
 
 The existing project-chat launch still uses workspace assembly until phase E of
 PLAN-003. Its live registry is separate from the store lifecycle registry: do

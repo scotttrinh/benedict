@@ -703,6 +703,29 @@ ancestry, with a seal marking its preceding position.  Signal
     (benedict-store-snapshot--create
      :tips (benedict-store--page-tips directory session-id page-dir))))
 
+(defun benedict-store-transcript-history (transcript &optional head)
+  "Return uncompacted source history in validated TRANSCRIPT at HEAD.
+Summary entries are omitted; their replaced ranges and suffixes are visited
+once, in chronological order.  TRANSCRIPT must have been validated by the store;
+do not use this to interpret metadata on arbitrary in-memory transcripts.
+Signal `benedict-store-error' for missing summary source entries, or a
+`benedict-transcript-error' for an invalid selected path."
+  (let ((seen (make-hash-table :test #'equal)) result)
+    (cl-labels ((visit (entry)
+                  (let ((id (benedict-entry-id entry)))
+                    (unless (gethash id seen)
+                      (puthash id t seen)
+                      (let ((metadata (benedict-entry-meta-get entry :benedict-store-compaction)))
+                        (if metadata
+                            (dolist (source-id (append (plist-get metadata :replaced-ids)
+                                                       (plist-get metadata :suffix-ids)))
+                              (visit (or (benedict-transcript-entry transcript source-id)
+                                         (signal 'benedict-store-error
+                                                 (list "Missing summary entry" source-id)))))
+                          (push entry result)))))))
+      (dolist (entry (benedict-transcript-path transcript head)) (visit entry)))
+    (nreverse result)))
+
 (defun benedict-store--tip-transcript (tip)
   "Return TIP's exactly selected transcript after validating its identity."
   (unless (benedict-store-tip-p tip)
@@ -970,8 +993,14 @@ For `benedict-request-execution-guard-functions'; its return value is ignored.
 Signal `benedict-store-error' when publication is uncertain."
   (benedict-store-verify-publication session))
 
-(defun benedict-store--start-session (store model tools system-prompt setup)
-  "Adopt STORE and configure its session with MODEL, TOOLS, SYSTEM-PROMPT and SETUP."
+(defun benedict-store--cleanup-session (session)
+  "Run SESSION's one-shot lifecycle cleanup, if present."
+  (when-let* ((cleanup (benedict-session-get session :benedict-store-cleanup)))
+    (benedict-session-put session :benedict-store-cleanup nil)
+    (funcall cleanup session)))
+
+(defun benedict-store--start-session (store model tools system-prompt setup cleanup)
+  "Adopt STORE with MODEL, TOOLS, SYSTEM-PROMPT, SETUP and CLEANUP."
   (let (session hooks terminal-hooks properties completed)
     (unwind-protect
         (progn
@@ -982,6 +1011,7 @@ Signal `benedict-store-error' when publication is uncertain."
                 terminal-hooks (copy-tree (benedict-session-terminal-hooks session))
                 properties (copy-tree (benedict-session-properties session)))
           (benedict-session-put session :benedict-store-live-writer store)
+          (benedict-session-put session :benedict-store-cleanup cleanup)
           (benedict-store-attach session store)
           (benedict-session-add-hook session 'benedict-entry-end-functions
                                      #'benedict-store-on-entry-end)
@@ -1012,60 +1042,71 @@ Signal `benedict-store-error' when publication is uncertain."
                   (condition-case nil
                       (benedict-session-abort session t)
                     ((error quit) nil))
-                (unwind-protect (benedict-store-detach session)
-                  (setf (benedict-session-hooks session) hooks
-                        (benedict-session-terminal-hooks session) terminal-hooks
-                        (benedict-session-properties session) properties))))
+                (unwind-protect
+                    (condition-case nil (benedict-store--cleanup-session session)
+                      ((error quit) nil))
+                  (unwind-protect (benedict-store-detach session)
+                    (setf (benedict-session-hooks session) hooks
+                          (benedict-session-terminal-hooks session) terminal-hooks
+                          (benedict-session-properties session) properties)))))
           (when (eq (benedict-store-state store) 'active)
             (unwind-protect
                 (condition-case nil (benedict-store-close store) ((error quit) nil))
               (when (eq (benedict-store-state store) 'active)
                 (setf (benedict-store-state store) 'failed)))))))))
 
-(cl-defun benedict-store-new-session (&key directory model tools system-prompt setup)
+(cl-defun benedict-store-new-session (&key directory model tools system-prompt setup cleanup)
   "Create a stored session under DIRECTORY with current MODEL, TOOLS and SYSTEM-PROMPT.
 SETUP, if non-nil, is called with the attached session before registration.
+CLEANUP, if non-nil, is called once with the session on setup failure or close,
+before retiring its writer.  It must tolerate partially completed setup.
 Return the kernel session.  On setup failure or nonlocal exit, detach and retire
 its writer, invalidate any run started during setup, and restore its hooks and
 properties.  Signal `benedict-store-error' for persistence failures and
 propagate configuration and setup conditions."
   (benedict-store--start-session (benedict-store-create :directory directory)
-                                 model tools system-prompt setup))
+                                 model tools system-prompt setup cleanup))
 
-(cl-defun benedict-store-resume-session (id &key directory tip model tools system-prompt setup)
+(cl-defun benedict-store-resume-session (id &key directory tip model tools system-prompt setup prepare cleanup)
   "Return the live session for ID, or continue its selected history under DIRECTORY.
 A live session is returned unchanged before examining TIP or configuration.
 Otherwise TIP explicitly chooses a validated position.  Without TIP, require
 one sealed tip with no unknown calls or operations; signal
 `benedict-store-choice-required' with the tips otherwise, before writing.
 MODEL, TOOLS, SYSTEM-PROMPT and SETUP configure today's session, not history.
-SETUP receives the attached session; failures unwind the writer and session
-hooks and properties.  Signal `benedict-store-error' for invalid histories or
-ownership, and propagate configuration and setup conditions."
+PREPARE, if non-nil, receives the validated selected transcript read-only before
+writing; its return value is ignored.  It is not called for a live session or
+before an interruption choice.  SETUP receives the attached session; CLEANUP
+receives it on setup failure or close before writer retirement.  Failures
+unwind the writer and session hooks and properties.  Signal `benedict-store-error'
+for invalid histories or ownership, and propagate configuration conditions."
   (let* ((key (benedict-store--session-key directory id))
          (live (gethash key benedict-store--live)))
     (or live
         (let* ((tips (benedict-store-snapshot-tips
                       (benedict-store-snapshot id :directory (car key))))
                (selected (or tip (and (= (length tips) 1) (car tips))))
-               (history (and selected (benedict-store-load id :directory (car key) :tip selected))))
+               (history (and selected (benedict-store-load id :directory (car key) :tip selected)))
+               (source (and history (benedict-store-transcript-history history))))
           (unless (or tip
                       (and selected (benedict-store-tip-sealed selected)
                            (let ((probe (benedict-session-create :transcript history)))
-                             (and (null (benedict-recovery-unknown-tool-calls probe))
-                                  (null (benedict-recovery-unknown-operations probe))))))
+                             (and (null (benedict-recovery-unknown-tool-calls probe source))
+                                  (null (benedict-recovery-unknown-operations probe source))))))
             (signal 'benedict-store-choice-required (list tips)))
+          (when prepare (funcall prepare history))
           (let ((current (benedict-session-create :transcript history :model model :tools tools
                                                   :system-prompt system-prompt)))
             (benedict-store--start-session (benedict-store-continue selected)
                                            (benedict-session-model current)
-                                           tools system-prompt setup))))))
+                                           tools system-prompt setup cleanup))))))
 
 (defun benedict-store-close-session (session)
   "Seal and detach idle SESSION if it still owns its live writer; return SESSION.
-A stale or already closed session is unchanged.  Signal `benedict-store-error'
+A stale or already closed session is unchanged.  Run its one-shot cleanup before
+sealing; sealing is attempted even if cleanup exits nonlocally.  Signal `benedict-store-error'
 if the session is busy, has queued input, or its writer no longer matches its
-registration."
+registration; propagate cleanup conditions."
   (let* ((key (benedict-session-get session :benedict-store-live-key))
          (owner (and key (gethash key benedict-store--live))))
     (when (eq session owner)
@@ -1082,7 +1123,8 @@ registration."
                      (eq (benedict-store-transcript store) (benedict-session-transcript session)))
           (signal 'benedict-store-error (list "Session writer ownership changed" session)))
         (unwind-protect
-            (progn
+            (unwind-protect
+                (benedict-store--cleanup-session session)
               (benedict-store-verify-publication session)
               (benedict-store-close store (benedict-session-head session)))
           (unless (eq (benedict-store-state store) 'active)

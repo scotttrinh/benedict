@@ -82,11 +82,13 @@ consulting the filesystem or replaying configuration.  For compacted history,
 PATH must include the validated source entries, in chronological order."
   (cdr (benedict-project--history-association path)))
 
-(defun benedict-project-bind (session directory &optional history)
+(defun benedict-project-bind (session directory &optional history resolved-root-p)
   "Mutate SESSION by associating DIRECTORY, or detaching when it is nil.
 
 Resolve a non-nil DIRECTORY with `benedict-project-root' and capture the result
-in the `:benedict-project-root' session property.  Install project runtime
+in the `:benedict-project-root' session property.  If RESOLVED-ROOT-P is non-nil,
+DIRECTORY is instead an already resolved absolute existing root, captured exactly
+without project discovery.  Install project runtime
 binding for request preparation and tool dispatch, including asynchronous
 resumptions.  A detached session uses the operation caller's directory.  Append
 a non-context project association note only when the association changes; an
@@ -99,14 +101,22 @@ When SESSION has a `:benedict-recovery-journal' callback, call it with
 If history inspection, event creation, hooks or verification exit nonlocally,
 discard SESSION and reload its published history;
 further binding on it signals `benedict-project-error'.  Signal that condition
-also if DIRECTORY does not exist or SESSION has an active run; entry hooks and
-the journal may signal their own conditions."
+also if DIRECTORY does not exist, RESOLVED-ROOT-P is non-nil and DIRECTORY is
+not absolute, or SESSION has an active run; entry hooks and the journal may
+signal their own conditions."
   (unless (and (eq (benedict-session-state session) 'idle)
                (null (benedict-session-run session)))
     (signal 'benedict-project-error (list "Cannot bind a project during an active run")))
   (when (benedict-session-get session :benedict-project-bind-uncertain)
     (signal 'benedict-project-error (list "Project association is uncertain; reload")))
-  (let ((root (and directory (benedict-project-root directory)))
+  (let ((root (and directory
+                   (if resolved-root-p
+                       (if (and (stringp directory) (file-name-absolute-p directory)
+                                (file-directory-p directory))
+                           directory
+                         (signal 'benedict-project-error
+                                 (list "Resolved project root is unavailable" directory)))
+                     (benedict-project-root directory))))
         (verify (benedict-session-get session :benedict-recovery-journal)))
     (benedict-project-install-runtime session)
     (benedict-session-put session :benedict-project-bind-uncertain t)
@@ -380,14 +390,14 @@ Signal `benedict-project-error' when PATH is outside the captured root."
   (copy-tree
    (if path
        (benedict-project-refresh-instructions session path)
-     (plist-get (benedict-project--state session) :active))))
+     (plist-get (benedict-session-get session benedict-project--instructions-key) :active))))
 
 (defun benedict-project--filter-instructions (entries session)
   "Replace project instruction notes in ENTRIES with SESSION's active set.
 
 Active notes are emitted exactly once in root-to-nested record order, ahead of
 ordinary conversation and attachment entries."
-  (let* ((active (plist-get (benedict-project--state session) :active))
+  (let* ((active (plist-get (benedict-session-get session benedict-project--instructions-key) :active))
          (ordinary (seq-remove #'benedict-project--instruction-origin entries))
          (seen nil)
          notes)
@@ -417,20 +427,29 @@ ordinary conversation and attachment entries."
   nil)
 
 (defun benedict-project-attach-instructions (session root)
-  "Attach project instruction discovery for absolute ROOT to SESSION.
+  "Mutate SESSION by attaching project instruction handling for ROOT.
 
-This initializes root instructions and installs session-local refresh and
-context-filter hooks.  Return SESSION.  No project Lisp is loaded."
-  (unless (equal (file-name-as-directory (file-truename root))
-                 (file-name-as-directory
-                  (file-truename
-                   (or (benedict-session-get session :benedict-project-root) root))))
-    (signal 'benedict-project-error (list "Session root mismatch" root)))
+For an absolute ROOT, initialize instructions and install refresh and context
+filter hooks.  A nil ROOT filters historical project instructions without
+performing discovery or enabling mutation checks.  Return SESSION.  No project
+Lisp is loaded.  Signal `benedict-project-error' for a root mismatch or invalid
+instruction scope; propagate file conditions."
+  (when root
+    (unless (equal (file-name-as-directory (file-truename root))
+                   (file-name-as-directory
+                    (file-truename
+                     (or (benedict-session-get session :benedict-project-root) root))))
+      (signal 'benedict-project-error (list "Session root mismatch" root))))
   (benedict-session-add-hook session 'benedict-context-filter-functions
                              #'benedict-project--filter-instructions)
-  (benedict-session-add-hook session 'benedict-request-prepare-functions
-                             #'benedict-project--prepare-instructions -100)
-  (benedict-project-refresh-instructions session root)
+  (if root
+      (progn
+        (benedict-session-add-hook session 'benedict-request-prepare-functions
+                                   #'benedict-project--prepare-instructions -100)
+        (benedict-project-refresh-instructions session root))
+    (benedict-session-remove-hook session 'benedict-request-prepare-functions
+                                  #'benedict-project--prepare-instructions)
+    (benedict-session-put session benedict-project--instructions-key nil))
   session)
 
 (defun benedict-project--check-snapshot-size (text limit)

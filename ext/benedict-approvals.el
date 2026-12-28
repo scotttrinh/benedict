@@ -56,8 +56,9 @@
 
 (defun benedict-approvals--inside-p (path root)
   "Return non-nil when canonical PATH is ROOT or lies below it."
-  (or (equal path (directory-file-name root))
-      (file-in-directory-p path root)))
+  (and root
+       (or (equal path (directory-file-name root))
+           (file-in-directory-p path root))))
 
 (defun benedict-approvals--effective-name (invocation)
   "Return the final routed tool name for INVOCATION."
@@ -455,6 +456,7 @@ itself does not authorize execution."
     (session root &optional settings presenter)
   "Attach approval policy to SESSION at ROOT and return SESSION.
 
+ROOT may be nil for a detached session, in which case every path is outside.
 SETTINGS is an alist from categories to `allow', `ask', or `deny'.  Defaults
 allow reads within ROOT and ask for writes, processes, shell, unrestricted
 eval, outside-root targets, and unknown capabilities.  PRESENTER is an async
@@ -470,7 +472,7 @@ while the request is pending; it must not persist or log the private review.
 
 Arbitrary eval and shell grants trust the executed program; they do not confine
 it.  Signal `benedict-approvals-error' for invalid configuration."
-  (let* ((root (file-name-as-directory (benedict-approvals--canonical root)))
+  (let* ((root (and root (file-name-as-directory (benedict-approvals--canonical root))))
          (policy (append settings
                          '((read . allow) (write . ask) (process . ask)
                            (shell . ask) (unrestricted-eval . ask)

@@ -28,28 +28,6 @@ This inexpensive check does not validate metadata or establish provenance."
               (benedict-entry-meta-member entry :benedict-store-compaction))
             (benedict-session-path session)))
 
-(defun benedict-compact-transcript-history (transcript &optional head)
-  "Return uncompacted source history in validated TRANSCRIPT at HEAD.
-Summary entries are omitted; their replaced ranges and suffixes are visited
-once, in chronological order.  TRANSCRIPT must have been validated by the store.
-Signal `benedict-store-error' for missing summary source entries, or a
-`benedict-transcript-error' for an invalid selected path."
-  (let ((seen (make-hash-table :test #'equal)) result)
-    (cl-labels ((visit (entry)
-                  (let ((id (benedict-entry-id entry)))
-                    (unless (gethash id seen)
-                      (puthash id t seen)
-                      (let ((metadata (benedict-compact--marker entry)))
-                        (if metadata
-                            (dolist (source-id (append (plist-get metadata :replaced-ids)
-                                                       (plist-get metadata :suffix-ids)))
-                              (visit (or (benedict-transcript-entry transcript source-id)
-                                         (signal 'benedict-store-error
-                                                 (list "Missing summary entry" source-id)))))
-                          (push entry result)))))))
-      (dolist (entry (benedict-transcript-path transcript head)) (visit entry)))
-    (nreverse result)))
-
 (defun benedict-compact-history-path (session)
   "Return SESSION's selected source history, including compacted entries.
 Summary entries are omitted and source entries appear once.  For an unstored
@@ -59,7 +37,7 @@ Signal `benedict-store-error' for invalid stored history."
                     (benedict-store-for-session session))))
     (if (and (benedict-store-p store)
              (eq (benedict-store-transcript store) (benedict-session-transcript session)))
-        (benedict-compact-transcript-history (benedict-store-validated-transcript store)
+        (benedict-store-transcript-history (benedict-store-validated-transcript store)
                                              (benedict-session-head session))
       (benedict-session-path session))))
 

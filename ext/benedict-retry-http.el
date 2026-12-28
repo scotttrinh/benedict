@@ -48,12 +48,24 @@ message, authorization value, or credential into persistent metadata."
                  (plist-put error-data :benedict-retry classification)))))
 
 (defun benedict-retry-http-install ()
-  "Install HTTP classification and visible session retry idempotently."
-  (unless benedict-retry-http--installed
-    (add-hook 'benedict-http-result-filter-functions
-              #'benedict-retry-http-classify)
-    (setq benedict-retry-http--installed t))
-  (benedict-retry-install)
+  "Install HTTP classification and visible session retry idempotently.
+On a nonlocal exit, undo the installation performed by this call."
+  (let ((http-installed benedict-retry-http--installed)
+        (retry-snapshot (benedict-retry--install-snapshot))
+        (http-hook (memq #'benedict-retry-http-classify benedict-http-result-filter-functions))
+        complete)
+    (unwind-protect
+        (progn
+          (unless http-installed
+            (add-hook 'benedict-http-result-filter-functions #'benedict-retry-http-classify)
+            (setq benedict-retry-http--installed t))
+          (benedict-retry-install)
+          (setq complete t))
+      (unless complete
+        (benedict-retry--restore-installation retry-snapshot)
+        (unless http-hook
+          (remove-hook 'benedict-http-result-filter-functions #'benedict-retry-http-classify))
+        (setq benedict-retry-http--installed http-installed))))
   t)
 
 (defun benedict-retry-http-uninstall ()
