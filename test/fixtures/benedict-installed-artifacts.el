@@ -180,8 +180,8 @@
   (require 'benedict-core)
   (dolist (pair '((benedict-chat-new-project-session . "benedict-chat")
                   (benedict-chat-resume-project-session . "benedict-chat")
-                  (benedict-distro-new-project-session . "benedict-distro")
-                  (benedict-distro-resume-project-session . "benedict-distro")))
+                  (benedict-distro-new-session . "benedict-distro")
+                  (benedict-distro-resume-session . "benedict-distro")))
     (should (autoloadp (symbol-function (car pair))))
     (should (equal (nth 1 (symbol-function (car pair))) (cdr pair))))
   (should-not (featurep 'benedict-chat))
@@ -193,17 +193,18 @@
          (id-file (expand-file-name "autoload-session-id" user-emacs-directory))
          (workspace (if resume
                         (benedict-chat-resume-project-session
-                         (with-temp-buffer (insert-file-contents id-file) (buffer-string)))
+                         (with-temp-buffer (insert-file-contents id-file) (buffer-string)) :model model)
                       (benedict-chat-new-project-session default-directory model)))
-         (session (benedict-workspace-session workspace)))
+         (session workspace))
     (should (featurep 'benedict-chat))
     (should (featurep 'benedict-distro))
+    (should-not (fboundp 'benedict-chat-repair-workspace))
     (should (buffer-live-p (benedict-chat-buffer-for-session session)))
     (if resume
         (should (equal (benedict-session-id session)
                        (with-temp-buffer (insert-file-contents id-file) (buffer-string))))
       (with-temp-file id-file (insert (benedict-session-id session))))
-    (benedict-workspace-close workspace)))
+    (benedict-store-close-session workspace)))
 
 (defun benedict-installed-artifacts--select-model ()
   "Load the separately installed fake provider and register a scripted model."
@@ -337,12 +338,13 @@
 
 (defun benedict-installed-artifacts--restricted-and-prompts (model root)
   "Check MODEL and ROOT with local profiles and explicit prompt choices."
-  (benedict-workspace-register-tool-profile 'installed-no-eval (lambda () '(describe)))
   (dolist (prompt '("explicit instructions" nil))
-    (let* ((workspace (benedict-distro-new-project-session
-                       :directory root :model model :tool-profile 'installed-no-eval
+    (let* ((workspace (benedict-distro-new-session
+                       :directory root :model model :configure (lambda (s)
+                         (benedict-distro-coding s)
+                         (setf (cl-struct-slot-value 'benedict-session 'tool-selection s) '(describe)))
                        :system-prompt prompt))
-           (session (benedict-workspace-session workspace))
+           (session workspace)
            (buffer (benedict-chat-for-session session))
            (script (benedict-provider-fake-script '(((:text "restricted")))))
            (queue nil)
@@ -362,9 +364,12 @@
         (should-not (memq 'eval-elisp tool-ids))
         (should (equal (plist-get request :system-prompt) prompt)))
       (should-not (benedict-session-get session :benedict-eval-context))
-      (benedict-workspace-close workspace)
-      (let* ((resumed (benedict-chat-resume-project-session (benedict-session-id session)))
-             (restored (benedict-workspace-session resumed)))
+      (benedict-store-close-session workspace)
+      (let* ((resumed (benedict-chat-resume-project-session
+                       (benedict-session-id session) :model model :system-prompt prompt
+                       :configure (lambda (s) (benedict-distro-coding s)
+                                    (setf (cl-struct-slot-value 'benedict-session 'tool-selection s) '(describe)))))
+             (restored resumed))
         (should (equal (benedict-session-system-prompt restored) prompt))
         (should-not (benedict-session-get restored :benedict-eval-context))
         (setcar (cdr (memq :script (benedict-model-meta model)))
@@ -380,7 +385,7 @@
           (should (memq 'describe tool-ids))
           (should-not (memq 'eval-elisp tool-ids))
           (should (equal (plist-get request :system-prompt) prompt)))
-        (benedict-workspace-close resumed)))))
+        (benedict-store-close-session resumed)))))
 
 (defvar benedict-installed-artifacts--queue nil
   "Deferred work for the installed HTTP retry test.")
@@ -432,7 +437,7 @@
 
 (defun benedict-installed-artifacts--retry-success (workspace)
   "Check that a retry in WORKSPACE is visible and then completes."
-  (let* ((session (benedict-workspace-session workspace))
+  (let* ((session workspace)
          (buffer (benedict-chat-buffer-for-session session)))
     (benedict-installed-artifacts--retry-failure session buffer 429)
     (should (benedict-retry-pending-p session))
@@ -462,8 +467,8 @@
 
 (defun benedict-installed-artifacts--retry-unauthorized (workspace)
   "Check WORKSPACE does not retry an authentication failure."
-  (let ((session (benedict-workspace-session workspace))
-        (buffer (benedict-chat-buffer-for-session (benedict-workspace-session workspace))))
+  (let ((session workspace)
+        (buffer (benedict-chat-buffer-for-session workspace)))
     (benedict-installed-artifacts--retry-failure session buffer 401)
     (should-not (benedict-retry-pending-p session))
     (should-not benedict-installed-artifacts--timers)
@@ -472,8 +477,8 @@
 
 (defun benedict-installed-artifacts--retry-abort (workspace)
   "Check chat abort cancels WORKSPACE's pending retry."
-  (let ((session (benedict-workspace-session workspace))
-        (buffer (benedict-chat-buffer-for-session (benedict-workspace-session workspace))))
+  (let ((session workspace)
+        (buffer (benedict-chat-buffer-for-session workspace)))
     (benedict-installed-artifacts--retry-failure session buffer 429)
     (should (benedict-retry-pending-p session))
     (let ((timer (car benedict-installed-artifacts--timers))
@@ -489,12 +494,12 @@
 
 (defun benedict-installed-artifacts--retry-close (workspace)
   "Check closing WORKSPACE cancels its pending retry."
-  (let ((session (benedict-workspace-session workspace))
-        (buffer (benedict-chat-buffer-for-session (benedict-workspace-session workspace))))
+  (let ((session workspace)
+        (buffer (benedict-chat-buffer-for-session workspace)))
     (benedict-installed-artifacts--retry-failure session buffer 429)
     (should (benedict-retry-pending-p session))
     (let ((timer (car benedict-installed-artifacts--timers)))
-      (benedict-workspace-close workspace)
+      (benedict-store-close-session workspace)
       (should-not (benedict-retry-pending-p session))
       (should (memq timer benedict-installed-artifacts--cancelled))
       (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
@@ -517,12 +522,13 @@
       (dolist (mode '(create resume))
         (benedict-retry-http-uninstall)
         (let* ((workspace (benedict-chat-new-project-session default-directory model))
-               (session (benedict-workspace-session workspace)))
+               (session workspace))
           (when (eq mode 'resume)
-            (benedict-workspace-close workspace)
+            (benedict-store-close-session workspace)
             (benedict-retry-http-uninstall)
             (setq workspace (benedict-chat-resume-project-session
-                             (benedict-session-id session))))
+                             (benedict-session-id session) :model model))
+            (setq session workspace))
           (let ((benedict-installed-artifacts--queue nil)
                 (benedict-core-defer-function
                  (lambda (thunk)
@@ -546,7 +552,7 @@
                       ((symbol-function 'cancel-timer)
                        (lambda (timer) (push timer benedict-installed-artifacts--cancelled))))
               (unwind-protect (funcall scenario workspace)
-                (benedict-workspace-close workspace)
+                (benedict-store-close-session workspace)
                 (benedict-retry-http-uninstall)))))))))
 
 (ert-deftest benedict-installed-artifacts-http-retry-success ()
@@ -571,7 +577,7 @@
 
 (defun benedict-installed-artifacts--profile-request (workspace model kind prompt)
   "Check the outgoing request for WORKSPACE, MODEL, KIND and PROMPT."
-  (let* ((session (benedict-workspace-session workspace))
+  (let* ((session workspace)
          (buffer (benedict-chat-for-session session))
          (script (benedict-provider-fake-script '(((:text "profile checked")))))
          (benedict-installed-artifacts--queue nil)
@@ -602,8 +608,6 @@
                                       (plist-get request :tools)))))
           (dolist (term '("stale" "read" "reconsider"))
             (should (string-search term description)))))
-      (should (eq (plist-get (benedict-workspace-configuration workspace) :tool-profile)
-                  (if (eq kind 'eval) 'coding-with-eval 'coding)))
       (if (eq prompt 'default)
           (progn
             (should (stringp actual-prompt))
@@ -627,38 +631,40 @@
              (record (when resume (pop ids)))
              (workspace
               (if resume
-                  (benedict-chat-resume-project-session (car record))
+                  (apply #'benedict-chat-resume-project-session (car record)
+                         :model model
+                         (unless (eq prompt 'default) (list :system-prompt prompt)))
                 (pcase kind
                   ('chat (benedict-chat-new-project-session default-directory model))
-                  ('eval (benedict-distro-new-project-session :directory default-directory
-                                                              :model model :tool-profile 'coding-with-eval))
+                  ('eval (benedict-distro-new-session :directory default-directory
+                                                      :model model :configure 'coding-with-eval))
                   (_ (if (eq prompt 'default)
-                         (benedict-distro-new-project-session :directory default-directory :model model)
-                       (benedict-distro-new-project-session :directory default-directory :model model
-                                                           :system-prompt prompt))))))
-             (session (benedict-workspace-session workspace)))
+                         (benedict-distro-new-session :directory default-directory :model model)
+                       (benedict-distro-new-session :directory default-directory :model model
+                                                  :system-prompt prompt))))))
+             (session workspace))
         (when resume
           (should (equal (benedict-session-system-prompt session) (cdr record))))
         (push (cons (benedict-session-id session) (benedict-session-system-prompt session)) saved)
-        (benedict-installed-artifacts--profile-request workspace model kind prompt)
-        (when (eq kind 'eval)
+        (benedict-installed-artifacts--profile-request workspace model (if resume 'distro kind) prompt)
+        (when (and (eq kind 'eval) (not resume))
           (let ((context (benedict-session-get session :benedict-eval-context)))
             (should context)
             (should (eq workspace (benedict-chat-resume-project-session
                                    (benedict-session-id session))))
             (should (eq context (benedict-session-get session :benedict-eval-context))))
           (benedict-installed-artifacts--approved-eval
-           session (benedict-chat-for-session session) (benedict-workspace-root workspace)
+           session (benedict-chat-for-session session) (benedict-session-get workspace :benedict-project-root)
            (if resume "profile-resumed-eval" "profile-created-eval")))
-        (benedict-workspace-close workspace)))
+        (benedict-store-close-session workspace)))
     (unless resume (with-temp-file file (prin1 (nreverse saved) (current-buffer))))))
 
 (defun benedict-installed-artifacts--failed-process (model)
   "Inspect a real failed process through an installed default chat with MODEL."
   (let* ((workspace (benedict-chat-new-project-session default-directory model))
-         (session (benedict-workspace-session workspace))
+         (session workspace)
          (buffer (benedict-chat-buffer-for-session session))
-         (root (benedict-workspace-root workspace))
+         (root (benedict-session-get workspace :benedict-project-root))
          (gate (expand-file-name "release-job" root))
          (command (concat "while [ ! -f " (shell-quote-argument gate)
                           " ]; do sleep 0.05; done; "
@@ -734,7 +740,7 @@
               (should (string-search "END-OF-FAILURE" (buffer-string))))
             (should (= launches 1))))
       (when (buffer-live-p inspected) (kill-buffer inspected))
-      (benedict-workspace-close workspace)
+      (benedict-store-close-session workspace)
       (when (file-exists-p gate) (delete-file gate)))))
 
 (defun benedict-installed-artifacts--navigation (session buffer model root)
@@ -933,10 +939,12 @@
     (make-directory skill-dir t)
     (with-temp-file (expand-file-name "SKILL.md" skill-dir)
       (insert "---\ndescription: installed helper\n---\nINSTALLED SKILL RULE"))
-    (let* ((workspace (benedict-distro-new-project-session
-                       :directory root :model big :tool-profile 'installed-compact
+    (let* ((workspace (benedict-distro-new-session
+                       :directory root :model big :configure (lambda (s)
+                         (benedict-distro-coding s)
+                         (setf (cl-struct-slot-value 'benedict-session 'tool-selection s) '(installed-compact-tool)))
                        :system-prompt nil))
-           (session (benedict-workspace-session workspace))
+           (session workspace)
            (buffer (benedict-chat-for-session session)))
       (benedict-skills-load session "installed-helper")
       (dolist (prompt (list (make-string 1400 ?a) (make-string 1400 ?b) "use the tool"))
@@ -987,7 +995,7 @@
           (prin1 (list (benedict-session-id session) head old
                        (benedict-installed-artifacts--branch-record pair))
                  (current-buffer))))
-      (benedict-workspace-close workspace))
+      (benedict-store-close-session workspace))
     (mapc #'benedict-installed-artifacts--path
           '(benedict-compact benedict-budget benedict-chat benedict-provider-fake))))
 
@@ -1005,8 +1013,12 @@
          (saved (with-temp-buffer
                   (insert-file-contents (expand-file-name "compact-state" user-emacs-directory))
                   (read (current-buffer))))
-         (workspace (benedict-chat-resume-project-session (nth 0 saved)))
-         (session (benedict-workspace-session workspace)))
+         (workspace (benedict-chat-resume-project-session
+                     (nth 0 saved) :model small :system-prompt nil
+                     :configure (lambda (s) (benedict-distro-coding s)
+                                  (setf (cl-struct-slot-value 'benedict-session 'tool-selection s)
+                                        '(installed-compact-tool)))))
+         (session workspace))
     (should (eq small (benedict-session-model session)))
     (should (equal (nth 2 saved)
                    (benedict-installed-artifacts--branch-record
@@ -1034,14 +1046,13 @@
     (benedict-session-fork session (nth 1 saved))
     (should (equal (nth 2 saved)
                    (benedict-installed-artifacts--branch-record (benedict-session-path session))))
-    (benedict-workspace-close workspace)))
+    (benedict-store-close-session workspace)))
 
 (defun benedict-installed-artifacts-start ()
   "Create a project chat and send a message through the installed commands."
   (let* ((model (benedict-installed-artifacts--select-model))
-         (spec (benedict-models-spec model))
-         (workspace (benedict-chat-new-project-session default-directory spec))
-         (session (benedict-workspace-session workspace))
+         (workspace (benedict-chat-new-project-session default-directory model))
+         (session workspace)
          (buffer (benedict-chat-buffer-for-session session)))
     (should (eq model (benedict-session-model session)))
     (should (buffer-live-p buffer))
@@ -1058,17 +1069,17 @@
       (should (equal prompt (plist-get (car (benedict-provider-fake-requests
                                             (benedict-provider-fake-script-of model)))
                                       :system-prompt))))
-    (benedict-installed-artifacts--navigation session buffer model (benedict-workspace-root workspace))
+    (benedict-installed-artifacts--navigation session buffer model (benedict-session-get workspace :benedict-project-root))
     (benedict-installed-artifacts--profile-cases model nil)
     (benedict-installed-artifacts--failed-process model)
     (should-not (benedict-session-get session :benedict-eval-context))
-    (benedict-installed-artifacts--restricted-and-prompts model (benedict-workspace-root workspace))
+    (benedict-installed-artifacts--restricted-and-prompts model (benedict-session-get workspace :benedict-project-root))
     (let* ((store (benedict-store-for-session session))
            (page-dir (benedict-store-file store)))
       (should (file-directory-p page-dir))
       (should (file-exists-p (expand-file-name "root" page-dir)))
       (should (file-in-directory-p page-dir (getenv "XDG_DATA_HOME")))
-      (benedict-workspace-close workspace))
+      (benedict-store-close-session workspace))
     (with-temp-file (expand-file-name "session-id" user-emacs-directory)
       (insert (benedict-session-id session)))))
 
@@ -1080,8 +1091,8 @@
          (id (with-temp-buffer
                (insert-file-contents (expand-file-name "session-id" user-emacs-directory))
                (buffer-string)))
-         (workspace (benedict-chat-resume-project-session id))
-         (session (benedict-workspace-session workspace)))
+         (workspace (benedict-chat-resume-project-session id :model model))
+         (session workspace))
     (should (equal (benedict-session-id session) id))
     (should (eq (benedict-session-model session) model))
     (with-current-buffer (benedict-chat-buffer-for-session session)
@@ -1097,7 +1108,7 @@
       (dolist (term '("Emacs" "eval-elisp" "introspection" "session" "image" "disk"))
         (should (string-search term prompt))))
     (benedict-installed-artifacts--profile-cases model t)
-    (benedict-workspace-close workspace)
+    (benedict-store-close-session workspace)
     (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
            (left (benedict-store-continue tip))
            (right (benedict-store-continue tip)))
@@ -1114,8 +1125,8 @@
 
 (defun benedict-installed-artifacts-choice ()
   "Choose a divergent installed conversation after a separate process restarts."
-  (benedict-installed-artifacts--select-model)
-  (let* ((id (with-temp-buffer
+  (let* ((model (benedict-installed-artifacts--select-model))
+         (id (with-temp-buffer
                (insert-file-contents (expand-file-name "session-id" user-emacs-directory))
                (buffer-string)))
          (tips (benedict-store-snapshot-tips (benedict-store-snapshot id)))
@@ -1124,7 +1135,8 @@
          (answers (list id "Cancel")) workspace)
     (should (= (length tips) 2))
     (should (member id (benedict-chat--conversation-ids default-directory)))
-    (cl-letf (((symbol-function 'display-buffer) (lambda (&rest _) nil))
+    (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) model))
+              ((symbol-function 'display-buffer) (lambda (&rest _) nil))
               ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer))
               ((symbol-function 'completing-read)
                (lambda (prompt collection predicate require-match &rest _)
@@ -1139,8 +1151,8 @@
       (should (equal before (directory-files page-dir nil "\\`[^.]")))
       (setq answers (list id "Continue" 'tip))
       (setq workspace (call-interactively #'benedict-chat-resume-project-session)))
-    (should (benedict-workspace-p workspace))
-    (benedict-workspace-close workspace)
+    (should (benedict-session-p workspace))
+    (benedict-store-close-session workspace)
     (should (= (length (benedict-store-snapshot-tips (benedict-store-snapshot id))) 2))
     (mapc #'benedict-installed-artifacts--path '(benedict-workspace benedict-store benedict-chat))))
 

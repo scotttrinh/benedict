@@ -8,8 +8,8 @@ C3 was verified at `16f96a4` with 883/883 offline tests, lint and GitHub
 verification passing. D1 was verified at `452dbd9` with 891/891 offline tests,
 lint and GitHub verification passing. D2 was verified at `bf6628a` with 894/894 offline tests,
 lint and GitHub verification passing. E1 was verified at `18ae9cf` with 914/914
-offline tests, lint and GitHub verification passing. E2 has focused verification;
-E3–E4 and phases F–G remain open.
+offline tests, lint and GitHub verification passing. E2 was verified at `0da8360` with 919/919 offline tests, lint and GitHub
+verification passing; E3–E4 and phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -257,6 +257,20 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   matching and predicate validation. The discovery and chooser suites passed
   12/12, including the real completion display and existing scroll probe; the
   installed packaging suite passed 12/12, and lint passed.
+- **E3 evidence:** The new public chat composition test first failed on the
+  legacy constructor arity; the store-backed path now returns kernel sessions,
+  uses current configuration and preserves a live buffer without model prompts.
+  It checks closed sends, interruption and missing-root cancellation before any
+  writes, relocation and detachment before model selection, and pins the
+  inspected tip when another writer changes the project during a prompt. The
+  picker still offers read-only inspection, comparison, refresh and cancel; its
+  real minibuffer test and compacted recovery facts are retained. The focused
+  chat, discovery, model, store, distro, chooser and legacy-workspace suites
+  passed 145/145; installed packaging passed 12/12, including autoloads,
+  scripted coding and restart, and lint passed. The parent runs the full suite.
+  These checks use Emacs 31.1, not the headless 29.1 floor. Legacy workspace
+  constructors and their separate live registry remain until E4; do not mix
+  them with store-backed sessions for the same conversation in one image.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,

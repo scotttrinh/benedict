@@ -27,7 +27,7 @@
                 (should (eq workspace (benedict-distro-resume-project-session id))))
               (with-current-buffer buffer
                 (let ((inhibit-read-only t)) (goto-char (point-max)) (insert "DRAFT")))
-              (should (eq workspace (benedict-chat-resume-project-session id)))
+              (should (eq workspace (benedict-workspace-resume id)))
               (should (eq buffer (benedict-chat-buffer-for-session session)))
               (with-current-buffer buffer (should (string-match-p "DRAFT" (buffer-string))))
               (should (eq buffer (benedict-chat-for-session session)))
@@ -119,8 +119,7 @@
              (script (benedict-provider-fake-script '(((:text "unexpected")))))
              (workspace (benedict-workspace-create
                          :directory root :model (benedict-provider-fake-model script)))
-             (session (benedict-workspace-session workspace))
-             (buffer (benedict-chat-for-session session)))
+             (session (benedict-workspace-session workspace)))
         (unwind-protect
             (progn
               (benedict-workspace-close workspace)
@@ -129,10 +128,7 @@
                 (benedict-test-drain)
                 (should-not (benedict-provider-fake-requests script))
                 (should (eq (car (benedict-session-last-error session))
-                            'benedict-workspace-closed)))
-              (with-current-buffer buffer
-                (should-error (benedict-chat-send "must not dispatch") :type 'user-error)))
-          (kill-buffer buffer)
+                            'benedict-workspace-closed))))
           (delete-directory root t))))))
 
 (ert-deftest benedict-workspace-failed-resume-retires-attachments ()
@@ -201,9 +197,6 @@
                      (issues (copy-tree (benedict-workspace-issues recovered))))
                 (should-error (benedict-workspace-repair recovered :tool-profile 'all)
                               :type 'benedict-workspace-closed)
-                (with-current-buffer buffer
-                  (should-error (benedict-chat-repair-workspace nil nil 'all nil)
-                                :type 'benedict-workspace-closed))
                 (should (equal head (benedict-session-head session)))
                 (should (equal config (benedict-workspace-configuration recovered)))
                 (should (equal issues (benedict-workspace-issues recovered)))

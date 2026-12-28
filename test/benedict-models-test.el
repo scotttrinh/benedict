@@ -244,59 +244,50 @@
           (when (timerp timer) (cancel-timer timer)))))))
 
 (ert-deftest benedict-chat-new-project-session-uses-default-distro ()
-  "The outside-facing interactive constructor assembles the default runtime."
+  "The public constructor assembles current default coding behavior."
   (benedict-test-with-clean-registries
     (benedict-models-test--register-distro-tools)
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-default-distro-" t))
-             (model (benedict-provider-fake-model
-                     (benedict-provider-fake-script nil) :id "default")))
+             (model (benedict-test-model :id "default")) session)
         (unwind-protect
             (cl-letf (((symbol-function 'benedict-chat-for-session)
                        (lambda (_session) (get-buffer-create " *distro-test*"))))
-              (let* ((workspace (benedict-chat-new-project-session root model))
-                     (session (benedict-workspace-session workspace))
-                     (config (benedict-workspace-configuration workspace)))
-                (should (equal (plist-get config :extensions)
-                               benedict-distro-default-extensions))
-                (should (benedict-session-get session :benedict-approvals))
-                (should (memq #'benedict-process--on-run-end
-                              (benedict-session-hook-functions
-                               session 'benedict-run-end-functions)))
-                (should (eq (cdr (assq 'benedict-request-filter-functions
-                                       (benedict-session-terminal-hooks session)))
-                            #'benedict-models--request-controls))
-                (should benedict-retry--installed)))
+              (setq session (benedict-chat-new-project-session root model))
+              (should (benedict-session-p session))
+              (should (equal (benedict-session-tool-selection session) benedict-distro-coding-tools))
+              (should (benedict-session-get session :benedict-approvals))
+              (should (memq #'benedict-process--on-run-end
+                            (benedict-session-hook-functions session 'benedict-run-end-functions)))
+              (should (eq (cdr (assq 'benedict-request-filter-functions
+                                     (benedict-session-terminal-hooks session)))
+                          #'benedict-models--request-controls))
+              (should benedict-retry--installed))
+          (when session (benedict-store-close-session session))
           (when (get-buffer " *distro-test*") (kill-buffer " *distro-test*"))
           (delete-directory root t))))))
 
 (ert-deftest benedict-chat-resume-loads-default-distro-in-fresh-image ()
-  "The chat resume autoload registers distro assemblers before reconstruction."
+  "The chat resume autoload loads current distro composition."
   (benedict-test-with-clean-registries
     (benedict-models-test--register-distro-tools)
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-fresh-resume-" t))
-             (model (benedict-provider-fake-model
-                     (benedict-provider-fake-script nil) :id "fresh"))
-             (workspace (benedict-distro-new-project-session
-                         :directory root :model model))
-             (id (benedict-session-id (benedict-workspace-session workspace))))
+             (model (benedict-test-model :id "fresh"))
+             (session (benedict-distro-new-session :directory root :model model))
+             (id (benedict-session-id session)) resumed)
         (unwind-protect
             (progn
-              (benedict-test-close-workspace-store workspace)
+              (benedict-store-close-session session)
               (unload-feature 'benedict-distro t)
-              (setq benedict-workspace-extension-assemblers nil)
-              (autoload 'benedict-distro-resume-project-session
-                "benedict-distro" nil nil)
+              (autoload 'benedict-distro-resume-session "benedict-distro" nil nil)
               (cl-letf (((symbol-function 'benedict-chat-for-session)
                          (lambda (_session) (get-buffer-create " *fresh-resume*"))))
-                (let* ((resumed (benedict-chat-resume-project-session id))
-                       (session (benedict-workspace-session resumed)))
-                  (should-not (benedict-workspace-issues resumed))
-                  (should (benedict-session-get session :benedict-approvals))
-                  (should (assq 'process benedict-workspace-extension-assemblers))
-                  (should (assq 'models benedict-workspace-extension-assemblers)))))
+                (setq resumed (benedict-chat-resume-project-session id :model model))
+                (should (benedict-session-get resumed :benedict-approvals))
+                (should (equal (benedict-session-tool-selection resumed) benedict-distro-coding-tools))))
           (require 'benedict-distro)
+          (when resumed (benedict-store-close-session resumed))
           (when (get-buffer " *fresh-resume*") (kill-buffer " *fresh-resume*"))
           (delete-directory root t))))))
 

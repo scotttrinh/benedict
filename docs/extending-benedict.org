@@ -86,9 +86,12 @@ conversation; load a selected tip and inspect its validated source history for
 project association.  Chat offers one ID per conversation, project matches first
 (or all conversations when none match), ordered by newest matching tip.  This
 ordering never selects a continuation, and inspection does not attach a writer.
-The existing workspace launch uses the same project runtime binding without
-writing a new association event; its recovery and publication guards remain in
-place until its later migration.
+The first-party chat uses store-backed kernel sessions with current model and
+configuration.  =benedict-store-select-tip= performs the read-only continuation
+check; pin its result across prompts before attaching a writer.  Live sessions
+are reused without applying current options again.  Legacy workspace constructors
+still have a separate live registry until their removal; do not open the same
+conversation through both lifecycles in one image.
 
 * Why extend Benedict
 

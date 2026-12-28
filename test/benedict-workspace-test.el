@@ -199,14 +199,7 @@
                 (should-not (benedict-workspace-ready-p resumed))
                 (let ((benedict-workspace-tool-profiles
                        '((replacement . benedict-workspace--all-tools))))
-                  (let ((buffer (benedict-chat-for-session
-                                 (benedict-workspace-session resumed))))
-                    (unwind-protect
-                        (with-current-buffer buffer
-                          (benedict-chat-repair-workspace
-                           new-root nil 'replacement t))
-                      (benedict-chat-detach (benedict-workspace-session resumed))
-                      (kill-buffer buffer)))
+                  (benedict-workspace-repair resumed :root new-root :tool-profile 'replacement)
                   (should (benedict-workspace-ready-p resumed))
                   (should (equal (plist-get
                                   (benedict-workspace-configuration-for-session
@@ -403,13 +396,7 @@
                   (should-not (benedict-session-get
                                (benedict-workspace-session resumed) :attached))
                   (should (zerop attached))
-                  (let ((buffer (benedict-chat-for-session
-                                 (benedict-workspace-session resumed))))
-                    (unwind-protect
-                        (with-current-buffer buffer
-                          (benedict-chat-repair-workspace nil nil nil t))
-                      (benedict-chat-detach (benedict-workspace-session resumed))
-                      (kill-buffer buffer)))
+                  (benedict-workspace-repair resumed :extensions '((available . nil)))
                   (should (benedict-workspace-ready-p resumed))
                   (should (= attached 1))
                   (should (equal (mapcar #'car
@@ -596,13 +583,6 @@
                      (properties (copy-tree (benedict-session-properties session))))
                 (should-error (benedict-workspace-repair workspace :extensions nil)
                               :type 'benedict-workspace-recovery-required)
-                (should-error
-                 (with-current-buffer (benedict-chat-for-session session)
-                   (unwind-protect
-                       (benedict-chat-repair-workspace nil nil nil t)
-                     (benedict-chat-detach session)
-                     (kill-buffer (current-buffer))))
-                 :type 'user-error)
                 (should (= attached 1))
                 (should (zerop cleaned))
                 (should (equal (benedict-workspace-configuration workspace) config))
@@ -632,36 +612,35 @@
           (delete-directory root t))))))
 
 (ert-deftest benedict-chat-shows-recovery-and-unknown-outcomes ()
-  "The chat transcript presents both recovery classes without hiding history."
+  "Chat displays unknown outcomes on a detached current continuation."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((root (make-temp-file "benedict-project-" t))
-             (model (benedict-provider-fake-model
-                     (benedict-provider-fake-script nil)))
-             (workspace (benedict-workspace-create :directory root :model model))
-             (session (benedict-workspace-session workspace))
+             (model (benedict-test-model))
+             (session (benedict-distro-new-session :directory root :model model :configure #'ignore))
              (id (benedict-session-id session))
              (call (benedict-entry-create
-                    :role 'assistant
-                    :content (list (benedict-block-tool-call
-                                    "unknown-1" 'write-something nil)))))
-        (benedict-session-append session call)
-        (benedict-store-on-entry-end session call)
-        (benedict-test-close-workspace-store workspace)
-        (delete-directory root t)
-        (let* ((resumed (benedict-workspace-resume
-                         id :tip (car (benedict-store-snapshot-tips
-                                       (benedict-store-snapshot id)))))
-               (buffer (benedict-chat-for-session
-                        (benedict-workspace-session resumed))))
-          (unwind-protect
+                    :role 'assistant :content (list (benedict-block-tool-call
+                                                    "unknown-1" 'write-something nil))))
+             resumed buffer)
+        (unwind-protect
+            (progn
+              (benedict-session-append session call)
+              (benedict-store-on-entry-end session call)
+              (benedict-store-close-session session)
+              (delete-directory root t)
+              (setq resumed (benedict-chat-resume-project-session
+                             id :model model :configure #'ignore :directory nil
+                             :tip (car (benedict-store-snapshot-tips
+                                        (benedict-store-snapshot id))))
+                    buffer (benedict-chat-buffer-for-session resumed))
               (with-current-buffer buffer
                 (let ((text (buffer-substring-no-properties (point-min) (point-max))))
-                  (should (string-match-p "Recovery required" text))
                   (should (string-match-p "Unknown tool outcomes" text))
-                  (should (string-match-p "write-something" text))))
-            (benedict-chat-detach (benedict-workspace-session resumed))
-            (kill-buffer buffer)))))))
+                  (should (string-match-p "write-something" text)))))
+          (when resumed (benedict-store-close-session resumed))
+          (when (buffer-live-p buffer) (kill-buffer buffer))
+          (when (file-directory-p root) (delete-directory root t)))))))
 
 (provide 'benedict-workspace-test)
 ;;; benedict-workspace-test.el ends here

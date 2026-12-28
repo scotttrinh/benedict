@@ -7,6 +7,8 @@
 (require 'test-helper)
 (require 'benedict-distro)
 
+(defconst benedict-workspace-choice-test--tools (benedict-tool-list))
+
 (defun benedict-workspace-choice-test--append (store text)
   "Append user TEXT to STORE."
   (benedict-store-append
@@ -56,6 +58,7 @@
 (ert-deftest benedict-workspace-choice-refresh-preview-compare-and-continue ()
   "Refresh discovers another writer; previews do not assemble or publish."
   (benedict-test-with-clean-registries
+    (dolist (tool benedict-workspace-choice-test--tools) (benedict-tool-register tool))
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
              (assemblies 0)
@@ -92,7 +95,8 @@
                   (benedict-store-close left)
                   (setq right-page (car (benedict-store-cursor right)))
                   (let ((steps '(session refresh inspect inspect-tip compare first second continue continue-tip)))
-                    (cl-letf (((symbol-function 'display-buffer)
+                    (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) (benedict-test-model)))
+                              ((symbol-function 'display-buffer)
                                (lambda (buffer &rest _) (push buffer buffers) nil))
                               ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer))
                               ((symbol-function 'completing-read)
@@ -147,18 +151,18 @@
                       (let ((default-directory root))
                         (setq selected (call-interactively #'benedict-chat-resume-project-session)))
                       (should-not steps)))
-                  (should (= assemblies 2))
-                  (should (benedict-workspace-unknown-tool-calls selected))
-                  (should (benedict-workspace-unknown-operations selected))
+                  (should (= assemblies 1))
+                  (should (benedict-session-get selected :benedict-unknown-tool-calls))
+                  (should (benedict-session-get selected :benedict-unknown-operations))
                   (should (member (benedict-entry-id left-entry)
                                   (mapcar #'benedict-entry-id
-                                          (benedict-session-path (benedict-workspace-session selected)))))
-                  (benedict-workspace-close selected)
+                                          (benedict-session-path selected))))
+                  (benedict-store-close-session selected)
                   (setq selected nil)
                   (let ((tips (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                     (should (= 2 (length tips)))
                     (should (seq-find (lambda (tip) (equal (car (benedict-store-tip-cursor tip)) right-page)) tips))))))
-          (when selected (benedict-workspace-close selected))
+          (when selected (benedict-store-close-session selected))
           (dolist (buffer buffers) (when (buffer-live-p buffer) (kill-buffer buffer)))
           (delete-directory root t))))))
 
@@ -196,6 +200,7 @@
 (ert-deftest benedict-workspace-choice-clean-and-live-are-silent ()
   "Interactive clean and live resumes do not ask for continuation choices."
   (benedict-test-with-clean-registries
+    (dolist (tool benedict-workspace-choice-test--tools) (benedict-tool-register tool))
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
              (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
@@ -204,7 +209,8 @@
         (unwind-protect
             (progn
               (benedict-workspace-close workspace)
-              (cl-letf (((symbol-function 'completing-read)
+              (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) (benedict-test-model)))
+                        ((symbol-function 'completing-read)
                          (lambda (prompt collection predicate require-match &rest _)
                            (if (string-prefix-p "Resume session:" prompt)
                                (progn
@@ -215,14 +221,14 @@
                         ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer)))
                 (let ((default-directory (file-name-as-directory directory)))
                   (setq resumed (call-interactively #'benedict-chat-resume-project-session))
-                  (setq buffer (benedict-chat-buffer-for-session (benedict-workspace-session resumed)))
+                  (setq buffer (benedict-chat-buffer-for-session resumed))
                   (should (equal (buffer-local-value 'default-directory buffer)
                                  (file-name-as-directory root)))
                   (should (equal default-directory (file-name-as-directory directory)))
                   (should (eq resumed (call-interactively #'benedict-chat-resume-project-session)))
                   (should (eq buffer (benedict-chat-buffer-for-session
-                                      (benedict-workspace-session resumed)))))))
-          (when resumed (benedict-workspace-close resumed))
+                                      resumed))))))
+          (when resumed (benedict-store-close-session resumed))
           (when (buffer-live-p buffer) (kill-buffer buffer))
           (delete-directory root t))))))
 

@@ -126,7 +126,7 @@
          (runs (expand-file-name "runs" root))
          (before "value=wrong\n")
          (after "value=right\n")
-         (session (benedict-workspace-session workspace))
+         (session workspace)
          (model (benedict-session-model session))
          (buffer (benedict-chat-buffer-for-session session))
          script)
@@ -220,9 +220,9 @@
 (defun benedict-installed-coding--fresh (root model profile previous-id)
   "Open a fresh chat at ROOT using MODEL and PROFILE, distinct from PREVIOUS-ID."
   (let* ((fresh (if profile
-                    (benedict-distro-new-project-session :directory root :model model :tool-profile profile)
+                    (benedict-distro-new-session :directory root :model model :configure profile)
                   (benedict-chat-new-project-session root model)))
-         (fresh-session (benedict-workspace-session fresh))
+         (fresh-session fresh)
          (fresh-buffer (benedict-chat-for-session fresh-session))
          (script (benedict-installed-coding--script model '(((:text "Fresh session ready."))))))
     (should-not (equal previous-id (benedict-session-id fresh-session)))
@@ -236,7 +236,7 @@
       (should-not (string-search "Investigate and fix the failing test" history)))
     (with-current-buffer fresh-buffer
       (should (string-search "Fresh session ready." (buffer-string))))
-    (benedict-workspace-close fresh)))
+    (benedict-store-close-session fresh)))
 
 (defun benedict-installed-artifacts-coding-start ()
   "Exercise the installed coding path on a disposable failing project."
@@ -249,19 +249,20 @@
                   (append benedict-installed-artifacts--queue (list thunk))))))
     (benedict-installed-coding--setup root)
     (let* ((workspace (benedict-chat-new-project-session root model))
-           (session (benedict-workspace-session workspace))
+           (session workspace)
            (id (benedict-session-id session)))
       (benedict-installed-coding--exercise workspace root)
       (with-temp-file (expand-file-name "coding-session-id" user-emacs-directory)
         (insert id))
-      (benedict-workspace-close workspace)
+      (benedict-store-close-session workspace)
       (benedict-installed-coding--fresh root model nil id))))
 
-(defun benedict-installed-coding--resume-choice (id &optional allow-clean)
+(defun benedict-installed-coding--resume-choice (id model &optional allow-clean)
   "Resume ID through chat; ALLOW-CLEAN also permits a single clean tip."
   (let* ((answers (list id "Continue" 'tip))
          (workspace
-          (cl-letf (((symbol-function 'display-buffer) (lambda (&rest _) nil))
+          (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) model))
+                    ((symbol-function 'display-buffer) (lambda (&rest _) nil))
                     ((symbol-function 'pop-to-buffer) (lambda (target &rest _) target))
                     ((symbol-function 'completing-read)
                      (lambda (prompt collection predicate require-match &rest _)
@@ -295,11 +296,11 @@
               (lambda (thunk)
                 (setq benedict-installed-artifacts--queue
                       (append benedict-installed-artifacts--queue (list thunk)))))
-             (workspace (benedict-installed-coding--resume-choice id))
-             (session (benedict-workspace-session workspace))
+             (workspace (benedict-installed-coding--resume-choice id model))
+             (session workspace)
              (buffer (benedict-chat-buffer-for-session session)))
         (benedict-installed-artifacts--drain)
-        (should (benedict-workspace-unknown-tool-calls workspace))
+        (should (benedict-session-get workspace :benedict-unknown-tool-calls))
         (let ((calls (apply #'append (mapcar #'benedict-entry-tool-calls
                                              (benedict-session-path session)))))
           (dolist (call-id '("search" "read" "start-failing" "wait-failing"
@@ -318,7 +319,7 @@
         (should (= (length (benedict-provider-fake-requests script)) 1))
         (should (equal (benedict-installed-coding--bytes runs) "run\nrun\n"))
         (with-current-buffer buffer (should (string-search "Resumed without replay." (buffer-string))))
-        (benedict-workspace-close workspace))
+        (benedict-store-close-session workspace))
       (should-not launched))))
 
 (defun benedict-installed-coding--dd2-model (id)
@@ -356,9 +357,9 @@
                            (list b-root b-file "BETA RULE")))
       (benedict-installed-coding--setup (car project) (nth 2 project))
       (with-temp-file (cadr project) (insert "old\n")))
-    (setq a (benedict-distro-new-project-session :directory a-root :model a-model :tool-profile 'coding)
-          b (benedict-distro-new-project-session :directory b-root :model b-model :tool-profile 'coding-with-eval)
-          as (benedict-workspace-session a) bs (benedict-workspace-session b)
+    (setq a (benedict-distro-new-session :directory a-root :model a-model :configure 'coding)
+          b (benedict-distro-new-session :directory b-root :model b-model :configure 'coding-with-eval)
+          as a bs b
           ab (benedict-chat-for-session as) bb (benedict-chat-for-session bs))
     (benedict-installed-coding--exercise a a-root)
     (benedict-installed-coding--fresh a-root a-model 'coding (benedict-session-id as))
@@ -440,8 +441,8 @@
                      "run\nrun\n")))
     (with-temp-file (expand-file-name "dd2-state" user-emacs-directory)
       (prin1 (list (benedict-session-id as) (benedict-session-id bs)) (current-buffer)))
-    (benedict-workspace-close a)
-    (benedict-workspace-close b)))
+    (benedict-store-close-session a)
+    (benedict-store-close-session b)))
 
 (defun benedict-installed-coding-dd2-resume ()
   "Resume both DD2 chats in a fresh Emacs and inspect their next requests."
@@ -455,10 +456,10 @@
          (benedict-core-defer-function
           (lambda (thunk) (setq benedict-installed-artifacts--queue
                                 (append benedict-installed-artifacts--queue (list thunk)))))
-         (a (benedict-installed-coding--resume-choice (car ids) t))
-         (b (benedict-installed-coding--resume-choice (cadr ids) t))
-         (as (benedict-workspace-session a))
-         (bs (benedict-workspace-session b))
+         (a (benedict-installed-coding--resume-choice (car ids) a-model t))
+         (b (benedict-installed-coding--resume-choice (cadr ids) b-model t))
+         (as a)
+         (bs b)
          (script-a (benedict-installed-coding--script a-model '(((:text "alpha resumed")))))
          (script-b (benedict-installed-coding--script b-model '(((:text "beta resumed"))))))
     (should (eq (benedict-session-model as) a-model))
@@ -468,7 +469,7 @@
     (benedict-installed-coding--wait as)
     (benedict-installed-coding--wait bs)
     (benedict-installed-coding--dd2-request script-a "ALPHA RULE" "BETA RULE" nil)
-    (benedict-installed-coding--dd2-request script-b "BETA RULE" "ALPHA RULE" t)
+    (benedict-installed-coding--dd2-request script-b "BETA RULE" "ALPHA RULE" nil)
     (let ((a-context (prin1-to-string (plist-get (benedict-provider-fake-last-request script-a) :entries)))
           (b-context (prin1-to-string (plist-get (benedict-provider-fake-last-request script-b) :entries))))
       (should (string-search "ALPHA SUMMARY" a-context))
@@ -477,8 +478,8 @@
       (should-not (string-search "ALPHA investigation" b-context)))
     (should (equal (benedict-installed-coding--bytes (expand-file-name "alpha/value.txt" default-directory)) "alpha fixed\n"))
     (should (equal (benedict-installed-coding--bytes (expand-file-name "beta/value.txt" default-directory)) "beta\n"))
-    (benedict-workspace-close a)
-    (benedict-workspace-close b)))
+    (benedict-store-close-session a)
+    (benedict-store-close-session b)))
 
 (provide 'benedict-installed-coding)
 ;;; benedict-installed-coding.el ends here

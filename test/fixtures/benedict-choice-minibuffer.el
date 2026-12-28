@@ -109,7 +109,7 @@
   (let (failure selected)
     (cl-letf (((symbol-function 'benedict-chat--conversation-ids)
                (lambda (&rest _) '("middle" "branch")))
-              ((symbol-function 'benedict-distro-resume-project-session)
+              ((symbol-function 'benedict-store-select-tip)
                (lambda (id &rest _) (setq selected id) nil)))
       (let ((minibuffer-setup-hook
              (cons (lambda ()

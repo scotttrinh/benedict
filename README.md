@@ -119,11 +119,13 @@ requires an explicit tip for competing or interrupted histories; such a
 choice acknowledges unknown outcomes, never restores grants or retries effects.
 Close idle sessions with `benedict-store-close-session`.
 
-The existing project-chat launch still uses workspace assembly until phase E of
-PLAN-003. Its live registry is separate from the store lifecycle registry: do
-not open the same conversation through both APIs in one Emacs image. The old
-workspace path still reconstructs its recorded configuration; the store API
-does not.
+The project-chat commands use these same store-backed sessions and return the
+kernel session. On resume, a live session and its buffer are reused without
+prompting for configuration. Otherwise chat inspects uncertain continuations,
+asks how to handle a missing project root, and selects a current model before
+attaching a writer. Historical profiles and grants are never replayed. The legacy
+workspace constructors still use a separate live registry until their removal;
+do not open one conversation through both lifecycles in the same image.
 
 ## Configure a provider
 
@@ -168,9 +170,8 @@ installing the distro does not register the gateway.
    and run `M-x benedict-chat-resume-project-session`; choose the session. A
    clean tip resumes directly; competing or interrupted histories offer
    inspection and an explicit continuation. Resuming does not replay operations
-   or restore grants, and does not undo project changes. The current workspace
-   launcher suggests the last model switch on the selected branch; if unavailable,
-   its recovery UI offers a replacement.
+   or restore grants, and does not undo project changes. Select a current model;
+   a missing project root requires relocation, detachment, or cancellation.
 
 The default `coding` profile offers `artifact-read`, `describe`, `edit-file`,
 `list-skills`, `load-skill`, `process-cancel`, `process-inspect`, `process-start`,
@@ -186,30 +187,24 @@ larger model (`C-c C-m`) if the hard context budget is exhausted.
 
 ## Local profiles
 
-Register a named profile in your init file after requiring the distro. This
-example offers only introspection and creates a chat using that profile; it does
-not modify Benedict:
+A configuration is an ordinary function of one session. For example:
 
 ```elisp
-(benedict-workspace-register-tool-profile
- 'my-restricted (lambda () '(describe)))
+(defun my-benedict-restricted (session)
+  (benedict-distro-coding session)
+  (setf (benedict-session-tool-selection session) '(describe)))
 
 (defun my-benedict-restricted-chat ()
   (interactive)
-  (let* ((directory (read-directory-name "Project directory: " default-directory nil t))
-         (model (benedict-models-read "Model: "))
-         (workspace (benedict-distro-new-project-session
-                     :directory directory :model model :tool-profile 'my-restricted)))
-    (pop-to-buffer
-     (benedict-chat-for-session (benedict-workspace-session workspace)))))
+  (let ((session (benedict-chat-new-project-session
+                  (read-directory-name "Project directory: " default-directory nil t)
+                  (benedict-models-read "Model: ") #'my-benedict-restricted)))
+    (pop-to-buffer (benedict-chat-for-session session))))
 ```
 
-Run `M-x my-benedict-restricted-chat`. To opt into eval instead, use the same
-constructor with `:tool-profile 'coding-with-eval`; that profile adds
-`eval-elisp` to the coding tools. Review its form and authority before approval.
-Profiles are recorded with sessions: keep your local profile registered under
-the same name on restart so it can be resolved when resuming. A restricted
-profile limits offered tools, not the authority of other Emacs code.
+For eval, pass `coding-with-eval` as the configuration instead. Review its form
+and authority before approval. Supply current configuration again on resume;
+restricting offered tools does not limit other Emacs code.
 
 ## Development and offline checks
 

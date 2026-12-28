@@ -72,7 +72,6 @@
 (require 'benedict-project)
 (require 'benedict-store)
 (require 'benedict-skills)
-(require 'benedict-workspace)
 (require 'benedict-approvals)
 (require 'flymake)
 (require 'vui)
@@ -80,8 +79,8 @@
 (require 'benedict-chat-blocks)
 (require 'benedict-chat-render)
 
-(declare-function benedict-distro-new-project-session "benedict-distro")
-(declare-function benedict-distro-resume-project-session "benedict-distro")
+(declare-function benedict-distro-new-session "benedict-distro")
+(declare-function benedict-distro-resume-session "benedict-distro")
 
 ;;;; Buffer-local state
 
@@ -398,18 +397,6 @@ and a full rebuild is both correct and, being user-initiated, rare."
              (buffer-name))
   (dolist (entry (benedict-session-path session))
     (benedict-chat--append-entry session entry))
-  (when-let* ((issues (benedict-session-get session :benedict-recovery-issues)))
-    (vui-stream-append
-     benedict-chat--handle
-     (vui-text
-      (concat "Recovery required:\n"
-              (mapconcat (lambda (issue)
-                           (format "  • %s  [actions: %s; run M-x benedict-chat-repair-workspace]"
-                                   (plist-get issue :message)
-                                   (mapconcat #'symbol-name
-                                              (plist-get issue :actions) ", ")))
-                         issues "\n") "\n")
-      :face 'warning)))
   (when-let* ((calls (benedict-session-get session :benedict-unknown-tool-calls)))
     (vui-stream-append
      benedict-chat--handle
@@ -894,32 +881,28 @@ while silently dropping every component row."
 Interactively, reads TEXT in the minibuffer.  During a run the kernel
 queues it as steering rather than starting a second run, so this is the
 same command whether the agent is idle or working.  Signal `user-error'
-for a closed workspace or unresolved recovery issues."
+for a closed stored session."
   (interactive (list (read-string "Benedict: ")))
   (let ((session (benedict-chat--session-or-error)))
-    (when-let* ((workspace (benedict-session-get session :benedict-workspace))
-                ((benedict-workspace-closed workspace)))
-      (user-error "Workspace is closed"))
-    (when-let* ((issues (benedict-session-get session :benedict-recovery-issues)))
-      (user-error "Resolve workspace recovery first: %s"
-                  (mapconcat (lambda (issue) (plist-get issue :message)) issues "; ")))
+    (when (benedict-store-session-closed-p session)
+      (user-error "Session is closed"))
     (unless (string-empty-p (string-trim text))
       (benedict-session-submit session text))))
 
 ;;;###autoload
-(defun benedict-chat-new-project-session (directory model)
-  "Create and display a durable project session for DIRECTORY using MODEL.
-
-Interactively, DIRECTORY defaults to the current project and MODEL is read as
-a provider-prefixed model name.  Return the created workspace."
+(defun benedict-chat-new-project-session (directory model &optional configure)
+  "Create and display a stored session for DIRECTORY using resolved MODEL.
+CONFIGURE is a current session configuration function or name, defaulting to
+`coding'.  Interactively select DIRECTORY and MODEL.  Return the kernel session;
+propagate conditions from `benedict-distro-new-session'."
   (interactive
    (list (read-directory-name "Project directory: " default-directory nil t)
          (benedict-models-read "Model: ")))
-  (let* ((workspace (benedict-distro-new-project-session
-                     :directory directory :model model))
-         (buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
+  (let* ((session (benedict-distro-new-session :directory directory :model model
+                                              :configure (or configure 'coding)))
+         (buffer (benedict-chat-for-session session)))
     (when (called-interactively-p 'interactive) (pop-to-buffer buffer))
-    workspace))
+    session))
 
 (defun benedict-chat--choice-transcript (tip)
   "Load TIP without attaching a writer or assembling extensions."
@@ -1070,17 +1053,19 @@ A nil ROOT includes all histories.  Recency never selects a continuation."
     (mapcar #'car (sort rows (lambda (a b) (time-less-p (cdr b) (cdr a)))))))
 
 ;;;###autoload
-(defun benedict-chat-resume-project-session (session-id)
-  "Resume and display stored SESSION-ID without replaying side effects.
-
-Interactively, offer conversations with a tip in the current project, ordered
-by the newest matching tip.  If none match, offer all stored conversations.
-A single clean tip resumes without a continuation prompt; otherwise offer read-only inspection,
-comparison, overview, refresh, explicit continuation, and cancel, returning nil
-on cancel.  Use \\[scroll-other-window] in the minibuffer to scroll the current
-view.  Return the reconstructed or live workspace.  A noninteractive ambiguous
-resume signals `benedict-workspace-choice-required' with the tips as condition
-data."
+(cl-defun benedict-chat-resume-project-session
+    (session-id &key model configure tip (directory nil directory-supplied-p)
+                (system-prompt nil system-prompt-supplied-p))
+  "Resume and display SESSION-ID under current MODEL and CONFIGURE.
+MODEL must be a resolved model; CONFIGURE defaults to `coding'.  SYSTEM-PROMPT
+replaces the default, including with nil.  TIP explicitly
+selects a continuation.  Omitted DIRECTORY retains the recorded project; an
+explicit nil detaches and a directory relocates.  Live sessions are returned
+unchanged without prompting or reconfiguration.  Interactively choose a session,
+inspect or compare interrupted histories, choose a missing-root resolution and
+select a current model.  Return the kernel session, or nil on cancellation.
+Propagate `benedict-store-choice-required', `benedict-project-error', and other
+conditions from `benedict-distro-resume-session'."
   (interactive
    (let* ((root (ignore-errors (benedict-project-root default-directory)))
           (ids (or (and root (benedict-chat--conversation-ids root))
@@ -1095,71 +1080,38 @@ data."
                 (complete-with-action action ids string predicate)))
             nil t nil nil (car ids)))))
   (let* ((interactivep (called-interactively-p 'any))
-         (workspace
-          (condition-case condition
-              (benedict-distro-resume-project-session session-id)
-            (benedict-workspace-choice-required
-             (if (not interactivep)
-                 (signal (car condition) (cdr condition))
-               (when-let* ((tip (benedict-chat--choose-continuation session-id (cadr condition))))
-                 (benedict-distro-resume-project-session session-id :tip tip)))))))
-    (when workspace
-      (let ((buffer (benedict-chat-for-session (benedict-workspace-session workspace))))
-        (when interactivep (pop-to-buffer buffer)))
-      workspace)))
-
-;;;###autoload
-(defun benedict-chat-repair-workspace (root model tool-profile disable-extensions)
-  "Repair the current chat workspace and redraw its recovery state.
-
-ROOT, MODEL, and TOOL-PROFILE replace recorded values when non-nil.
-DISABLE-EXTENSIONS removes only extension names represented by current
-extension recovery issues and preserves other configured extensions.
-Interactively, prompt only for recovery categories currently present.  Signal
-`user-error' outside a recoverable workspace chat buffer and
-`benedict-workspace-closed' if that workspace has been retired."
-  (interactive
-   (let* ((session (benedict-chat--session-or-error))
-          (workspace (benedict-session-get session :benedict-workspace))
-          (kinds (mapcar (lambda (issue) (plist-get issue :kind))
-                         (and workspace (benedict-workspace-issues workspace)))))
-     (unless workspace (user-error "This chat has no project workspace"))
-     (list (when (memq 'root kinds)
-             (read-directory-name "Replacement project root: "))
-           (when (memq 'model kinds)
-             (read-string "Replacement model (provider/model): "))
-           (when (memq 'tools kinds)
-             (intern (completing-read
-                      "Replacement tool profile: "
-                      (mapcar (lambda (entry) (symbol-name (car entry)))
-                              benedict-workspace-tool-profiles)
-                      nil t)))
-           (and (memq 'extension kinds)
-                (y-or-n-p "Disable unavailable extensions? ")))))
-  (let* ((session (benedict-chat--session-or-error))
-         (workspace (benedict-session-get session :benedict-workspace))
-         replacements)
-    (unless workspace (user-error "This chat has no project workspace"))
-    (unless (benedict-workspace-issues workspace)
-      (user-error "This workspace has no active recovery issues"))
-    (when root (setq replacements (append replacements (list :root root))))
-    (when model (setq replacements (append replacements (list :model model))))
-    (when tool-profile
-      (setq replacements (append replacements (list :tool-profile tool-profile))))
-    (when disable-extensions
-      (let* ((missing (mapcar (lambda (issue) (plist-get issue :value))
-                              (seq-filter
-                               (lambda (issue)
-                                 (eq (plist-get issue :kind) 'extension))
-                               (benedict-workspace-issues workspace))))
-             (kept (seq-remove
-                    (lambda (extension) (memq (car extension) missing))
-                    (plist-get (benedict-workspace-configuration workspace)
-                               :extensions))))
-        (setq replacements (append replacements (list :extensions kept)))))
-    (apply #'benedict-workspace-repair workspace replacements)
-    (benedict-chat-revert)
-    workspace))
+         (live (benedict-store-live-session session-id))
+         (selected tip) cancelled)
+    (when (and interactivep (not live))
+      (setq selected
+            (condition-case condition
+                (benedict-store-select-tip session-id nil tip)
+              (benedict-store-choice-required
+               (benedict-chat--choose-continuation session-id (cadr condition)))))
+      (if (null selected)
+          (setq cancelled t)
+        (let* ((transcript (benedict-chat--choice-transcript selected))
+               (root (benedict-project-history-root
+                      (benedict-store-transcript-history transcript))))
+          (when (and (not directory-supplied-p) root (not (file-directory-p root)))
+            (pcase (completing-read
+                    (format "Project %s is missing: " root)
+                    '("Relocate" "Detach" "Cancel") nil t)
+              ("Relocate" (setq directory (read-directory-name "Replacement project: " nil nil t)
+                                directory-supplied-p t))
+              ("Detach" (setq directory nil directory-supplied-p t))
+              (_ (setq cancelled t)))))
+        (unless cancelled
+          (setq model (benedict-models-read "Model: ")))))
+    (unless cancelled
+      (let* ((args (append (list session-id :model model :configure (or configure 'coding)
+                                 :tip selected)
+                           (when directory-supplied-p (list :directory directory))
+                           (when system-prompt-supplied-p (list :system-prompt system-prompt))))
+             (session (or live (apply #'benedict-distro-resume-session args)))
+             (buffer (benedict-chat-for-session session)))
+        (when interactivep (pop-to-buffer buffer))
+        session))))
 
 ;;;###autoload
 (defun benedict-chat-abort ()

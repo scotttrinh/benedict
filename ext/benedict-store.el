@@ -965,6 +965,22 @@ session-local persistence hooks and continue writing after this call."
          (benedict-store--private-directory (or directory (benedict-store--directory)) create))
         id))
 
+(defun benedict-store-live-session (id &optional directory)
+  "Return the live session for conversation ID in DIRECTORY, or nil.
+DIRECTORY defaults to the current store directory.  Signal `benedict-store-error'
+for an invalid ID or store directory."
+  (gethash (benedict-store--session-key directory id) benedict-store--live))
+
+(defun benedict-store-session-live-p (session)
+  "Return non-nil if SESSION is registered as a live store session."
+  (let ((key (benedict-session-get session :benedict-store-live-key)))
+    (and key (eq session (gethash key benedict-store--live)))))
+
+(defun benedict-store-session-closed-p (session)
+  "Return non-nil when a store-managed SESSION has been retired."
+  (and (benedict-session-get session :benedict-store-live-key)
+       (not (benedict-store-session-live-p session))))
+
 (defun benedict-store-published-head-p (session)
   "Return non-nil when SESSION's active head is published by an active writer."
   (let ((store (benedict-store-for-session session)))
@@ -1082,6 +1098,25 @@ propagate configuration and setup conditions."
   (benedict-store--start-session (benedict-store-create :directory directory)
                                  model tools system-prompt setup cleanup))
 
+(defun benedict-store-select-tip (id &optional directory tip)
+  "Select a read-only validated continuation of ID in DIRECTORY.
+TIP explicitly acknowledges uncertainty.  Without it require one sealed tip
+without unknown outcomes.  Signal `benedict-store-choice-required' with the
+available tips otherwise, and `benedict-store-error' for invalid history.
+No writer is attached and no history is changed."
+  (let* ((tips (benedict-store-snapshot-tips
+                (benedict-store-snapshot id :directory directory)))
+         (selected (or tip (and (= (length tips) 1) (car tips))))
+         (history (and selected (benedict-store-load id :directory directory :tip selected)))
+         (source (and history (benedict-store-transcript-history history))))
+    (unless (or tip
+                (and selected (benedict-store-tip-sealed selected)
+                     (let ((probe (benedict-session-create :transcript history)))
+                       (and (null (benedict-recovery-unknown-tool-calls probe source))
+                            (null (benedict-recovery-unknown-operations probe source))))))
+      (signal 'benedict-store-choice-required (list tips)))
+    selected))
+
 (cl-defun benedict-store-resume-session (id &key directory tip model tools system-prompt setup prepare cleanup)
   "Return the live session for ID, or continue its selected history under DIRECTORY.
 A live session is returned unchanged before examining TIP or configuration.
@@ -1098,17 +1133,8 @@ for invalid histories or ownership, and propagate configuration conditions."
   (let* ((key (benedict-store--session-key directory id))
          (live (gethash key benedict-store--live)))
     (or live
-        (let* ((tips (benedict-store-snapshot-tips
-                      (benedict-store-snapshot id :directory (car key))))
-               (selected (or tip (and (= (length tips) 1) (car tips))))
-               (history (and selected (benedict-store-load id :directory (car key) :tip selected)))
-               (source (and history (benedict-store-transcript-history history))))
-          (unless (or tip
-                      (and selected (benedict-store-tip-sealed selected)
-                           (let ((probe (benedict-session-create :transcript history)))
-                             (and (null (benedict-recovery-unknown-tool-calls probe source))
-                                  (null (benedict-recovery-unknown-operations probe source))))))
-            (signal 'benedict-store-choice-required (list tips)))
+        (let* ((selected (benedict-store-select-tip id (car key) tip))
+               (history (benedict-store-load id :directory (car key) :tip selected)))
           (when prepare (funcall prepare history))
           (let ((current (benedict-session-create :transcript history :model model :tools tools
                                                   :system-prompt system-prompt)))
