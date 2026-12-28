@@ -4,7 +4,8 @@
 B2 was verified at `1839331` with 849/849 offline tests and lint passing.
 C1 was verified at `444e986` with 859/859 offline tests and lint passing.
 C2 was verified at `b1f4fcc` with 881/881 offline tests and lint passing.
-C3 packaging has focused verification; phases D–G remain open.
+C3 was verified at `16f96a4` with 883/883 offline tests, lint and GitHub
+verification passing. D1 has focused verification; D2 and phases E–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -144,15 +145,27 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   reconsideration, project/user precedence, skill loading and contained resources
   without a writer, compact or store; the full-distro installed cases remain.
   The packaging suite passed 10/10, the association, project context, skills and
-  compact suites passed 64/64, and lint passed. Full-suite integration remains for
-  the parent run; these checks use Emacs 31.1, not the 29.1 floor.
+  compact suites passed 64/64, and lint passed. At `16f96a4` the full offline
+  suite passed 883/883, lint passed and GitHub verification passed. These checks
+  use Emacs 31.1, not the 29.1 floor.
 
 ## D. Current model and quiet budgets — SPEC-003 §§2, 5
 
-- Remove `benedict-models--workspace-config` and workspace mutation from model
-  switching. Retain model provenance and controls. Migrate any resume callers
+- **D1:** Remove `benedict-models--workspace-config` and workspace mutation from
+  model switching. Retain model provenance and controls. Migrate resume callers
   relying on the snapshot to explicit model choice or the switch event.
-- Stop `benedict-budget--prepare` publishing routine estimates. Keep estimation,
+- **D1 evidence:** The public switch test first failed because its note contained
+  `:benedict-workspace`; after removal the model suite passed 21/21. The expanded
+  model, workspace, choice, live, compact, store lifecycle and headless suites
+  passed 113/113, including selected-branch switches, configuration precedence,
+  root repair, unavailable models and explicit current store configuration. The packaging suite passed
+  12/12, including separately installed models and headless without workspace,
+  and compacted installed chat resume. Lint passed. These use Emacs 31.1, not
+  the 29.1 floor; the parent runs the full suite. The transitional workspace
+  launcher still assembles recorded workspace settings until E; it only uses the
+  branch switch as a model suggestion, and its recovery flow handles an
+  unavailable suggestion. The standalone store lifecycle does not replay it.
+- **D2:** Stop `benedict-budget--prepare` publishing routine estimates. Keep estimation,
   hard stops and warning transitions. Test the accessor separately from the UI.
 - **Exit:** Switch models without workspace installed. Multiple normal requests
   add no estimate entries; warn once on crossing, re-arm below threshold, and

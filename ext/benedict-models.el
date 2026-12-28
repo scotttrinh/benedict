@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 Scott Trinh
 ;; Author: Scott Trinh <scott@scotttrinh.com>
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-retry "0.1.0") (benedict-workspace "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (benedict "0.1.0") (benedict-retry "0.1.0"))
 ;; Keywords: tools, convenience, ai
 ;; URL: https://github.com/scotttrinh/benedict
 
@@ -22,7 +22,6 @@
 (require 'benedict-provider)
 (require 'benedict-session)
 (require 'benedict-retry)
-(require 'benedict-workspace)
 
 (define-error 'benedict-models-error "Benedict model selection error" 'benedict-error)
 (define-error 'benedict-models-incompatible
@@ -166,11 +165,6 @@ Signal `benedict-models-error' for invalid metadata or identity, or
             (list (benedict-models-spec model) "does not support tools")))
   model)
 
-(defun benedict-models--workspace-config (session model)
-  "Return SESSION's workspace config updated for MODEL, or nil."
-  (when-let* ((config (benedict-workspace-configuration-for-session session)))
-    (plist-put config :model (benedict-models-spec model))))
-
 (defun benedict-models--controls-for (session model)
   "Return SESSION controls that MODEL explicitly supports."
   (let ((controls (benedict-models-controls session)) kept)
@@ -183,13 +177,14 @@ Signal `benedict-models-error' for invalid metadata or identity, or
     kept))
 
 (defun benedict-models-switch (session model)
-  "Switch idle SESSION to MODEL, persist it, and return MODEL.
+  "Mutate idle SESSION to use MODEL and return MODEL.
 
 MODEL is a model record or provider-prefixed name.  Cancels a pending automatic
-retry before changing the selection.  Appends a non-context transcript note so
-the switch remains visible after restart.  Signal `user-error' when SESSION is
-active, `benedict-models-error' for invalid metadata or identity, and
-`benedict-models-incompatible' for unsupported capabilities."
+retry before changing the selection.  Appends a non-context transcript note
+recording provenance, not configuration; persistence depends on the session's
+writer.  Signal `user-error' when SESSION is active, `benedict-models-error'
+for invalid metadata or identity, and `benedict-models-incompatible' for
+unsupported capabilities."
   (unless (and (eq (benedict-session-state session) 'idle)
                (null (benedict-session-run session)))
     (user-error "Cannot switch models while the Benedict session is active"))
@@ -197,7 +192,6 @@ active, `benedict-models-error' for invalid metadata or identity, and
          (resolved (benedict-models--validate-selection
                     session (benedict-model-resolve model) model))
          (old (benedict-session-model session))
-         (config (benedict-models--workspace-config session resolved))
          (switch (list :from (and old (benedict-models-spec old))
                        :to (benedict-models-spec resolved))))
     ;; Catalog resolution and capability checks are provider/extension code and
@@ -212,15 +206,11 @@ active, `benedict-models-error' for invalid metadata or identity, and
     ;; A setting is meaningful only while the selected model advertises it.
     (benedict-session-put session :benedict-model-controls
                           (benedict-models--controls-for session resolved))
-    (when config
-      (when-let ((workspace (benedict-session-get session :benedict-workspace)))
-        (setf (benedict-workspace-configuration workspace) config)))
     (benedict-session-note
      session
      (format "Switched model from %s to %s"
              (or (plist-get switch :from) "none") (plist-get switch :to))
-     (append (when config (list :benedict-workspace config))
-             (list :benedict-model-switch switch)))
+     (list :benedict-model-switch switch))
     resolved))
 
 (defun benedict-models-controls (session)

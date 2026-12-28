@@ -167,8 +167,8 @@ Idempotent, because `add-hook' with a named function is."
 (defun benedict-headless-switch-model (session model)
   "Switch idle SESSION to MODEL and return its new current-status plist.
 
-Uses the same capability validation, retry cancellation, persistence, and
-transcript note as the interactive frontend."
+Uses the same capability validation, retry cancellation, and provenance note
+as the interactive frontend.  Persistence depends on SESSION's writer."
   (benedict-models-switch session model)
   (benedict-models-current session))
 

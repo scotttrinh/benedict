@@ -189,6 +189,22 @@ visited before the summary so compacting a configuration does not lose it."
         (setq configuration config)))
     (copy-tree configuration)))
 
+(defun benedict-workspace--model-from-history (transcript)
+  "Return the latest model suggestion in validated TRANSCRIPT's selected history.
+A later workspace configuration supersedes an earlier switch.  Compacted source
+history is included.  Malformed switch metadata is ignored."
+  (let (model)
+    (dolist (entry (benedict-compact-transcript-history transcript))
+      (when-let* ((config (benedict-entry-meta-get entry :benedict-workspace))
+                  ((proper-list-p config)))
+        (setq model (plist-get config :model)))
+      (let* ((switch (benedict-entry-meta-get entry :benedict-model-switch))
+             (to (and (proper-list-p switch) (plist-get switch :to))))
+        (when (and (stringp to) (not (string-empty-p to))
+                   (benedict-workspace--durable-data-p to))
+          (setq model to))))
+    model))
+
 (defun benedict-workspace-configuration-for-session (session)
   "Return SESSION's latest active durable workspace configuration, or nil.
 For stored sessions, reconstruct it from validated summary source history.
@@ -287,16 +303,17 @@ processes, windows, overlays, and hash tables are not durable configuration."
   "Return an actionable recovery issue for KIND, VALUE, MESSAGE, and ACTIONS."
   (list :kind kind :value value :message message :actions actions))
 
-(defun benedict-workspace--resolve (config)
-  "Resolve CONFIG against current registries as (MODEL TOOLS ISSUES)."
-  (let (model tools issues)
+(defun benedict-workspace--resolve (config &optional model-spec)
+  "Resolve CONFIG and optional MODEL-SPEC against current registries.
+Return (MODEL TOOLS ISSUES)."
+  (let ((model-spec (or model-spec (plist-get config :model))) model tools issues)
     (condition-case error
-        (setq model (benedict-model-resolve (plist-get config :model)))
+        (setq model (benedict-model-resolve model-spec))
       (error
        (push (benedict-workspace--issue
-              'model (plist-get config :model)
+              'model model-spec
               (format "Model %s is unavailable: %s"
-                      (plist-get config :model) (error-message-string error))
+                      model-spec (error-message-string error))
               'choose-model 'browse-history)
              issues)))
     (if-let* ((resolver (alist-get (plist-get config :tool-profile)
@@ -493,11 +510,12 @@ DIRECTORY selects the store directory, not the recorded project root.  Live
 workspaces take precedence over TIP and snapshot discovery.  Otherwise TIP
 selects a position; without it require one sealed tip with no unresolved calls,
 approvals, or processes, or signal `benedict-workspace-choice-required' with
-the snapshot tips as data.  Missing roots, models, profiles, and extensions
-become actionable issues.  Recorded forms are never evaluated, unknown calls
-are not replayed, and project changes remain shared across histories.  Signal `benedict-workspace-config-error' when
-no supported configuration exists, and propagate store conditions for invalid
-histories."
+the snapshot tips as data.  The latest selected-branch switch suggests the model;
+a later workspace configuration supersedes it.  Missing roots, models, profiles,
+and extensions become actionable issues.  Recorded forms are never evaluated,
+unknown calls are not replayed, and project changes remain shared across
+histories.  Signal `benedict-workspace-config-error' when no supported
+configuration exists, and propagate store conditions for invalid histories."
   (or (gethash (benedict-workspace--key directory session-id) benedict-workspace--live)
       (let* ((tips (benedict-store-snapshot-tips
                     (benedict-store-snapshot session-id :directory directory)))
@@ -517,7 +535,8 @@ histories."
                       (or (benedict-workspace--configuration-from-history transcript)
                           (signal 'benedict-workspace-config-error
                                   (list "No workspace configuration" session-id)))))
-             (resolved (benedict-workspace--resolve config))
+             (resolved (benedict-workspace--resolve
+                        config (benedict-workspace--model-from-history transcript)))
              (issues (nth 2 resolved))
              (root (plist-get config :root))
              (store (benedict-store-continue tip))
@@ -566,7 +585,8 @@ histories."
 
 REPLACEMENTS is a plist accepting `:root', `:model', `:tool-profile',
 `:system-prompt', and `:extensions'.  Omitted fields keep their recorded
-values; supplying an empty extension list removes every configured extension.
+values except that MODEL defaults to the current selected model or unresolved
+model issue.  Supplying an empty extension list removes every configured extension.
 The candidate is fully
 validated and resolved before any assembler runs.  On success, mutate the
 workspace and its session, persist the repaired versioned configuration as a
@@ -583,7 +603,14 @@ when reconstruction is not successful."
             (list "Workspace has no active recovery issues")))
   (benedict-store-verify-publication (benedict-workspace-session workspace))
   (let* ((old (benedict-workspace-configuration workspace))
-         (config (copy-tree old)))
+         (config (copy-tree old))
+         (current (benedict-session-model (benedict-workspace-session workspace)))
+         (model-issue (seq-find (lambda (issue) (eq (plist-get issue :kind) 'model))
+                                (benedict-workspace-issues workspace))))
+    (when (or current model-issue)
+      (setq config (plist-put config :model
+                              (if current (benedict-workspace--model-spec current)
+                                (plist-get model-issue :value)))))
     (dolist (key '(:root :model :tool-profile :system-prompt :extensions))
       (when (plist-member replacements key)
         (setq config (plist-put config key (copy-tree (plist-get replacements key))))))

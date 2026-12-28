@@ -95,7 +95,7 @@
     (benedict-models
      :feature benedict-models :files ("ext/benedict-models.el")
      :requires ((emacs "29.1") (benedict "0.1.0")
-                (benedict-retry "0.1.0") (benedict-workspace "0.1.0")))
+                (benedict-retry "0.1.0")))
     (benedict-headless
      :feature benedict-headless :files ("ui/benedict-headless.el")
      :requires ((emacs "29.1") (benedict "0.1.0")

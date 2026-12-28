@@ -83,6 +83,26 @@
             (should-not (locate-library library))))
       (delete-directory directory t))))
 
+(defun benedict-installed-artifacts-models (artifacts &optional headless)
+  "Install ARTIFACTS and switch without workspace, via HEADLESS when non-nil."
+  (mapc #'package-install-file artifacts)
+  (require 'benedict-models)
+  (when headless (require 'benedict-headless))
+  (should-not (locate-library "benedict-workspace"))
+  (should-not (featurep 'benedict-workspace))
+  (let* ((old (benedict-model-create :id "old" :provider 'fixture :api 'fixture))
+         (new (benedict-model-create :id "new" :provider 'fixture :api 'fixture))
+         (session (benedict-session-create :model old)))
+    (if headless
+        (should (eq new (plist-get (benedict-headless-switch-model session new) :model)))
+      (should (eq new (benedict-models-switch session new))))
+    (should (eq new (benedict-session-model session)))
+    (let ((note (car (last (benedict-session-path session)))))
+      (should (equal (benedict-entry-meta-get note :benedict-model-switch)
+                     '(:from "fixture/old" :to "fixture/new")))
+      (should-not (benedict-entry-meta-get note :benedict-workspace))))
+  (mapc #'benedict-installed-artifacts--path '(benedict benedict-retry benedict-models)))
+
 (defun benedict-installed-artifacts-project (artifacts)
   "Install only ARTIFACTS and exercise project instructions and skills."
   (mapc #'package-install-file artifacts)

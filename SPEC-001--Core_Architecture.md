@@ -2176,10 +2176,10 @@ Current status is the selected model plus usage from the latest assistant entry.
 `benedict-models-switch` accepts only an idle session.  It cancels and forgets
 any pending automatic retry before replacing the model, rejects a model that
 explicitly declares no tool support when the session exposes tools, and appends
-a non-context note containing the old and new provider-prefixed names.  For a
-project workspace, that note also carries the complete updated
-`:benedict-workspace` configuration.  Store observation therefore makes the
-selection durable with its visible explanation, and resume resolves it afresh.
+a non-context `:benedict-model-switch` note containing the old and new
+provider-prefixed names.  This is provenance, not a workspace configuration
+snapshot.  A writer may persist it; a resume caller supplies current behavior and
+may use the selected branch's last switch as a model suggestion (SPEC-003 §2).
 The next request lowers the same canonical transcript through the target model
 using §7.8; switching adds no pairwise conversion path.
 Catalog lookup and capability validation may call provider or extension code.

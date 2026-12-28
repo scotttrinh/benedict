@@ -60,7 +60,8 @@ For projects without persistence, install only `benedict` and `benedict-project`
 The project artifact contains both the `benedict-project` and `benedict-skills`
 libraries; there is no separate skills artifact. Instructions and skills work
 without a store or writer. When compaction is installed, project context uses its
-validated history reconstruction.
+validated history reconstruction. `benedict-models` can also be installed with its
+kernel, transport and retry dependencies without installing a workspace.
 
 Markdown highlighting is optional. Nix supplies the `markdown` and
 `markdown-inline` tree-sitter grammars. Outside Nix, install both explicitly
@@ -143,7 +144,9 @@ installing the distro does not register the gateway.
    and run `M-x benedict-chat-resume-project-session`; choose the session. A
    clean tip resumes directly; competing or interrupted histories offer
    inspection and an explicit continuation. Resuming does not replay operations
-   or restore grants, and does not undo project changes.
+   or restore grants, and does not undo project changes. The current workspace
+   launcher suggests the last model switch on the selected branch; if unavailable,
+   its recovery UI offers a replacement.
 
 The default `coding` profile offers `artifact-read`, `describe`, `edit-file`,
 `list-skills`, `load-skill`, `process-cancel`, `process-inspect`, `process-start`,

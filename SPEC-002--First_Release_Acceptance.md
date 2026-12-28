@@ -72,8 +72,9 @@ or outside-root targets, including escaping links, remain inert.
 The documented setup registers a real provider without adding a provider dependency to
 `benedict`. No provider, no usable models, and no credential each produce an actionable
 message. One malformed model record cannot hide healthy models. With a failed catalog
-fetch, usable cached or built-in choices remain available. An idle model switch survives
-restart and the next assistant entry records the model actually used.
+fetch, usable cached or built-in choices remain available. An idle model switch is
+recorded as provenance; a resume may suggest it while current configuration selects
+the model. The next assistant entry records the model actually used (SPEC-003 §2).
 
 A transient HTTP failure uses the installed retry policy, shows that another attempt is
 pending, and respects the retry limit. An authentication failure does not retry

@@ -108,6 +108,32 @@
            root `(benedict-installed-artifacts-store ',artifacts)))
       (delete-directory root t))))
 
+(ert-deftest benedict-packaging-models-installs-without-workspace ()
+  "Installed models switches independently of the workspace package."
+  (let ((root (make-temp-file "benedict-installed-models-" t)))
+    (unwind-protect
+        (let ((artifacts
+               (mapcar (lambda (spec)
+                         (benedict-package-build spec (expand-file-name "tarballs" root)))
+                       (benedict-packaging-test--dependency-closure
+                        (benedict-packaging-test--spec 'benedict-models)))))
+          (benedict-packaging-test--installed-child
+           root `(benedict-installed-artifacts-models ',artifacts)))
+      (delete-directory root t))))
+
+(ert-deftest benedict-packaging-headless-installs-without-workspace ()
+  "Installed headless model selection has no transitive workspace dependency."
+  (let ((root (make-temp-file "benedict-installed-headless-" t)))
+    (unwind-protect
+        (let ((artifacts
+               (mapcar (lambda (spec)
+                         (benedict-package-build spec (expand-file-name "tarballs" root)))
+                       (benedict-packaging-test--dependency-closure
+                        (benedict-packaging-test--spec 'benedict-headless)))))
+          (benedict-packaging-test--installed-child
+           root `(benedict-installed-artifacts-models ',artifacts t)))
+      (delete-directory root t))))
+
 (ert-deftest benedict-packaging-project-installs-with-kernel-alone ()
   "Project instructions and skills work without compact or store installed."
   (let ((root (make-temp-file "benedict-installed-project-" t)))
