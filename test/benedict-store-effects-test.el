@@ -1,20 +1,19 @@
-;;; benedict-workspace-effects-test.el --- Durable effect recovery  -*- lexical-binding: t; -*-
+;;; benedict-store-effects-test.el --- Durable effect recovery  -*- lexical-binding: t; -*-
 
 ;;; Code:
 (require 'ert)
 (require 'test-helper)
-(require 'benedict-workspace)
+(require 'benedict-store)
+(require 'benedict-distro)
 (require 'benedict-approvals)
 (require 'benedict-process)
 
-(ert-deftest benedict-workspace-sealed-unanswered-call-needs-choice ()
+(ert-deftest benedict-store-effect-sealed-unanswered-call-needs-choice ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let* ((root (make-temp-file "benedict-effects-" t))
              (script (benedict-provider-fake-script nil))
-             (workspace (benedict-workspace-create
-                         :directory root :model (benedict-provider-fake-model script)))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
              (id (benedict-session-id session))
              (call (benedict-entry-create
                     :role 'assistant :content
@@ -23,16 +22,16 @@
             (progn
               (benedict-session-append session call)
               (benedict-store-on-entry-end session call)
-              (benedict-workspace-close workspace)
-              (let* ((condition (should-error (benedict-workspace-resume id)
-                                              :type 'benedict-workspace-choice-required))
+              (benedict-store-close-session session)
+              (let* ((condition (should-error (benedict-store-resume-session id :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list)))
+                                              :type 'benedict-store-choice-required))
                      (tip (car (cadr condition)))
-                     (resumed (benedict-workspace-resume id :tip tip)))
-                (should (equal (plist-get (car (benedict-workspace-unknown-tool-calls resumed))
+                     (resumed (benedict-store-resume-session id :tip tip :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list)))))
+                (should (equal (plist-get (car (benedict-recovery-unknown-tool-calls resumed))
                                           :entry-id)
                                (benedict-entry-id call)))
                 (should-not (benedict-provider-fake-requests script))
-                (benedict-workspace-close resumed)))
+                (benedict-store-close-session resumed)))
           (delete-directory root t))))))
 
 (ert-deftest benedict-recovery-explicit-result-identity-disambiguates-reused-ids ()
@@ -66,13 +65,13 @@
     (benedict-recovery-record-operation session 'approval "approval-1" 'deny)
     (should-not (benedict-recovery-unknown-operations session))))
 
-(defun benedict-workspace-effects-test--snapshot-session (session)
+(defun benedict-store-effects-test--snapshot-session (session)
   "Read SESSION's current published tip without attaching a writer."
   (let* ((id (benedict-session-id session))
          (tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id)))))
     (benedict-session-create :transcript (benedict-store-load id :tip tip))))
 
-(ert-deftest benedict-workspace-effect-publication-failure-never-dispatches-again ()
+(ert-deftest benedict-store-effect-publication-failure-never-dispatches-again ()
   (benedict-test-with-clean-registries
     (dolist (failed-role '(assistant tool-result))
       (benedict-test-with-store-dir dir
@@ -83,9 +82,7 @@
                   :handler (lambda (_) (cl-incf effects) (benedict-tool-result :content "ok")))
                 (let* ((script (benedict-provider-fake-script
                                 '(((:tool-call mutate nil)) ((:text "unexpected")))))
-                       (workspace (benedict-workspace-create
-                                   :directory root :model (benedict-provider-fake-model script)))
-                       (session (benedict-workspace-session workspace))
+                       (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
                        (store (benedict-store-for-session session))
                        (publish (symbol-function 'benedict-store--publish)))
                   (benedict-test-with-manual-defer
@@ -98,18 +95,18 @@
                       (benedict-test-drain))
                     (should (= effects (if (eq failed-role 'assistant) 0 1)))
                     (should (eq (benedict-store-state store) 'failed))
-                    (should-not (benedict-workspace-ready-p workspace))
+                    (should-not (benedict-store-published-head-p session))
                     (let ((requests (length (benedict-provider-fake-requests script))))
                       (should-error (benedict-session-submit session "again"))
                       (benedict-test-drain)
                       (should (= requests (length (benedict-provider-fake-requests script))))
                       (should (= effects (if (eq failed-role 'assistant) 0 1))))
-                    (let ((history (benedict-workspace-effects-test--snapshot-session session)))
+                    (let ((history (benedict-store-effects-test--snapshot-session session)))
                       (should (= (length (benedict-recovery-unknown-tool-calls history))
                                  (if (eq failed-role 'assistant) 0 1)))))))
             (delete-directory root t)))))))
 
-(ert-deftest benedict-workspace-approval-pending-and-resolution-are-published ()
+(ert-deftest benedict-store-effect-approval-pending-and-resolution-are-published ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let ((root (make-temp-file "benedict-effects-" t)) (effects 0) respond request)
@@ -119,16 +116,14 @@
                 :handler (lambda (_) (cl-incf effects) (benedict-tool-result :content "ok")))
               (let* ((script (benedict-provider-fake-script
                               '(((:tool-call mutate nil)) ((:text "done")))))
-                     (workspace (benedict-workspace-create
-                                 :directory root :model (benedict-provider-fake-model script)))
-                     (session (benedict-workspace-session workspace)))
+                     (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list)))))
                 (benedict-approvals-attach session root nil
                  (lambda (shown callback) (setq request shown respond callback) nil))
                 (benedict-test-with-manual-defer
                   (benedict-session-submit session "go")
                   (benedict-test-drain)
                   (should request)
-                  (let* ((history (benedict-workspace-effects-test--snapshot-session session))
+                  (let* ((history (benedict-store-effects-test--snapshot-session session))
                          (unknown (benedict-recovery-unknown-operations history)))
                     (should (= (length unknown) 1))
                     (should (eq (plist-get (car unknown) :kind) 'approval))
@@ -138,25 +133,24 @@
                   (funcall respond (benedict-approval-request-id request) 'allow-session)
                   (benedict-test-drain)
                   (should (= effects 1))
-                  (let ((history (benedict-workspace-effects-test--snapshot-session session)))
+                  (let ((history (benedict-store-effects-test--snapshot-session session)))
                     (should-not (benedict-recovery-unknown-operations history))
                     (should-not (benedict-recovery-unknown-tool-calls history)))
-                  (benedict-workspace-close workspace))))
+                  (benedict-store-close-session session))))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-process-pending-and-terminal-are-published ()
+(ert-deftest benedict-store-effect-process-pending-and-terminal-are-published ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let* ((root (make-temp-file "benedict-effects-" t))
              (benedict-artifacts-directory (make-temp-file "benedict-artifacts-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :model (benedict-test-model) :tools (lambda (_) (benedict-tool-list))))
              job)
         (unwind-protect
             (progn
               (setq job (plist-get (benedict-process-start
                                     session :cwd root :argv '("sh" "-c" "sleep 30")) :job-id))
-              (let* ((history (benedict-workspace-effects-test--snapshot-session session))
+              (let* ((history (benedict-store-effects-test--snapshot-session session))
                      (unknown (benedict-recovery-unknown-operations history)))
                 (should (equal (plist-get (car unknown) :id) job))
                 (should (eq (plist-get (car unknown) :status) 'unknown))
@@ -164,18 +158,18 @@
               (benedict-process-cancel session job)
               (let ((deadline (+ (float-time) 5)))
                 (while (and (benedict-recovery-unknown-operations
-                             (benedict-workspace-effects-test--snapshot-session session))
+                             (benedict-store-effects-test--snapshot-session session))
                             (< (float-time) deadline))
                   (accept-process-output nil 0.05)))
               (should-not (benedict-recovery-unknown-operations
-                           (benedict-workspace-effects-test--snapshot-session session)))
+                           (benedict-store-effects-test--snapshot-session session)))
               (benedict-process-detach session)
-              (benedict-workspace-close workspace))
+              (benedict-store-close-session session))
           (ignore-errors (benedict-process-detach session))
           (delete-directory root t)
           (delete-directory benedict-artifacts-directory t))))))
 
-(ert-deftest benedict-workspace-approval-journal-failure-blocks-handler-and-grant ()
+(ert-deftest benedict-store-effect-approval-journal-failure-blocks-handler-and-grant ()
   (benedict-test-with-clean-registries
     (dolist (failed-state '(pending allow-session))
       (benedict-test-with-store-dir dir
@@ -185,9 +179,7 @@
                 (benedict-deftool mutate :parameters nil :sync t
                   :handler (lambda (_) (cl-incf effects) (benedict-tool-result :content "ok")))
                 (let* ((script (benedict-provider-fake-script '(((:tool-call mutate nil)))))
-                       (workspace (benedict-workspace-create
-                                   :directory root :model (benedict-provider-fake-model script)))
-                       (session (benedict-workspace-session workspace))
+                       (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
                        (store (benedict-store-for-session session))
                        (publish (symbol-function 'benedict-store--publish)))
                   (benedict-approvals-attach session root nil
@@ -212,13 +204,12 @@
                     (should (= effects 0)))))
             (delete-directory root t)))))))
 
-(ert-deftest benedict-workspace-process-journal-failure-prevents-spawn ()
+(ert-deftest benedict-store-effect-process-journal-failure-prevents-spawn ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let* ((root (make-temp-file "benedict-effects-" t))
              (benedict-artifacts-directory (make-temp-file "benedict-artifacts-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :model (benedict-test-model) :tools (lambda (_) (benedict-tool-list))))
              (store (benedict-store-for-session session))
              (spawns 0))
         (unwind-protect
@@ -232,17 +223,17 @@
           (delete-directory root t)
           (delete-directory benedict-artifacts-directory t))))))
 
-(ert-deftest benedict-workspace-process-refuses-missing-persistence-hook ()
+(ert-deftest benedict-store-effect-process-refuses-missing-persistence-hook ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let* ((root (make-temp-file "benedict-effects-" t))
              (benedict-artifacts-directory (make-temp-file "benedict-artifacts-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :model (benedict-test-model) :tools (lambda (_) (benedict-tool-list))))
              (store (benedict-store-for-session session))
              (spawns 0))
         (unwind-protect
-            (let ((benedict-entry-end-functions nil))
+            (progn
+              (benedict-session-remove-hook session 'benedict-entry-end-functions #'benedict-store-on-entry-end)
               (cl-letf (((symbol-function 'make-process)
                          (lambda (&rest _) (cl-incf spawns))))
                 (should-error (benedict-process-start session :cwd root :argv '("sh" "-c" "true")))
@@ -251,7 +242,7 @@
           (delete-directory root t)
           (delete-directory benedict-artifacts-directory t))))))
 
-(ert-deftest benedict-workspace-select-pending-approval-never-restores-or-retries ()
+(ert-deftest benedict-store-effect-select-pending-approval-never-restores-or-retries ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let ((root (make-temp-file "benedict-effects-" t)) (effects 0) (prompts 0)
@@ -263,9 +254,7 @@
               (let* ((script (benedict-provider-fake-script
                               '(((:tool-call mutate nil)) ((:tool-call mutate nil))
                                 ((:text "done")))))
-                     (workspace (benedict-workspace-create
-                                 :directory root :model (benedict-provider-fake-model script)))
-                     (session (benedict-workspace-session workspace))
+                     (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
                      (id (benedict-session-id session)))
                 (benedict-approvals-attach session root nil
                  (lambda (request _respond) (setq old-request request) nil))
@@ -274,11 +263,11 @@
                   (benedict-test-drain)
                   (should old-request)
                   (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
-                         (benedict-workspace--live (make-hash-table :test #'equal))
-                         (resumed (benedict-workspace-resume id :tip tip))
-                         (again (benedict-workspace-session resumed)))
-                    (should (= (length (benedict-workspace-unknown-tool-calls resumed)) 1))
-                    (should (equal (plist-get (car (benedict-workspace-unknown-operations resumed))
+                         (benedict-store--live (make-hash-table :test #'equal))
+                         (resumed (benedict-store-resume-session id :tip tip :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
+                         (again resumed))
+                    (should (= (length (benedict-recovery-unknown-tool-calls resumed)) 1))
+                    (should (equal (plist-get (car (benedict-recovery-unknown-operations resumed))
                                               :id)
                                    (benedict-approval-request-id old-request)))
                     (should (= effects 0))
@@ -292,33 +281,32 @@
                     (should (= prompts 1))
                     (should (= effects 0))
                     (should (= (length (benedict-recovery-unknown-tool-calls again)) 1))
-                    (benedict-workspace-close resumed))
+                    (benedict-store-close-session resumed))
                   (benedict-session-abort session)
                   (benedict-test-drain)
-                  (benedict-workspace-close workspace))))
+                  (benedict-store-close-session session))))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-sealed-pending-operation-needs-choice ()
+(ert-deftest benedict-store-effect-sealed-pending-operation-needs-choice ()
   (benedict-test-with-clean-registries
     (dolist (kind '(approval process))
       (benedict-test-with-store-dir dir
         (let* ((root (make-temp-file "benedict-effects-" t))
-               (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-               (session (benedict-workspace-session workspace))
+               (session (benedict-store-new-session :model (benedict-test-model) :tools (lambda (_) (benedict-tool-list))))
                (id (benedict-session-id session)))
           (unwind-protect
               (progn
                 (benedict-recovery-record-operation session kind "pending-1" 'pending)
-                (benedict-workspace-close workspace)
-                (let* ((condition (should-error (benedict-workspace-resume id)
-                                                :type 'benedict-workspace-choice-required))
-                       (resumed (benedict-workspace-resume id :tip (car (cadr condition)))))
-                  (should (eq (plist-get (car (benedict-workspace-unknown-operations resumed)) :kind)
+                (benedict-store-close-session session)
+                (let* ((condition (should-error (benedict-store-resume-session id :model (benedict-test-model))
+                                                :type 'benedict-store-choice-required))
+                       (resumed (benedict-store-resume-session id :tip (car (cadr condition)) :model (benedict-test-model))))
+                  (should (eq (plist-get (car (benedict-recovery-unknown-operations resumed)) :kind)
                               kind))
-                  (benedict-workspace-close resumed)))
+                  (benedict-store-close-session resumed)))
             (delete-directory root t)))))))
 
-(ert-deftest benedict-workspace-reopen-does-not-restore-session-grants ()
+(ert-deftest benedict-store-effect-reopen-does-not-restore-session-grants ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let ((root (make-temp-file "benedict-effects-" t)) (effects 0) (prompts 0))
@@ -329,9 +317,7 @@
               (let* ((script (benedict-provider-fake-script
                               '(((:tool-call mutate nil)) ((:text "done"))
                                 ((:tool-call mutate nil)) ((:text "done")))))
-                     (workspace (benedict-workspace-create
-                                 :directory root :model (benedict-provider-fake-model script)))
-                     (session (benedict-workspace-session workspace))
+                     (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
                      (id (benedict-session-id session)))
                 (benedict-approvals-attach session root nil
                  (lambda (request respond)
@@ -341,9 +327,9 @@
                   (benedict-session-submit session "first")
                   (benedict-test-drain)
                   (should (= effects 1))
-                  (benedict-workspace-close workspace)
-                  (let* ((resumed (benedict-workspace-resume id))
-                         (again (benedict-workspace-session resumed)))
+                  (benedict-store-close-session session)
+                  (let* ((resumed (benedict-store-resume-session id :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
+                         (again resumed))
                     (benedict-approvals-attach again root nil
                      (lambda (request respond)
                        (cl-incf prompts)
@@ -352,16 +338,15 @@
                     (benedict-test-drain)
                     (should (= prompts 2))
                     (should (= effects 1))
-                    (benedict-workspace-close resumed)))))
+                    (benedict-store-close-session resumed)))))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-process-terminal-publication-failure-remains-unknown ()
+(ert-deftest benedict-store-effect-process-terminal-publication-failure-remains-unknown ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let* ((root (make-temp-file "benedict-effects-" t))
              (benedict-artifacts-directory (make-temp-file "benedict-artifacts-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :model (benedict-test-model) :tools (lambda (_) (benedict-tool-list))))
              (store (benedict-store-for-session session))
              (job (plist-get (benedict-process-start
                               session :cwd root :argv '("sh" "-c" "sleep 30")) :job-id)))
@@ -375,16 +360,16 @@
                               (< (float-time) deadline))
                     (accept-process-output nil 0.05))))
               (should (eq (benedict-store-state store) 'failed))
-              (let* ((history (benedict-workspace-effects-test--snapshot-session session))
+              (let* ((history (benedict-store-effects-test--snapshot-session session))
                      (unknown (benedict-recovery-unknown-operations history)))
                 (should (equal (plist-get (car unknown) :id) job)))
-              (should-not (benedict-workspace-ready-p workspace))
+              (should-not (benedict-store-published-head-p session))
               (should-error (benedict-session-submit session "never dispatch")))
           (ignore-errors (benedict-process-detach session))
           (delete-directory root t)
           (delete-directory benedict-artifacts-directory t))))))
 
-(ert-deftest benedict-workspace-approval-rechecks-intent-at-handler-entry ()
+(ert-deftest benedict-store-effect-approval-rechecks-intent-at-handler-entry ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let ((root (make-temp-file "benedict-effects-" t)) (effects 0) (prompts 0)
@@ -396,9 +381,7 @@
               (let* ((script (benedict-provider-fake-script
                               '(((:tool-call mutate nil)) ((:tool-call mutate nil))
                                 ((:text "done")))))
-                     (workspace (benedict-workspace-create
-                                 :directory root :model (benedict-provider-fake-model script)))
-                     (session (benedict-workspace-session workspace))
+                     (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
                      (before-call (benedict-session-head session)))
                 (benedict-approvals-attach session root nil
                  (lambda (shown callback)
@@ -420,59 +403,52 @@
                   (benedict-test-drain)
                   (should (= prompts 2))
                   (should (= effects 0))
-                  (benedict-workspace-close workspace))))
+                  (benedict-store-close-session session))))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-repair-refuses-retired-writer-before-assembly ()
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir dir
-      (let ((root (make-temp-file "benedict-effects-" t)) (assemblies 0)
-            (benedict-workspace-extension-assemblers nil))
-        (unwind-protect
-            (progn
-              (benedict-workspace-register-extension
-               'capture (lambda (&rest _) (cl-incf assemblies)))
-              (let* ((workspace (benedict-workspace-create
-                                 :directory root :model (benedict-test-model)
-                                 :extensions '((capture . nil))))
-                     (id (benedict-session-id (benedict-workspace-session workspace))))
-                (benedict-workspace-close workspace)
-                (let* ((resumed (let ((benedict-workspace-tool-profiles nil))
-                                  (benedict-workspace-resume id)))
-                       (store (benedict-store-for-session (benedict-workspace-session resumed))))
-                  (setq assemblies 0)
-                  (cl-letf (((symbol-function 'benedict-store--publish)
-                             (lambda (&rest _) (error "publication failed"))))
-                    (should-error (benedict-workspace-repair resumed :tool-profile 'all)))
-                  (should (eq (benedict-store-state store) 'failed))
-                  (setq assemblies 0)
-                  (should-error (benedict-workspace-repair resumed :tool-profile 'all)
-                                :type 'benedict-store-error)
-                  (should (= assemblies 0)))))
-          (delete-directory root t))))))
-
-(ert-deftest benedict-workspace-repair-does-not-lift-gate-without-publication ()
+(ert-deftest benedict-store-effect-retired-writer-refuses-configuration ()
+  "A failed association cannot be retried to reach later configuration."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
       (let* ((root (make-temp-file "benedict-effects-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (id (benedict-session-id (benedict-workspace-session workspace))))
+             (session (benedict-store-new-session :model (benedict-test-model)))
+             (store (benedict-store-for-session session))
+             (configured 0))
         (unwind-protect
             (progn
-              (benedict-workspace-close workspace)
-              (let* ((resumed (let ((benedict-workspace-tool-profiles nil))
-                                (benedict-workspace-resume id)))
-                     (session (benedict-workspace-session resumed))
-                     (store (benedict-store-for-session session)))
-                (let ((benedict-entry-end-functions nil))
-                  (should-error (benedict-workspace-repair resumed :tool-profile 'all)
-                                :type 'benedict-store-error))
-                (should (eq (benedict-store-state store) 'failed))
-                (should (benedict-workspace-issues resumed))
-                (should-not (benedict-workspace-ready-p resumed))))
+              (cl-letf (((symbol-function 'benedict-store--publish)
+                         (lambda (&rest _) (error "publication failed"))))
+                (should-error (benedict-distro--setup
+                               session root nil (lambda (_) (cl-incf configured)))))
+              (should (eq (benedict-store-state store) 'failed))
+              (should-error (benedict-distro--setup
+                             session root nil (lambda (_) (cl-incf configured))))
+              (should (= configured 0))
+              (should (eq (benedict-store-state store) 'failed)))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-rewritten-identities-answer-original-calls ()
+(ert-deftest benedict-store-effect-missing-hook-never-publishes-association ()
+  "A missing writer hook cannot make a project change durable or dispatch."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (benedict-test-with-store-dir dir
+        (let* ((root (make-temp-file "benedict-effects-" t))
+               (script (benedict-provider-fake-script '(((:text "unexpected")))))
+               (session (benedict-store-new-session :model (benedict-provider-fake-model script)))
+               (store (benedict-store-for-session session)))
+          (unwind-protect
+              (progn
+                (benedict-session-remove-hook session 'benedict-entry-end-functions
+                                              #'benedict-store-on-entry-end)
+                (should-error (benedict-project-bind session root) :type 'benedict-store-error)
+                (should (eq (benedict-store-state store) 'failed))
+                (should-not (benedict-store-published-head-p session))
+                (benedict-session-submit session "never dispatch")
+                (benedict-test-drain)
+                (should-not (benedict-provider-fake-requests script)))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-store-effect-rewritten-identities-answer-original-calls ()
   (benedict-test-with-clean-registries
     (dolist (blocked '(nil t))
       (benedict-test-with-store-dir dir
@@ -486,9 +462,7 @@
                 (let* ((script (benedict-provider-fake-script
                                 '(((:tool-call tool-a nil :id "A")
                                    (:tool-call tool-b nil :id "B")))))
-                       (workspace (benedict-workspace-create
-                                   :directory root :model (benedict-provider-fake-model script)))
-                       (session (benedict-workspace-session workspace)))
+                       (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list)))))
                   (benedict-session-add-hook
                    session 'benedict-tool-dispatch-functions
                    (lambda (invocation next)
@@ -501,7 +475,7 @@
                     (benedict-session-submit session "go")
                     (benedict-test-drain)
                     (should (= effects (if blocked 0 1)))
-                    (let* ((history (benedict-workspace-effects-test--snapshot-session session))
+                    (let* ((history (benedict-store-effects-test--snapshot-session session))
                            (result (seq-find #'benedict-entry-tool-result-p
                                              (benedict-session-path history)))
                            (block (car (benedict-entry-content result)))
@@ -512,8 +486,8 @@
                       (should (equal (mapcar (lambda (x) (plist-get x :id)) unknown) '("B"))))
                     (benedict-session-abort session)
                     (benedict-test-drain)
-                    (benedict-workspace-close workspace))))
+                    (benedict-store-close-session session))))
             (delete-directory root t)))))))
 
-(provide 'benedict-workspace-effects-test)
-;;; benedict-workspace-effects-test.el ends here
+(provide 'benedict-store-effects-test)
+;;; benedict-store-effects-test.el ends here

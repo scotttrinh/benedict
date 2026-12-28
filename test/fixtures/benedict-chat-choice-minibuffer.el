@@ -1,4 +1,4 @@
-;;; benedict-choice-minibuffer.el --- Interactive chooser scroll probe  -*- lexical-binding: t; -*-
+;;; benedict-chat-choice-minibuffer.el --- Interactive chooser scroll probe  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 ;; Run in a separate terminal Emacs; batch minibuffers do not process keys.
@@ -7,18 +7,18 @@
 (require 'test-helper)
 (require 'benedict-distro)
 
-(defun benedict-choice-minibuffer--label (tip)
+(defun benedict-chat-choice-minibuffer--label (tip)
   "Return the completion label for TIP."
   (format "%s  head %s" (car (benedict-store-tip-cursor tip))
           (or (benedict-store-tip-head tip) "(empty)")))
 
-(defun benedict-choice-minibuffer--exercise ()
+(defun benedict-chat-choice-minibuffer--exercise ()
   "Exercise the public chooser with actual minibuffer key commands."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-tty-root-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
+             (initial (benedict-distro-new-session :directory root :model (benedict-test-model) :configure #'ignore))
+             (session initial)
              (id (benedict-session-id session))
              (page-dir (benedict-store-file (benedict-store-for-session session)))
              (display-buffer-alist nil)
@@ -27,7 +27,7 @@
              failures buffers)
         (unwind-protect
             (progn
-              (benedict-workspace-close workspace)
+              (benedict-store-close-session initial)
               (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                      (left (benedict-store-continue tip))
                      (right (benedict-store-continue tip)))
@@ -59,10 +59,10 @@
                                  (control (get-buffer-window "*benedict-scroll-control*"))
                                  (answer (pcase step
                                            ('session id) ('overview "Inspect")
-                                           ('inspect-tip (benedict-choice-minibuffer--label (car tips)))
+                                           ('inspect-tip (benedict-chat-choice-minibuffer--label (car tips)))
                                            ('preview "Compare")
-                                           ('first (benedict-choice-minibuffer--label (car tips)))
-                                           ('second (benedict-choice-minibuffer--label (cadr tips)))
+                                           ('first (benedict-chat-choice-minibuffer--label (car tips)))
+                                           ('second (benedict-chat-choice-minibuffer--label (cadr tips)))
                                            ('comparison "Overview")
                                            ('overview-again "Cancel")))
                                  (start (and target (with-current-buffer (window-buffer target)
@@ -104,7 +104,7 @@
           (dolist (buffer buffers) (when (buffer-live-p buffer) (kill-buffer buffer)))
           (delete-directory root t))))))
 
-(defun benedict-choice-minibuffer--completion-order ()
+(defun benedict-chat-choice-minibuffer--completion-order ()
   "Check the actual completion display keeps the supplied recency order."
   (let (failure selected)
     (cl-letf (((symbol-function 'benedict-chat--conversation-ids)
@@ -138,15 +138,15 @@
     (when failure (signal (car failure) (cdr failure)))
     (unless (equal selected "middle") (error "Wrong selected ID: %S" selected))))
 
-(defun benedict-choice-minibuffer-run ()
+(defun benedict-chat-choice-minibuffer-run ()
   "Run the terminal probe and write its outcome for the parent ERT process."
   (let (failure)
     (condition-case err
-        (progn (benedict-choice-minibuffer--completion-order)
-               (benedict-choice-minibuffer--exercise))
+        (progn (benedict-chat-choice-minibuffer--completion-order)
+               (benedict-chat-choice-minibuffer--exercise))
       ((error quit) (setq failure err)))
     (with-temp-file (getenv "BENEDICT_CHOICE_RESULT")
       (prin1 (or failure 'passed) (current-buffer)))
     (kill-emacs (if failure 1 0))))
 
-;;; benedict-choice-minibuffer.el ends here
+;;; benedict-chat-choice-minibuffer.el ends here

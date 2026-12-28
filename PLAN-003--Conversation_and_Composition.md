@@ -10,7 +10,9 @@ lint and GitHub verification passing. D2 was verified at `bf6628a` with 894/894 
 lint and GitHub verification passing. E1 was verified at `18ae9cf` with 914/914
 offline tests, lint and GitHub verification passing. E2 was verified at `0da8360` with 919/919 offline tests, lint and GitHub
 verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
-  lint and GitHub verification passing; E4 and phases F–G remain open.
+  lint and GitHub verification passing. E4a was verified at `05e7ce9` with
+  926/926 offline tests, lint and GitHub verification passing; E4b–E4c and
+  phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -73,7 +75,7 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   session, store, budget and workspace suites passed 143/143; an earlier run with
   store races and legacy inspection passed 74/74. The packaging suite passed 9/9,
   including an installed store with only kernel, recovery and store installed. Existing `benedict-store-session-continue-rechecks-the-selected-cursor`,
-  `benedict-store-race-*` and `benedict-workspace-approval-rechecks-intent-at-handler-entry`
+  `benedict-store-race-*` and `benedict-store-effect-approval-rechecks-intent-at-handler-entry`
   cover preserved cursor, concurrent writer and effect-boundary contracts.
 - **Transitional limitation:** The existing workspace launch remains until E and
   retains its own live registry and cleanup ownership. Do not open the same
@@ -287,9 +289,24 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   `benedict-compact-budget-keeps-replaced-tool-turns-after-resume`,
   `benedict-distro-session-anonymous-and-live-reuse`, and
   `benedict-distro-session-process-cleanup`. The historical workspace test suites
-  and standalone artifact remain for E4b/E4c. The dogfood script was migrated but
-  not run; it starts Emacs and the full suite, which are outside this slice.
-  Nix exercises Emacs 31.1, not the 29.1 floor. The parent runs the full suite.
+  and standalone artifact remain for E4b/E4c. At `05e7ce9` the full offline
+  suite passed 926/926, lint and GitHub verification passed, and an isolated fake
+  two-image dogfood passed. Its checkpoint output was intercepted; no tracked
+  evidence was rewritten. Nix exercises Emacs 31.1, not the 29.1 floor.
+- **E4b1 evidence:** Migrated the seven chooser cases to
+  `test/benedict-chat-choice-test.el`, including the real terminal minibuffer
+  scroll and completion-order probe, and the 17 durable-effect cases to
+  `test/benedict-store-effects-test.el`. The focused suites passed 24/24 and
+  lint passed. They retain read-only previews, comparisons and cancellation,
+  branch races, approval and process publication, unknown outcomes, no replay,
+  intent rechecking and publication failure. The removed workspace repair gate
+  has no current equivalent: its two tests now exercise failed project binding,
+  writer retirement, prevention of subsequent configuration, and prevention of
+  provider dispatch when an association is unpublished. The store checks at the
+  deferred dispatch boundary, not necessarily synchronously on submission.
+  The shared test helper still loads workspace, and its standalone artifact and
+  other historical suites remain for later E4 work. The parent runs the full
+  suite; these focused checks use Emacs 31.1, not the 29.1 floor.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,

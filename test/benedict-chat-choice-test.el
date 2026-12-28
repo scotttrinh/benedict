@@ -1,38 +1,35 @@
-;;; benedict-workspace-choice-test.el --- Workspace continuation choices  -*- lexical-binding: t; -*-
-
-;;; Commentary:
-;; Exercise divergent pages through the public workspace and chat entry points.
+;;; benedict-chat-choice-test.el --- Chat continuation choices  -*- lexical-binding: t; -*-
 
 ;;; Code:
 (require 'test-helper)
 (require 'benedict-distro)
 
-(defconst benedict-workspace-choice-test--tools (benedict-tool-list))
+(defconst benedict-chat-choice-test--tools (benedict-tool-list))
 
-(defun benedict-workspace-choice-test--append (store text)
+(defun benedict-chat-choice-test--append (store text)
   "Append user TEXT to STORE."
   (benedict-store-append
    store (benedict-transcript-append
           (benedict-store-transcript store)
           (benedict-entry-create :role 'user :content text))))
 
-(ert-deftest benedict-workspace-choice-list-and-cancel ()
+(ert-deftest benedict-chat-choice-list-and-cancel ()
   "A divergent conversation remains listed and cancellation publishes nothing."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (id (benedict-session-id (benedict-workspace-session workspace)))
+             (initial (benedict-distro-new-session :directory root :model (benedict-test-model) :configure #'ignore))
+             (id (benedict-session-id initial))
              (page-dir (benedict-store-file (benedict-store-for-session
-                                              (benedict-workspace-session workspace)))))
+                                              initial))))
         (unwind-protect
             (progn
-              (benedict-workspace-close workspace)
+              (benedict-store-close-session initial)
               (let* ((base (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                      (left (benedict-store-continue base))
                      (right (benedict-store-continue base)))
-                (benedict-workspace-choice-test--append left "left")
-                (benedict-workspace-choice-test--append right "right")
+                (benedict-chat-choice-test--append left "left")
+                (benedict-chat-choice-test--append right "right")
                 (benedict-store-close left)
                 (benedict-store-close right))
               (let ((ids (benedict-chat--conversation-ids root directory))
@@ -51,34 +48,32 @@
                                  answer))))
                     (call-interactively #'benedict-chat-resume-project-session)))
                 (should (equal before (directory-files page-dir nil "\\`[^.]")))
-                (should-error (benedict-workspace-resume id)
-                              :type 'benedict-workspace-choice-required)))
+                (should-error (benedict-store-resume-session id)
+                              :type 'benedict-store-choice-required)))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-choice-refresh-preview-compare-and-continue ()
+(ert-deftest benedict-chat-choice-refresh-preview-compare-and-continue ()
   "Refresh discovers another writer; previews do not assemble or publish."
   (benedict-test-with-clean-registries
-    (dolist (tool benedict-workspace-choice-test--tools) (benedict-tool-register tool))
+    (dolist (tool benedict-chat-choice-test--tools) (benedict-tool-register tool))
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
-             (assemblies 0)
-             (benedict-workspace-extension-assemblers nil)
-             (workspace nil) (selected nil) (buffers nil))
+             (assemblies 0) (resumes 0)
+             (resume (symbol-function 'benedict-distro-resume-session))
+             (initial nil) (selected nil) (buffers nil))
         (unwind-protect
             (progn
-              (benedict-workspace-register-extension
-               'choice-test (lambda (&rest _) (setq assemblies (1+ assemblies))))
-              (setq workspace (benedict-workspace-create
-                               :directory root :model (benedict-test-model)
-                               :extensions '((choice-test))))
-              (let* ((session (benedict-workspace-session workspace))
+              (setq initial (benedict-distro-new-session
+                             :directory root :model (benedict-test-model)
+                             :configure (lambda (_) (cl-incf assemblies))))
+              (let* ((session initial)
                      (id (benedict-session-id session))
                      (page-dir (benedict-store-file (benedict-store-for-session session))))
-                (benedict-workspace-close workspace)
+                (benedict-store-close-session initial)
                 (let* ((base (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                        (left (benedict-store-continue base))
                        (right (benedict-store-continue base))
-                       (left-entry (benedict-workspace-choice-test--append left "left message"))
+                       (left-entry (benedict-chat-choice-test--append left "left message"))
                        (left-page (car (benedict-store-cursor left)))
                        right-page before)
                   (benedict-store-append
@@ -95,7 +90,9 @@
                   (benedict-store-close left)
                   (setq right-page (car (benedict-store-cursor right)))
                   (let ((steps '(session refresh inspect inspect-tip compare first second continue continue-tip)))
-                    (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) (benedict-test-model)))
+                    (cl-letf (((symbol-function 'benedict-distro-resume-session)
+                               (lambda (&rest args) (cl-incf resumes) (apply resume args)))
+                              ((symbol-function 'benedict-models-read) (lambda (&rest _) (benedict-test-model)))
                               ((symbol-function 'display-buffer)
                                (lambda (buffer &rest _) (push buffer buffers) nil))
                               ((symbol-function 'pop-to-buffer) (lambda (buffer &rest _) buffer))
@@ -110,7 +107,7 @@
                                     (with-current-buffer (get-buffer "*Benedict continuation choices*")
                                       (should (string-match-p "possibly still active" (buffer-string)))
                                       (should (string-match-p "competing histories" (buffer-string))))
-                                    (benedict-workspace-choice-test--append right "right message")
+                                    (benedict-chat-choice-test--append right "right message")
                                     (benedict-store-close right)
                                     (setq before (directory-files page-dir nil "\\`[^.]"))
                                     "Refresh")
@@ -144,6 +141,7 @@
                                         (should (string-match-p "left message" (buffer-string)))
                                         (should (string-match-p "right message" (buffer-string)))))
                                     (should (= assemblies 1))
+                                    (should (= resumes 0))
                                     (should (equal before (directory-files page-dir nil "\\`[^.]")))
                                     "Continue")
                                    ('continue-tip (car (seq-find (lambda (row) (string-prefix-p left-page (car row))) collection)))
@@ -152,6 +150,7 @@
                         (setq selected (call-interactively #'benedict-chat-resume-project-session)))
                       (should-not steps)))
                   (should (= assemblies 1))
+                  (should (= resumes 1))
                   (should (benedict-session-get selected :benedict-unknown-tool-calls))
                   (should (benedict-session-get selected :benedict-unknown-operations))
                   (should (member (benedict-entry-id left-entry)
@@ -166,29 +165,27 @@
           (dolist (buffer buffers) (when (buffer-live-p buffer) (kill-buffer buffer)))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-choice-list-filters-each-tip ()
+(ert-deftest benedict-chat-choice-list-filters-each-tip ()
   "Filtering groups only tips whose own recorded project root matches."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
              (other (make-temp-file "benedict-choice-other-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
-             (id (benedict-session-id session))
-             (config (copy-tree (benedict-workspace-configuration workspace))))
+             (initial (benedict-distro-new-session :directory root :model (benedict-test-model) :configure #'ignore))
+             (session initial)
+             (id (benedict-session-id session)))
         (unwind-protect
             (progn
-              (benedict-workspace-close workspace)
+              (benedict-store-close-session initial)
               (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                      (left (benedict-store-continue tip))
                      (right (benedict-store-continue tip)))
-                (benedict-workspace-choice-test--append left "left")
-                (setq config (plist-put config :root (file-name-as-directory other)))
+                (benedict-chat-choice-test--append left "left")
                 (benedict-store-append
                  right (benedict-transcript-append
                         (benedict-store-transcript right)
                         (benedict-entry-create :role 'note :content "new root"
-                                               :meta (list :benedict-workspace config))))
+                                               :meta (list :benedict-project-association (file-name-as-directory other)))))
                 (benedict-store-close left)
                 (benedict-store-close right))
               (dolist (project (list root other nil))
@@ -197,18 +194,18 @@
           (delete-directory root t)
           (delete-directory other t))))))
 
-(ert-deftest benedict-workspace-choice-clean-and-live-are-silent ()
+(ert-deftest benedict-chat-choice-clean-and-live-are-silent ()
   "Interactive clean and live resumes do not ask for continuation choices."
   (benedict-test-with-clean-registries
-    (dolist (tool benedict-workspace-choice-test--tools) (benedict-tool-register tool))
+    (dolist (tool benedict-chat-choice-test--tools) (benedict-tool-register tool))
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (id (benedict-session-id (benedict-workspace-session workspace)))
+             (initial (benedict-distro-new-session :directory root :model (benedict-test-model) :configure #'ignore))
+             (id (benedict-session-id initial))
              resumed buffer)
         (unwind-protect
             (progn
-              (benedict-workspace-close workspace)
+              (benedict-store-close-session initial)
               (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) (benedict-test-model)))
                         ((symbol-function 'completing-read)
                          (lambda (prompt collection predicate require-match &rest _)
@@ -232,13 +229,13 @@
           (when (buffer-live-p buffer) (kill-buffer buffer))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-choice-views-stay-visible ()
+(ert-deftest benedict-chat-choice-views-stay-visible ()
   "Real windows retain each inspected view until the user requests the overview."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir directory
       (let* ((root (make-temp-file "benedict-choice-root-" t))
-             (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-             (session (benedict-workspace-session workspace))
+             (initial (benedict-distro-new-session :directory root :model (benedict-test-model) :configure #'ignore))
+             (session initial)
              (id (benedict-session-id session))
              (page-dir (benedict-store-file (benedict-store-for-session session)))
              (display-buffer-alist nil)
@@ -247,12 +244,12 @@
              buffers)
         (unwind-protect
             (progn
-              (benedict-workspace-close workspace)
+              (benedict-store-close-session initial)
               (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                      (left (benedict-store-continue tip))
                      (right (benedict-store-continue tip)))
-                (benedict-workspace-choice-test--append left (make-string 4000 ?a))
-                (benedict-workspace-choice-test--append right (make-string 4000 ?b))
+                (benedict-chat-choice-test--append left (make-string 4000 ?a))
+                (benedict-chat-choice-test--append right (make-string 4000 ?b))
                 (benedict-store-close left)
                 (benedict-store-close right))
               (let ((before (directory-files page-dir nil "\\`[^.]")))
@@ -291,7 +288,7 @@
           (dolist (buffer buffers) (when (buffer-live-p buffer) (kill-buffer buffer)))
           (delete-directory root t))))))
 
-(ert-deftest benedict-workspace-choice-empty-tip-is-safe ()
+(ert-deftest benedict-chat-choice-empty-tip-is-safe ()
   "Empty tip input never loads or continues a nonexistent selection."
   (dolist (case '(("Inspect" "" "Cancel")
                   ("Compare" "" "Cancel")
@@ -300,18 +297,18 @@
     (benedict-test-with-clean-registries
       (benedict-test-with-store-dir directory
         (let* ((root (make-temp-file "benedict-choice-root-" t))
-               (workspace (benedict-workspace-create :directory root :model (benedict-test-model)))
-               (session (benedict-workspace-session workspace))
+               (initial (benedict-distro-new-session :directory root :model (benedict-test-model) :configure #'ignore))
+               (session initial)
                (id (benedict-session-id session))
                (page-dir (benedict-store-file (benedict-store-for-session session))))
           (unwind-protect
               (progn
-                (benedict-workspace-close workspace)
+                (benedict-store-close-session initial)
                 (let* ((tip (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                        (left (benedict-store-continue tip))
                        (right (benedict-store-continue tip)))
-                  (benedict-workspace-choice-test--append left "left")
-                  (benedict-workspace-choice-test--append right "right")
+                  (benedict-chat-choice-test--append left "left")
+                  (benedict-chat-choice-test--append right "right")
                   (benedict-store-close left)
                   (benedict-store-close right))
                 (let ((before (directory-files page-dir nil "\\`[^.]"))
@@ -329,7 +326,7 @@
                   (should (equal before (directory-files page-dir nil "\\`[^.]")))))
             (delete-directory root t)))))))
 
-(ert-deftest benedict-workspace-choice-real-minibuffer ()
+(ert-deftest benedict-chat-choice-real-minibuffer ()
   "Completion display preserves recency and C-M-v scrolls chooser views."
   (let* ((result (make-temp-file "benedict-minibuffer-result-"))
          (process-environment (append (list "TERM=xterm-256color"
@@ -344,9 +341,9 @@
                           "-Q" "-nw" "--no-splash"
                           "-L" (file-name-directory (locate-library "vui"))
                           "-l" (expand-file-name "test/test-helper.el" benedict-test-root)
-                          "-l" (expand-file-name "test/fixtures/benedict-choice-minibuffer.el"
+                          "-l" (expand-file-name "test/fixtures/benedict-chat-choice-minibuffer.el"
                                                  benedict-test-root)
-                          "-f" "benedict-choice-minibuffer-run")
+                          "-f" "benedict-chat-choice-minibuffer-run")
            :noquery t)))
     (unwind-protect
         (progn
@@ -365,5 +362,5 @@
       (kill-buffer output)
       (delete-file result))))
 
-(provide 'benedict-workspace-choice-test)
-;;; benedict-workspace-choice-test.el ends here
+(provide 'benedict-chat-choice-test)
+;;; benedict-chat-choice-test.el ends here
