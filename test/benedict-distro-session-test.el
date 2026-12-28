@@ -95,6 +95,11 @@
                 (benedict-store-close-session session)
                 (delete-directory root t)
                 (let ((before (benedict-distro-session-test--bytes store)))
+                  (should (seq-some
+                           (lambda (entry)
+                             (benedict-entry-meta-member entry :benedict-project-association))
+                           (benedict-transcript-path
+                            (benedict-store-load id :directory store))))
                   (should-error (benedict-distro-resume-session id :store-directory store :model model)
                                 :type 'benedict-project-error)
                   (should (equal before (benedict-distro-session-test--bytes store))))
@@ -487,6 +492,81 @@
                 (should-not (benedict-store-for-session session))
                 (should-not (eq (benedict-store-state writer) 'active))
                 (should-not (benedict-provider-fake-requests script)))
+            (delete-directory root t)))))))
+
+
+(ert-deftest benedict-distro-session-restarts-project-and-continues ()
+  "A restored project continues history using its current configuration."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (benedict-test-with-store-dir store
+        (let* ((root (make-temp-file "benedict-restart-" t))
+               (script (benedict-provider-fake-script
+                        '(((:text "first")) ((:text "continued")))))
+               (model (benedict-provider-fake-model script))
+               session)
+          (unwind-protect
+              (progn
+                (setq session (benedict-distro-new-session
+                               :directory root :model model :configure #'ignore
+                               :system-prompt "first prompt"))
+                (let ((id (benedict-session-id session)))
+                  (benedict-session-submit session "start")
+                  (benedict-test-drain)
+                  (benedict-store-close-session session)
+                  (setq session (benedict-distro-resume-session
+                                 id :model model :configure #'ignore
+                                 :system-prompt "current prompt"))
+                  (should (equal (benedict-session-get session :benedict-project-root)
+                                 (file-name-as-directory root)))
+                  (should (equal (benedict-entry-text
+                                  (car (last (benedict-session-path session)))) "first"))
+                  (benedict-session-submit session "next")
+                  (benedict-test-drain)
+                  (should (equal (benedict-entry-text
+                                  (car (last (benedict-session-path session)))) "continued"))
+                  (should (equal (plist-get (benedict-provider-fake-last-request script)
+                                            :system-prompt) "current prompt"))))
+            (when session (benedict-store-close-session session))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-distro-session-historical-executable-settings-stay-inert ()
+  "Legacy profiles, prompts and extensions stay data under current configuration."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (benedict-test-with-store-dir store
+        (let* ((root (make-temp-file "benedict-inert-" t))
+               (script (benedict-provider-fake-script '(((:text "current")))))
+               (model (benedict-provider-fake-model script))
+               (legacy (list :version 1 :root root :tool-profile 'removed-profile
+                             :system-prompt "historical prompt"
+                             :extensions '((dangerous . (:callback do-not-call)))
+                             :unknown '(:opaque 17)))
+               calls session)
+          (unwind-protect
+              (progn
+                (setq session (benedict-distro-new-session
+                               :directory root :model model :configure #'ignore))
+                (let ((id (benedict-session-id session)))
+                  (benedict-session-note session "legacy" (list :benedict-workspace legacy))
+                  (benedict-store-close-session session)
+                  (cl-letf (((symbol-function 'removed-profile)
+                             (lambda (&rest _) (setq calls t)))
+                            ((symbol-function 'dangerous)
+                             (lambda (&rest _) (setq calls t)))
+                            ((symbol-function 'do-not-call)
+                             (lambda (&rest _) (setq calls t))))
+                    (setq session (benedict-distro-resume-session
+                                   id :model model :configure #'ignore :system-prompt "today"))
+                    (should (equal (benedict-entry-meta-get
+                                    (car (last (benedict-session-path session)))
+                                    :benedict-workspace) legacy))
+                    (benedict-session-submit session "continue")
+                    (benedict-test-drain)
+                    (should-not calls)
+                    (should (equal (plist-get (benedict-provider-fake-last-request script)
+                                              :system-prompt) "today")))))
+            (when session (benedict-store-close-session session))
             (delete-directory root t)))))))
 
 (provide 'benedict-distro-session-test)

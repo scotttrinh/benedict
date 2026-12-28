@@ -52,7 +52,6 @@ Each may only require from itself and the layers before it; see
 (require 'benedict-eval)
 (require 'benedict-approvals)
 (require 'benedict-project)
-(require 'benedict-workspace)
 (require 'benedict-models)
 (require 'benedict-skills)
 (require 'benedict-chat-widgets)
@@ -149,10 +148,6 @@ is not what these tests are checking and fsync per entry is slow."
           (write-region-inhibit-fsync t))
      (unwind-protect (progn ,@body)
        (delete-directory ,var t))))
-
-(defun benedict-test-close-workspace-store (workspace)
-  "Close WORKSPACE to model a clean process restart."
-  (benedict-workspace-close workspace))
 
 ;;;; Driving the reducer
 
@@ -399,8 +394,7 @@ the state this use found on entry is restored by identity.  A nested use
 also restores the retry installation flags associated with its restored
 hooks."
   (declare (indent 0) (debug body))
-  `(let ((benedict-workspace--live (make-hash-table :test #'equal))
-         (benedict-store--live (make-hash-table :test #'equal))
+  `(let ((benedict-store--live (make-hash-table :test #'equal))
          (benedict-test--snapshot (benedict-test--snapshot-registrations))
          (benedict-test--retry-loaded (boundp 'benedict-retry--installed))
          (benedict-test--retry-installed

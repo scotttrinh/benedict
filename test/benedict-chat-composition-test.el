@@ -194,5 +194,37 @@
             (when (file-directory-p root) (delete-directory root t))
             (delete-directory replacement t)))))))
 
+(ert-deftest benedict-chat-shows-recovery-and-unknown-outcomes ()
+  "Chat displays unknown outcomes on a detached current continuation."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((root (make-temp-file "benedict-project-" t))
+             (model (benedict-test-model))
+             (session (benedict-distro-new-session :directory root :model model :configure #'ignore))
+             (id (benedict-session-id session))
+             (call (benedict-entry-create
+                    :role 'assistant :content (list (benedict-block-tool-call
+                                                    "unknown-1" 'write-something nil))))
+             resumed buffer)
+        (unwind-protect
+            (progn
+              (benedict-session-append session call)
+              (benedict-store-on-entry-end session call)
+              (benedict-store-close-session session)
+              (delete-directory root t)
+              (setq resumed (benedict-chat-resume-project-session
+                             id :model model :configure #'ignore :directory nil
+                             :tip (car (benedict-store-snapshot-tips
+                                        (benedict-store-snapshot id))))
+                    buffer (benedict-chat-buffer-for-session resumed))
+              (with-current-buffer buffer
+                (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+                  (should (string-match-p "Unknown tool outcomes" text))
+                  (should (string-match-p "write-something" text)))))
+          (when resumed (benedict-store-close-session resumed))
+          (when (buffer-live-p buffer) (kill-buffer buffer))
+          (when (file-directory-p root) (delete-directory root t)))))))
+
+
 (provide 'benedict-chat-composition-test)
 ;;; benedict-chat-composition-test.el ends here

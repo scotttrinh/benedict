@@ -9,6 +9,7 @@
 (require 'test-helper)
 (require 'flymake)
 (require 'benedict-files)
+(require 'benedict-distro)
 
 (defconst benedict-project-context-test--file-tools
   (mapcar #'benedict-tool-get '(read-file search write-file edit-file))
@@ -300,7 +301,7 @@
           (should (string-match-p "nested new" (cadr texts))))))))
 
 (ert-deftest benedict-project-resume-reuses-active-durable-note-once ()
-  "Workspace resume rehydrates current instructions without duplicating context."
+  "Current project configuration rehydrates durable instructions once."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (benedict-project-context-test--with-project root
@@ -310,19 +311,22 @@
                         '(((:text "first")) ((:text "resumed")))))
                (model (benedict-provider-fake-model script)))
           (benedict-test-with-manual-defer
-            (let* ((created (benedict-workspace-create :directory root :model model))
-                   (session (benedict-workspace-session created))
+            (let* ((configure (lambda (s) (benedict-project-attach-instructions s root)))
+                   (session (benedict-distro-new-session :directory root :model model
+                                                        :configure configure))
                    (id (benedict-session-id session)))
               (benedict-session-submit session "one")
               (benedict-test-drain)
-              (benedict-test-close-workspace-store created)
-              (let ((resumed (benedict-workspace-resume id)))
-                (benedict-session-submit (benedict-workspace-session resumed) "two")
+              (benedict-store-close-session session)
+              (let ((resumed (benedict-distro-resume-session id :model model
+                                                             :configure configure)))
+                (benedict-session-submit resumed "two")
                 (benedict-test-drain)
                 (let ((texts (benedict-project-context-test--instruction-texts
                               (benedict-provider-fake-last-request script))))
                   (should (= (length texts) 1))
-                  (should (string-match-p "durable rule" (car texts))))))))))))
+                  (should (string-match-p "durable rule" (car texts))))
+                (benedict-store-close-session resumed)))))))))
 
 (ert-deftest benedict-chat-region-attachment-captures-unsaved-selection ()
   "A region snapshot contains selected buffer text before it reaches disk."

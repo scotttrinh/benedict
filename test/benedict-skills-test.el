@@ -7,6 +7,7 @@
 
 (require 'ert)
 (require 'test-helper)
+(require 'benedict-distro)
 
 (defun benedict-skills-test--write-skill (base name description body)
   "Write skill NAME below BASE with DESCRIPTION and BODY, returning its dir."
@@ -124,21 +125,18 @@
                (directory (benedict-skills-test--write-skill
                            project "changing" "changes" "OLD"))
                (model (benedict-provider-fake-model (benedict-provider-fake-script nil)))
-               (benedict-workspace-extension-assemblers nil))
-          (benedict-workspace-register-extension
-           'skills #'benedict-skills-attach #'benedict-skills-detach)
-          (let* ((workspace (benedict-workspace-create
-                             :directory root :model model
-                             :extensions (list (cons 'skills
-                                                     (list :user-directory user)))))
-                 (session (benedict-workspace-session workspace))
+               (configure (lambda (session)
+                            (benedict-skills-attach session root
+                                                    (list :user-directory user)))))
+          (let* ((session (benedict-distro-new-session
+                           :directory root :model model :configure configure))
                  (id (benedict-session-id session)))
             (benedict-skills-load session "changing")
-            (benedict-test-close-workspace-store workspace)
+            (benedict-store-close-session session)
             (write-region "---\ndescription: changes\n---\nNEW" nil
                           (expand-file-name "SKILL.md" directory) nil 'silent)
-            (let* ((resumed (benedict-workspace-resume id))
-                   (again (benedict-workspace-session resumed))
+            (let* ((again (benedict-distro-resume-session id :model model
+                                                           :configure configure))
                    (notes (seq-filter
                            (lambda (entry)
                              (benedict-entry-meta-get entry :benedict-skill))
@@ -155,9 +153,9 @@
                      (coding-system-for-write 'utf-8-dos))
                 (write-region decoded nil (expand-file-name "SKILL.md" directory)
                               nil 'silent)
-                (benedict-test-close-workspace-store resumed)
-                (let* ((encoded-resume (benedict-workspace-resume id))
-                       (encoded-session (benedict-workspace-session encoded-resume))
+                (benedict-store-close-session again)
+                (let* ((encoded-session (benedict-distro-resume-session
+                                         id :model model :configure configure))
                        (encoded (car (benedict-skills-selected encoded-session))))
                   (should (equal (benedict-skill-body encoded) decoded))
                   (should-not (equal (benedict-skill-identity encoded) identity))
@@ -169,19 +167,18 @@
                                           (benedict-entry-meta-get entry
                                                                    :benedict-skill))
                                         (benedict-session-path encoded-session)))))))
-                  (benedict-test-close-workspace-store encoded-resume))
+                  (benedict-store-close-session encoded-session))
                 (cl-letf (((symbol-function 'benedict-skills--read-snapshot)
                            (lambda (_file) (signal 'file-error '("unreadable")))))
-                  (let* ((unreadable-resume (benedict-workspace-resume id))
-                         (unreadable-session
-                          (benedict-workspace-session unreadable-resume)))
-                    (should (benedict-workspace-ready-p unreadable-resume))
+                  (let ((unreadable-session (benedict-distro-resume-session
+                                             id :model model :configure configure)))
                     (should-not (benedict-skills-selected unreadable-session))
                     (should-not
                      (seq-some #'benedict-skills--origin
                                (benedict-skills--filter
                                 (benedict-session-path unreadable-session)
-                                unreadable-session)))))))))))))
+                                unreadable-session)))
+                    (benedict-store-close-session unreadable-session)))))))))))
 
 (ert-deftest benedict-skills-prepare-drops-invalid-selection-and-can-restore-it ()
   "Deleted or malformed skills leave active context in the same request."

@@ -292,44 +292,25 @@
           (delete-directory root t))))))
 
 (ert-deftest benedict-models-switch-records-provenance-without-workspace-snapshot ()
-  "Switching a workspace session leaves its configuration untouched."
+  "A switch records provenance, not executable configuration."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((old (benedict-test-model :id "old"))
              (new (benedict-test-model :id "new"))
-             (workspace (benedict-workspace-create :directory store-dir :model old))
-             (session (benedict-workspace-session workspace))
-             (config (copy-tree (benedict-workspace-configuration workspace))))
+             (session (benedict-store-new-session :directory store-dir :model old))
+             (id (benedict-session-id session)))
         (benedict-models-switch session new)
         (let ((note (car (last (benedict-session-path session)))))
           (should (equal (benedict-entry-meta-get note :benedict-model-switch)
                          '(:from "fake/old" :to "fake/new")))
           (should-not (benedict-entry-meta-get note :benedict-workspace)))
-        (should (equal config (benedict-workspace-configuration workspace)))))))
-
-(ert-deftest benedict-models-switch-persists-through-workspace-resume ()
-  "The latest branch switch suggests the model to the workspace launcher."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir store-dir
-      (let* ((root (make-temp-file "benedict-model-switch-" t))
-             (old (benedict-provider-fake-model
-                   (benedict-provider-fake-script nil) :id "old"))
-             (new (benedict-provider-fake-model
-                   (benedict-provider-fake-script nil) :id "new")))
-        (unwind-protect
-            (let* ((workspace (benedict-workspace-create :directory root :model old))
-                   (session (benedict-workspace-session workspace))
-                   (id (benedict-session-id session)))
-              (benedict-models-switch session new)
-              (benedict-test-close-workspace-store workspace)
-              (let* ((resumed (benedict-workspace-resume id))
-                     (again (benedict-workspace-session resumed)))
-                (should (equal (benedict-model-id (benedict-session-model again)) "new"))
-                (should (seq-some
-                         (lambda (entry)
-                           (benedict-entry-meta-get entry :benedict-model-switch))
-                         (benedict-session-path again)))))
-          (delete-directory root t))))))
+        (benedict-store-close-session session)
+        (let ((resumed (benedict-store-resume-session id :directory store-dir :model old)))
+          (should (eq (benedict-session-model resumed) old))
+          (should (equal (benedict-entry-meta-get
+                          (car (last (benedict-session-path resumed))) :benedict-model-switch)
+                         '(:from "fake/old" :to "fake/new")))
+          (benedict-store-close-session resumed))))))
 
 (ert-deftest benedict-models-store-resume-uses-current-choice-not-switch ()
   "A historical switch cannot install behavior or override a current model."
@@ -362,19 +343,19 @@
                 (should (equal (plist-get request :system-prompt) "today")))
               (benedict-store-close-session resumed))))))))
 
-(ert-deftest benedict-models-resume-selects-switch-on-chosen-branch ()
-  "A switch on a competing page does not determine the selected model."
+(ert-deftest benedict-models-resume-preserves-selected-branch-provenance ()
+  "Competing switch records stay branch-local and never select the current model."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((old (benedict-test-model :id "old"))
-             (new (benedict-test-model :id "new"))
-             (workspace (benedict-workspace-create :directory store-dir :model old))
-             (id (benedict-session-id (benedict-workspace-session workspace))))
-        (benedict-workspace-close workspace)
+             (current (benedict-test-model :id "current"))
+             (session (benedict-store-new-session :directory store-dir :model old))
+             (id (benedict-session-id session)))
+        (benedict-store-close-session session)
         (let* ((base (car (benedict-store-snapshot-tips (benedict-store-snapshot id))))
                (left (benedict-store-continue base))
                (right (benedict-store-continue base)))
-          (dolist (pair (list (cons left "fake/new") (cons right "fake/old")))
+          (dolist (pair (list (cons left "fake/removed") (cons right "fake/other")))
             (let* ((store (car pair))
                    (entry (benedict-transcript-append
                            (benedict-store-transcript store)
@@ -384,90 +365,18 @@
                                         (list :from "fake/old" :to (cdr pair)))))))
               (benedict-store-append store entry)
               (benedict-store-close store)))
-          (should (= 2 (length (benedict-store-snapshot-tips (benedict-store-snapshot id)))))
-          (dolist (tip (benedict-store-snapshot-tips (benedict-store-snapshot id)))
-            (let* ((transcript (benedict-store-load id :tip tip))
-                   (note (car (last (benedict-transcript-path transcript))))
-                   (target (plist-get (benedict-entry-meta-get note :benedict-model-switch) :to))
-                   (resumed (benedict-workspace-resume id :tip tip)))
-              (should (eq (benedict-session-model (benedict-workspace-session resumed))
-                          (if (equal target "fake/new") new old)))
-              (benedict-workspace-close resumed))))))))
-
-(ert-deftest benedict-models-resume-honors-later-config-and-ignores-malformed-event ()
-  "Only valid switches after the latest configuration change the suggestion."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir store-dir
-      (let* ((old (benedict-test-model :id "old"))
-             (new (benedict-test-model :id "new"))
-             (workspace (benedict-workspace-create :directory store-dir :model old))
-             (session (benedict-workspace-session workspace))
-             (id (benedict-session-id session))
-             (config (copy-tree (benedict-workspace-configuration workspace))))
-        (benedict-models-switch session new)
-        (benedict-session-note session "malformed" '(:benedict-model-switch (:to 42)))
-        (benedict-workspace-close workspace)
-        (setq workspace (benedict-workspace-resume id)
-              session (benedict-workspace-session workspace))
-        (should (eq new (benedict-session-model session)))
-        (benedict-session-note session "later configuration" (list :benedict-workspace config))
-        (benedict-workspace-close workspace)
-        (setq workspace (benedict-workspace-resume id))
-        (should (eq old (benedict-session-model (benedict-workspace-session workspace))))
-        (benedict-workspace-close workspace)))))
-
-(ert-deftest benedict-models-resume-repair-keeps-switch-suggestion ()
-  "Repairing a missing root preserves the selected-branch model."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir store-dir
-      (let* ((root (make-temp-file "benedict-model-repair-" t))
-             (replacement (make-temp-file "benedict-model-replacement-" t))
-             (old (benedict-test-model :id "old"))
-             (new (benedict-test-model :id "new"))
-             (workspace (benedict-workspace-create :directory root :model old))
-             (session (benedict-workspace-session workspace))
-             (id (benedict-session-id session)))
-        (unwind-protect
-            (progn
-              (benedict-models-switch session new)
-              (benedict-workspace-close workspace)
-              (delete-directory root)
-              (setq workspace (benedict-workspace-resume id))
-              (should (eq new (benedict-session-model (benedict-workspace-session workspace))))
-              (should (seq-find (lambda (issue) (eq (plist-get issue :kind) 'root))
-                                (benedict-workspace-issues workspace)))
-              (benedict-workspace-repair workspace :root replacement)
-              (should (eq new (benedict-session-model (benedict-workspace-session workspace))))
-              (benedict-workspace-close workspace)
-              (setq workspace (benedict-workspace-resume id))
-              (should (eq new (benedict-session-model (benedict-workspace-session workspace)))))
-          (when (file-directory-p root) (delete-directory root t))
-          (delete-directory replacement t))))))
-
-(ert-deftest benedict-models-resume-unavailable-switch-requires-current-choice ()
-  "Repair does not silently fall back to the original available model."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir store-dir
-      (let* ((old (benedict-test-model :id "old"))
-             (retired (benedict-test-model :id "retired"))
-             (workspace (benedict-workspace-create :directory store-dir :model old))
-             (session (benedict-workspace-session workspace))
-             (id (benedict-session-id session)))
-        (benedict-models-switch session retired)
-        (benedict-workspace-close workspace)
-        (let ((resolve (symbol-function 'benedict-model-resolve)))
-          (cl-letf (((symbol-function 'benedict-model-resolve)
-                     (lambda (model)
-                       (if (equal model "fake/retired")
-                           (signal 'benedict-provider-error '("retired"))
-                         (funcall resolve model)))))
-            (setq workspace (benedict-workspace-resume id))
-            (should-not (benedict-session-model (benedict-workspace-session workspace)))
-            (should-error (benedict-workspace-repair workspace :root store-dir)
-                          :type 'benedict-workspace-error)
-            (benedict-workspace-repair workspace :model old)
-            (should (eq old (benedict-session-model (benedict-workspace-session workspace))))
-            (benedict-workspace-close workspace)))))))
+          (let ((tips (benedict-store-snapshot-tips (benedict-store-snapshot id)))
+                targets)
+            (should (= (length tips) 2))
+            (dolist (tip tips)
+              (let* ((resumed (benedict-store-resume-session
+                               id :directory store-dir :tip tip :model current))
+                     (note (car (last (benedict-session-path resumed)))))
+                (should (eq (benedict-session-model resumed) current))
+                (push (plist-get (benedict-entry-meta-get note :benedict-model-switch) :to)
+                      targets)
+                (benedict-store-close-session resumed)))
+            (should (equal (sort targets #'string<) '("fake/other" "fake/removed")))))))))
 
 (ert-deftest benedict-models-controls-require-explicit-model-support ()
   "Controls are offered and sent only when current metadata declares them."
@@ -611,10 +520,8 @@
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir store-dir
       (let* ((old (benedict-test-model :id "old"))
-             (workspace (benedict-workspace-create :directory store-dir :model old))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :directory store-dir :model old))
              (head (benedict-session-head session))
-             (config (copy-tree (benedict-workspace-configuration workspace)))
              (cancelled 0))
         (benedict-defprovider fixture :api 'fixture-api
           :models (lambda (_force)
@@ -629,7 +536,7 @@
         (should (zerop cancelled))
         (should (eq old (benedict-session-model session)))
         (should (eq head (benedict-session-head session)))
-        (should (equal config (benedict-workspace-configuration workspace)))))))
+        (benedict-store-close-session session)))))
 
 (defmacro benedict-models-test--with-isolated-env (&rest body)
   "Evaluate BODY with an isolated home, XDG paths, and no gateway key."
@@ -697,10 +604,11 @@
     (let* ((benedict-store-directory store)
            (script (benedict-provider-fake-script '(((:text "Fresh resumed reply")))))
            (model (benedict-provider-fake-model script :id "selected"))
-           (workspace (benedict-workspace-resume id))
-           (session (benedict-workspace-session workspace)))
-      (should-not (benedict-workspace-issues workspace))
+           (session (benedict-store-resume-session id :directory store :model model)))
       (should (eq (benedict-session-model session) model))
+      (should (equal (benedict-entry-meta-get
+                      (car (last (benedict-session-path session))) :benedict-model-switch)
+                     '(:from "fake/original" :to "fake/selected")))
       (benedict-test-with-manual-defer
         (benedict-session-submit session "Continue after restart")
         (benedict-test-drain))
@@ -709,10 +617,11 @@
         (should (= (length (benedict-provider-fake-requests script)) 1))
         (should (equal (benedict-model-triple (plist-get request :model)) '(fake fake "selected")))
         (should (equal (benedict-entry-origin reply) '(:provider fake :api fake :model "selected")))
-        (should (equal (benedict-entry-text reply) "Fresh resumed reply"))))))
+        (should (equal (benedict-entry-text reply) "Fresh resumed reply")))
+      (benedict-store-close-session session))))
 
-(ert-deftest benedict-models-selected-switch-drives-next-request-in-fresh-emacs ()
-  "The selected idle switch restores the full model identity in a second Emacs."
+(ert-deftest benedict-models-current-choice-drives-next-request-in-fresh-emacs ()
+  "A current model selection drives the request in a second Emacs."
   (benedict-test-with-clean-registries
     (benedict-models-test--with-isolated-env
       (benedict-provider-unregister 'vercel-ai-gateway)
@@ -720,12 +629,11 @@
              (benedict-store-directory store)
              (old (benedict-test-model :id "original"))
              (new (benedict-test-model :id "selected"))
-             (workspace (benedict-workspace-create :directory (xdg-cache-home) :model old))
-             (session (benedict-workspace-session workspace))
+             (session (benedict-store-new-session :directory store :model old))
              (id (benedict-session-id session)))
         (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "fake/selected")))
           (should (eq new (benedict-models-switch session (benedict-models-read)))))
-        (benedict-workspace-close workspace)
+        (benedict-store-close-session session)
         (setenv "EMACSLOADPATH" nil)
         (setenv "EMACSNATIVELOADPATH" nil)
         (with-temp-buffer

@@ -210,5 +210,20 @@
         (should (equal before (funcall bytes copy)))
         (should (equal before (funcall bytes source)))))))
 
+(ert-deftest benedict-chat-discovery-ignores-malformed-root ()
+  "Malformed legacy root metadata does not match a project."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (let* ((store (benedict-store-open "malformed-workspace"))
+             (session (benedict-session-create :transcript (benedict-store-transcript store))))
+        (benedict-store-install)
+        (benedict-store-attach session store)
+        (benedict-session-note session "bad"
+                               '(:benedict-workspace (:version 1 :root relative)))
+        (benedict-store-close store)
+        (should-not (benedict-chat--conversation-ids store-dir))
+        (should (equal (benedict-chat--conversation-ids) '("malformed-workspace")))))))
+
+
 (provide 'benedict-discovery-test)
 ;;; benedict-discovery-test.el ends here

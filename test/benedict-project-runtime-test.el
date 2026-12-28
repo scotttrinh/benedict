@@ -3,6 +3,7 @@
 ;;; Code:
 (require 'test-helper)
 (require 'benedict-process)
+(require 'benedict-distro)
 
 (defconst benedict-project-runtime-test--eval-tool (benedict-tool-get 'eval-elisp))
 (defconst benedict-project-runtime-test--process-tool (benedict-tool-get 'process-start))
@@ -236,8 +237,8 @@
           (delete-directory first t)
           (delete-directory second t))))))
 
-(ert-deftest benedict-project-runtime-workspace-approval-resumes-without-new-association ()
-  "The existing workspace launch shares the runtime without new project events."
+(ert-deftest benedict-project-runtime-stored-approval-resumes-without-new-association ()
+  "A restored project retains its root during delayed approval without new events."
   (benedict-test-with-clean-registries
     (benedict-test-with-manual-defer
       (benedict-test-with-store-dir directory
@@ -245,7 +246,7 @@
                (ambient (file-name-as-directory (make-temp-file "benedict-runtime-outside-" t)))
                (script (benedict-provider-fake-script
                         '(((:tool-call runtime-workspace nil)) ((:text "done")))))
-               workspace request respond seen)
+               session request respond seen)
           (unwind-protect
               (progn
                 (benedict-tool-register
@@ -253,24 +254,38 @@
                                        :parameters nil :sync t
                                        :handler (lambda (_) (setq seen default-directory)
                                                   (benedict-tool-result :content "ok"))))
-                (setq workspace (benedict-workspace-create
-                                 :directory root :model (benedict-provider-fake-model script)))
-                (let ((session (benedict-workspace-session workspace)))
-                  (benedict-approvals-attach session root nil
-                   (lambda (shown callback) (setq request shown respond callback) nil))
-                  (with-temp-buffer
-                    (setq default-directory ambient)
-                    (benedict-session-submit session "go")
-                    (benedict-test-run-until (lambda () request))
-                    (funcall respond (benedict-approval-request-id request) 'allow-once)
-                    (benedict-test-drain))
-                  (should-not (benedict-session-last-error session))
-                  (should (equal seen root))
-                  (should-not (seq-some
-                               (lambda (entry)
-                                 (benedict-entry-meta-member entry :benedict-project-association))
-                               (benedict-session-path session)))))
-            (when workspace (benedict-workspace-close workspace))
+                (let* ((model (benedict-provider-fake-model script))
+                       (configure (lambda (s)
+                                    (setf (benedict-session-tool-selection s)
+                                          '(runtime-workspace)))))
+                  (setq session (benedict-distro-new-session
+                                 :directory root :model model :configure configure))
+                  (let ((id (benedict-session-id session)))
+                    (benedict-store-close-session session)
+                    (setq session (benedict-distro-resume-session
+                                   id :model model :configure configure)))
+                  (let ((associations (seq-count
+                                       (lambda (entry)
+                                         (benedict-entry-meta-member
+                                          entry :benedict-project-association))
+                                       (benedict-session-path session))))
+                    (should (= associations 1))
+                    (benedict-approvals-attach session root nil
+                     (lambda (shown callback) (setq request shown respond callback) nil))
+                    (with-temp-buffer
+                      (setq default-directory ambient)
+                      (benedict-session-submit session "go")
+                      (benedict-test-run-until (lambda () request))
+                      (funcall respond (benedict-approval-request-id request) 'allow-once)
+                      (benedict-test-drain))
+                    (should-not (benedict-session-last-error session))
+                    (should (equal seen root))
+                    (should (= associations
+                               (seq-count
+                                (lambda (entry)
+                                  (benedict-entry-meta-member entry :benedict-project-association))
+                                (benedict-session-path session)))))))
+            (when session (benedict-store-close-session session))
             (delete-directory root t)
             (delete-directory ambient t)))))))
 

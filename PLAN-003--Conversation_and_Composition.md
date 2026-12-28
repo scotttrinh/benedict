@@ -12,8 +12,9 @@ offline tests, lint and GitHub verification passing. E2 was verified at `0da8360
 verification passing. E3 was verified at `81e01d1` with 923/923 offline tests,
   lint and GitHub verification passing. E4a was verified at `05e7ce9` with
   926/926 offline tests, lint and GitHub verification passing. E4b1 was verified
-  at `e725de7` with 926/926 offline tests, lint and GitHub verification passing;
-  E4b2–E4c and phases F–G remain open.
+  at `e725de7` with 926/926 offline tests, lint and GitHub verification passing.
+  E4b2 was verified at `ec41c50` with 918/918 offline tests, lint and GitHub
+  verification passing. E4b3–E4c and phases F–G remain open.
 Branch `first-release`, baseline `8906795`.
 [SPEC-003](SPEC-003--Conversation_and_Composition.md) controls this refactor.
 [PLAN-002](PLAN-002--First_Release.md) remains the release ledger: its unfinished
@@ -354,6 +355,52 @@ Use fake providers and manual defer, never credentials or timing in ERT.
   arbitrary workspace extension registration and repair cleanup are removed, not
   reproduced as an extension registry. User configuration owns any resources it
   creates outside the distro's cleanup contract.
+- **E4b3 contract map:** Names omit `benedict-workspace-` unless noted.
+  `restarts-on-the-same-project-and-continues` maps to
+  `benedict-distro-session-restarts-project-and-continues`; `recovery-exposes-truncation-and-unknown-call`
+  to `benedict-store-effect-sealed-unanswered-call-needs-choice` (unknown calls,
+  explicit selection, no replay); `unsealed-tip-requires-explicit-choice` to
+  `benedict-store-lifecycle-unsealed-needs-explicit-tip`; `refuses-truncated-page`
+  to `benedict-store-rejects-a-truncated-record` (untouched bytes). The two chat
+  tests `benedict-chat-discovery-ignores-malformed-root` and
+  `benedict-chat-shows-recovery-and-unknown-outcomes` moved intact to their
+  discovery and chat-composition owners.
+- `missing-runtime-pieces-still-opens-history`, `recovery-gates-direct-and-headless-submission`,
+  and `repair-persists-and-lifts-the-gate` map to
+  `benedict-distro-session-missing-root-requires-choice`,
+  `benedict-chat-composition-interruption-and-missing-root`,
+  `benedict-store-lifecycle-legacy-choice-and-continuation`, and
+  `benedict-project-runtime-blocks-disappeared-root-before-dispatch`. History is
+  inspectable; continuation requires explicit relocation or detachment, not a
+  workspace repair gate. `binds-root-for-provider-and-tool-operations`,
+  `root-wrappers-enclose-async-resumption`, and `repair-encloses-assembler-added-async-hook`
+  map to `benedict-project-runtime-binds-provider-and-delayed-tool` and
+  `benedict-project-runtime-stored-approval-resumes-without-new-association`.
+- `resume-reports-profile-with-unregistered-tool`, `collects-root-and-extension-issues-together`,
+  `missing-extension-prevents-partial-attachment`, `rejects-propertized-durable-strings`,
+  `ready-workspace-rejects-repair-without-effects`, and
+  `rejects-executable-extension-settings` map to
+  `benedict-distro-session-current-configuration`,
+  `benedict-distro-session-historical-executable-settings-stay-inert`, and
+  `benedict-store-lifecycle-current-configuration`. The old profile, extension
+  registry, serialized prompt and repair API are gone: historical settings are
+  inert data, while current configuration supplies executable behavior. They are
+  not validated as current settings or used to reconstruct attachments.
+- `persistence-failure-rolls-back-repair` and `assembler-failure-rolls-back-earlier-attachment`
+  map to `benedict-project-bind-failed-publication-requires-reload`,
+  `benedict-distro-live-failed-resume-configuration-retires-writer`, and
+  `benedict-distro-live-failed-setup-cleanup-nonlocal-exits`. A failed published
+  association retires its writer; first-party setup cleanup replaces transactional
+  workspace repair, not arbitrary extension rollback.
+- **E4b3 evidence:** Model tests now retain branch-specific switch provenance,
+  explicit current choice and a fresh batch Emacs dispatch, rather than selecting
+  an executable model from an old workspace snapshot. Project instruction, delayed
+  approval and changed/unreadable skill restart tests now configure current sessions.
+  Shared fixtures no longer require workspace, bind its live registry, or expose its
+  close helper. The focused migrated and owner suites passed 183/183; lint passed. Existing owner tests were the preservation baseline; no new
+  production issue was discovered and no red regression was necessary. Nix uses
+  Emacs 31.1, not the 29.1 floor. The parent runs the full suite. The workspace
+  implementation and manifest deliberately remain for E4c.
 - **Exit:** Resume an eval-enabled history under ordinary coding with no eval or
   grants. A removed profile needs no repair. Check prompt replacement and current
   defaults. Search for workspace dependencies: only deliberate legacy data readers,
