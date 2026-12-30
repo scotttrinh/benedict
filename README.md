@@ -15,16 +15,32 @@ A system `curl` executable must be on Emacs's `exec-path` for gateway requests.
 
 ### Doom and Straight
 
-For the coding distro, use the [Straight recipe](recipes/benedict-distro)
-instead of installing the split tarballs. Copy it to `$DOOMDIR/recipes/benedict-distro`
-and add the [Doom declarations](examples/doom/packages.el) to `$DOOMDIR/packages.el`.
-Run `doom sync` and restart Emacs. The recipe tracks `first-release`; when pinning,
-use the recipe from the same revision as the package. The bundle includes the
-Vercel provider; register it with `(after! benedict-chat (require 'benedict-vercel))`
-in `config.el`. The project chat commands and distro constructors autoload.
+Benedict ships a [Doom module](doom/) whose [`packages.el`](doom/packages.el) is
+generated from [`packages/benedict-packages.el`](packages/benedict-packages.el)
+so Straight installs each split package from one shared clone using its real
+`Package-Requires` headers:
 
-[Check the recipe offline](scripts/check-straight.el) with local copies of Doom,
-Straight and `vui`. The packaging suite checks the file list against the manifest.
+1. Copy or symlink `doom/` to `$DOOMDIR/modules/tools/benedict/`.
+2. Enable it under `:tools` in `$DOOMDIR/init.el`:
+   - `benedict` installs the distro without a provider.
+   - `(benedict +vercel)` also installs and registers `benedict-vercel` when
+     `benedict-chat` loads.
+3. Run `doom sync` and restart Emacs.
+
+For non-Doom Straight setups, copy the generated declarations from
+[`examples/straight/packages.el`](examples/straight/packages.el) — either the
+full set or any valid dependency subset (such as just `benedict` for the
+headless kernel). Regenerate both files after changing
+`packages/benedict-packages.el` with:
+
+```sh
+emacs -Q --batch -L packages -l scripts/generate-recipes.el \
+  -f benedict-recipes-generate
+```
+
+[Check the Doom module offline](scripts/check-straight.el) with local copies of
+Doom, Straight and `vui`. The packaging suite verifies that the generated files
+stay in sync with the manifest.
 
 ### Split packages
 
