@@ -77,7 +77,8 @@
   "Return (INVOCATION RAW-PATH PATH-KEY) with its target canonicalized."
   (if-let ((key (benedict-approvals--path-key invocation)))
       (let* ((raw (or (benedict-tool-arg invocation key)
-                      (and (eq key :cwd)
+                      (and (or (eq key :cwd)
+                               (eq (benedict-approvals--effective-name invocation) 'search))
                            (or (benedict-session-get benedict-current-session
                                                      :benedict-project-root)
                                default-directory))))

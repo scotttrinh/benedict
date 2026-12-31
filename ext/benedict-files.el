@@ -12,6 +12,7 @@
 ;;; Code:
 (require 'cl-lib)
 (require 'subr-x)
+(require 'json)
 (require 'benedict)
 (require 'benedict-tool)
 (require 'benedict-project)
@@ -20,6 +21,10 @@
 (define-error 'benedict-files-stale "Benedict file content is stale" 'benedict-files-error)
 (define-error 'benedict-files-dirty-buffer "Benedict file has an unsaved visiting buffer" 'benedict-files-error)
 (define-error 'benedict-files-ambiguous "Benedict edit anchor is ambiguous" 'benedict-files-error)
+
+(defcustom benedict-files-ripgrep-executable "rg"
+  "Ripgrep executable used for search, or nil to use Emacs regexps."
+  :type '(choice (const :tag "Emacs regexp" nil) string) :group 'benedict)
 
 (defcustom benedict-files-max-read-characters 20000 "Maximum characters returned by one file read." :type 'integer :group 'benedict)
 (defcustom benedict-files-max-search-results 100 "Maximum matches returned by one file search." :type 'integer :group 'benedict)
@@ -425,10 +430,12 @@ Use a visiting buffer's byte extent when present.  Signal
                       (with-current-buffer candidate (buffer-modified-p)))
                     (benedict-files--visiting-buffers path))))
       (with-current-buffer buffer
-        (if-let ((end (position-bytes (point-max)))
-                 (start (position-bytes (point-min))))
-            (- end start)
-          (buffer-size)))
+        (save-restriction
+          (widen)
+          (if-let ((end (position-bytes (point-max)))
+                   (start (position-bytes (point-min))))
+              (- end start)
+            (buffer-size))))
     (condition-case error
         (if-let ((attributes (file-attributes path)))
             (file-attribute-size attributes)
@@ -447,17 +454,98 @@ that exact bounded snapshot."
                       (with-current-buffer candidate (buffer-modified-p)))
                     (benedict-files--visiting-buffers path))))
       (with-current-buffer buffer
-        (let ((size (if-let ((end (position-bytes (point-max)))
-                             (start (position-bytes (point-min))))
-                        (- end start)
-                      (buffer-size))))
-          (when (<= size max-bytes)
-            (list (buffer-substring-no-properties (point-min) (point-max))
-                  'buffer t size))))
+        (save-restriction
+          (widen)
+          (let ((size (if-let ((end (position-bytes (point-max)))
+                               (start (position-bytes (point-min))))
+                          (- end start)
+                        (buffer-size))))
+            (when (<= size max-bytes)
+              (list (buffer-substring-no-properties (point-min) (point-max))
+                    'buffer t size)))))
     (let ((bytes (benedict-files--disk-bytes-bounded path (1+ max-bytes))))
       (when (<= (length bytes) max-bytes)
         (pcase-let ((`(,text ,_coding) (benedict-files--decode-bytes bytes path)))
           (list text 'disk nil (length bytes)))))))
+
+(defun benedict-files--ripgrep-files (executable path limit)
+  "Use EXECUTABLE to enumerate at most LIMIT files beneath PATH.
+Return the files and a cutoff flag, stopping when a further file is observed."
+  (if (file-regular-p path)
+      (list (list path) nil)
+    (let ((pending "") files cut process
+          (stderr (generate-new-buffer " *benedict-rg-errors*")))
+      (unwind-protect
+          (progn
+            (setq process
+                  (make-process
+                   :name "benedict-rg-files" :buffer nil :stderr stderr :noquery t
+                   :coding 'utf-8-unix :connection-type 'pipe
+                   :command (list executable "--no-config" "--files" "--null"
+                                  "--no-require-git" "--" path)
+                   :filter (lambda (proc chunk)
+                             (setq pending (concat pending chunk))
+                             (while (and (not cut) (string-match "\0" pending))
+                               (let ((file (substring pending 0 (match-beginning 0))))
+                                 (setq pending (substring pending (match-end 0)))
+                                 (if (>= (length files) limit)
+                                     (progn (setq cut t) (delete-process proc))
+                                   (push file files)))))))
+            (while (process-live-p process) (accept-process-output process))
+            (unless (or cut (memq (process-exit-status process) '(0 1)))
+              (signal 'benedict-files-error
+                      (list "Ripgrep file enumeration failed"
+                            (with-current-buffer stderr (buffer-string)))))
+            (list (nreverse files) cut))
+        (when (and process (process-live-p process)) (delete-process process))
+        (kill-buffer stderr)))))
+
+(defun benedict-files--ripgrep-matches (executable pattern text max-file-size max-lines)
+  "Use EXECUTABLE to find PATTERN in TEXT bounded by MAX-FILE-SIZE.
+Return at most MAX-LINES matching-line events.  Signal `benedict-files-error'
+on search failure."
+  (let ((output (generate-new-buffer " *benedict-rg-output*")))
+    (unwind-protect
+        (with-temp-buffer
+          (insert text)
+          (let* ((coding-system-for-write 'utf-8-unix)
+                 (coding-system-for-read 'utf-8-unix)
+                 (status (call-process-region
+                          (point-min) (point-max) executable nil (list output t) nil
+                          "--no-config" "--json" "--max-filesize"
+                          (number-to-string max-file-size) "--max-count"
+                          (number-to-string max-lines) "--" pattern "-")))
+            (unless (memq status '(0 1))
+              (signal 'benedict-files-error
+                      (list "Ripgrep search failed"
+                            (with-current-buffer output (buffer-string)))))
+            (with-current-buffer output
+              (goto-char (point-min))
+              (let (events)
+                (while (not (eobp))
+                  (let ((event (json-parse-string
+                                (buffer-substring-no-properties
+                                 (line-beginning-position) (line-end-position))
+                                :object-type 'plist :array-type 'list)))
+                    (when (equal (plist-get event :type) "match")
+                      (push (plist-get event :data) events)))
+                  (forward-line 1))
+                (nreverse events)))))
+      (kill-buffer output))))
+
+(defun benedict-files--ripgrep-dirty-files (path)
+  "Return canonical paths of dirty visitors inside PATH."
+  (let (files)
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (and buffer-file-name (buffer-modified-p))
+          (condition-case nil
+              (let ((file (file-truename buffer-file-name)))
+                (when (or (equal path file)
+                          (and (file-directory-p path) (file-in-directory-p file path)))
+                  (cl-pushnew file files :test #'equal)))
+            (file-error nil)))))
+    (nreverse files)))
 
 (cl-defun benedict-files-search
     (path pattern &key (max-results benedict-files-max-search-results)
@@ -465,12 +553,17 @@ that exact bounded snapshot."
           (max-files benedict-files-max-search-files)
           (max-match-characters benedict-files-max-search-match-characters)
           (max-output-characters benedict-files-max-search-output-characters))
-  "Search absolute existing PATH for regexp PATTERN with complete bounds.
-All buffers obey MAX-FILE-SIZE.  MAX-FILES, MAX-RESULTS,
-MAX-MATCH-CHARACTERS, and MAX-OUTPUT-CHARACTERS bound files, matches, each
-line, and total text.  Signal benedict-files-error for invalid input or
-  missing PATH."
-  (setq path (benedict-files--path path))
+  "Search existing PATH for regexp PATTERN with complete bounds.
+PATH defaults to the session project root, then `default-directory'.  Ripgrep
+syntax is used when available; otherwise use Emacs regexp syntax.  All buffers
+obey MAX-FILE-SIZE.  MAX-FILES, MAX-RESULTS, MAX-MATCH-CHARACTERS, and
+MAX-OUTPUT-CHARACTERS bound files, matches, each line, and total text.
+Ripgrep searches omit new unsaved files whose ignore status cannot be checked,
+reporting `unverified-buffer' in `:truncation-reasons'.
+Signal `benedict-files-error' for invalid input, failed search, or missing PATH."
+  (setq path (benedict-files--path
+              (or path (benedict-session-get benedict-current-session :benedict-project-root)
+                  default-directory)))
   (condition-case error
       (progn
         (unless (file-exists-p path)
@@ -485,57 +578,82 @@ line, and total text.  Signal benedict-files-error for invalid input or
                             (list max-results max-file-size max-files
                                   max-match-characters max-output-characters)))
     (signal 'benedict-files-error (list "Invalid search arguments")))
-  (condition-case error (string-match-p pattern "")
-    (invalid-regexp (signal 'benedict-files-error (list (error-message-string error)))))
-  (pcase-let* ((`(,files ,files-cut) (benedict-files--search-files path max-files))
-               (reasons (and files-cut '(files)))
-               (matches nil) (output-size 0) (visited 0) (skipped-large 0))
-    (catch 'full
-      (dolist (file files)
-        (cl-incf visited)
-        (let ((file (benedict-files--path file)))
-          (if (> (benedict-files--search-source-size file) max-file-size)
-              (cl-incf skipped-large)
-            (when benedict-files--after-search-preflight-function
-              (funcall benedict-files--after-search-preflight-function file))
-            (if-let ((snapshot (benedict-files--search-source file max-file-size)))
-                (pcase-let ((`(,text ,source ,modified ,_size) snapshot))
-                  (with-temp-buffer
-                    (insert text)
-                    (goto-char (point-min))
-                    (while (re-search-forward pattern nil t)
-                      (when (>= (length matches) max-results)
-                        (cl-pushnew 'matches reasons)
-                        (throw 'full nil))
-                      (let ((position (match-beginning 0)))
-                        (save-excursion
-                          (goto-char position)
-                          (let* ((line (buffer-substring-no-properties
-                                        (line-beginning-position) (line-end-position)))
-                                 (line-cut (> (length line) max-match-characters))
-                                 (shown (if line-cut
-                                            (substring line 0 max-match-characters)
-                                          line)))
-                            (when line-cut
-                              (cl-pushnew 'match-characters reasons))
-                            (when (> (+ output-size (length shown))
-                                     max-output-characters)
-                              (cl-pushnew 'output-characters reasons)
-                              (throw 'full nil))
-                            (cl-incf output-size (length shown))
-                            (push (list :path file
-                                        :line (line-number-at-pos position)
-                                        :column (- position (line-beginning-position))
-                                        :text shown :text-truncated line-cut
-                                        :source source :buffer-modified modified)
-                                  matches)))))))
-              (cl-incf skipped-large))))))
-    (when (> skipped-large 0) (cl-pushnew 'file-size reasons))
-    (setq matches (nreverse matches))
-    (list :path path :pattern pattern :matches matches :count (length matches)
-          :files-visited visited :files-skipped-large skipped-large
-          :output-characters output-size :truncated (and reasons t)
-          :truncation-reasons (nreverse reasons))))
+  (let ((rg (and benedict-files-ripgrep-executable
+                 (executable-find benedict-files-ripgrep-executable))))
+    (if rg
+        (benedict-files--ripgrep-matches rg pattern "" max-file-size 1)
+      (condition-case error (string-match-p pattern "")
+        (invalid-regexp (signal 'benedict-files-error (list (error-message-string error))))))
+    (pcase-let* ((`(,files ,files-cut)
+                  (if rg (benedict-files--ripgrep-files rg path max-files)
+                    (benedict-files--search-files path max-files)))
+                 (reasons (and files-cut '(files)))
+                 (matches nil) (output-size 0) (visited 0) (skipped-large 0))
+      (when rg
+        (dolist (file (benedict-files--ripgrep-dirty-files path))
+          (unless (file-exists-p file)
+            (cl-pushnew 'unverified-buffer reasons))))
+      (cl-labels
+          ((record (file line column text source modified)
+             (when (>= (length matches) max-results)
+               (cl-pushnew 'matches reasons)
+               (throw 'full nil))
+             (let* ((cut (> (length text) max-match-characters))
+                    (shown (if cut (substring text 0 max-match-characters) text)))
+               (when cut (cl-pushnew 'match-characters reasons))
+               (when (> (+ output-size (length shown)) max-output-characters)
+                 (cl-pushnew 'output-characters reasons)
+                 (throw 'full nil))
+               (cl-incf output-size (length shown))
+               (push (list :path file :line line :column column :text shown
+                           :text-truncated cut :source source :buffer-modified modified)
+                     matches))))
+        (catch 'full
+          (dolist (file files)
+            (cl-incf visited)
+            (let ((file (benedict-files--path file)))
+              (if (> (benedict-files--search-source-size file) max-file-size)
+                  (cl-incf skipped-large)
+                (when benedict-files--after-search-preflight-function
+                  (funcall benedict-files--after-search-preflight-function file))
+                (if-let ((snapshot (benedict-files--search-source file max-file-size)))
+                    (pcase-let ((`(,text ,source ,modified ,_size) snapshot))
+                      (if rg
+                          (dolist (event (benedict-files--ripgrep-matches
+                                          rg pattern text max-file-size
+                                          (1+ (- max-results (length matches)))))
+                            (let* ((line (plist-get (plist-get event :lines) :text))
+                                   (line (string-remove-suffix "\n" line))
+                                   (bytes (encode-coding-string line 'utf-8-unix)))
+                              (dolist (submatch (plist-get event :submatches))
+                                (record file (plist-get event :line_number)
+                                        (length (decode-coding-string
+                                                 (substring bytes 0 (plist-get submatch :start))
+                                                 'utf-8-unix))
+                                        line source modified))))
+                        (with-temp-buffer
+                          (insert text)
+                          (goto-char (point-min))
+                          (let (done)
+                            (while (and (not done) (re-search-forward pattern nil t))
+                              (let ((position (match-beginning 0))
+                                    (empty (= (match-beginning 0) (match-end 0))))
+                                (save-excursion
+                                  (goto-char position)
+                                  (record file (line-number-at-pos position)
+                                          (- position (line-beginning-position))
+                                          (buffer-substring-no-properties
+                                           (line-beginning-position) (line-end-position))
+                                          source modified))
+                                (when empty
+                                  (if (eobp) (setq done t) (forward-char 1)))))))))
+                  (cl-incf skipped-large)))))))
+      (when (> skipped-large 0) (cl-pushnew 'file-size reasons))
+      (setq matches (nreverse matches))
+      (list :path path :pattern pattern :matches matches :count (length matches)
+            :files-visited visited :files-skipped-large skipped-large
+            :output-characters output-size :truncated (and reasons t)
+            :truncation-reasons (nreverse reasons)))))
 
 (defun benedict-files--tool-result (thunk)
   "Call THUNK and return structured metadata, converting every signal."
@@ -585,8 +703,8 @@ line, and total text.  Signal benedict-files-error for invalid input or
   :parameters '((path :type string :required t) (old_text :type string :required t) (new_text :type string :required t) (expected_identity :type string :required t))
   :sync t :handler (lambda (i) (benedict-files--mutation-result (benedict-tool-arg i :path) (lambda (path) (benedict-files-edit path (benedict-tool-arg i :old_text) (benedict-tool-arg i :new_text) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool search :label "Search files"
-  :description "Fully bounded regexp search of an existing absolute path. Reports truncation reasons and unsaved-buffer matches."
-  :parameters '((path :type string :required t) (pattern :type string :required t) (max_results :type integer) (max_file_size :type integer) (max_files :type integer) (max_match_characters :type integer) (max_output_characters :type integer))
+  :description "Fully bounded search with ripgrep regexp syntax, or Emacs regexp syntax when ripgrep is unavailable. Path is optional and defaults to the project root. Reports truncation and unsaved-buffer matches; new unsaved files are omitted when ignore status cannot be verified."
+  :parameters '((path :type string) (pattern :type string :required t) (max_results :type integer) (max_file_size :type integer) (max_files :type integer) (max_match_characters :type integer) (max_output_characters :type integer))
   :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-search (benedict-tool-arg i :path) (benedict-tool-arg i :pattern) :max-results (or (benedict-tool-arg i :max_results) benedict-files-max-search-results) :max-file-size (or (benedict-tool-arg i :max_file_size) benedict-files-max-search-file-size) :max-files (or (benedict-tool-arg i :max_files) benedict-files-max-search-files) :max-match-characters (or (benedict-tool-arg i :max_match_characters) benedict-files-max-search-match-characters) :max-output-characters (or (benedict-tool-arg i :max_output_characters) benedict-files-max-search-output-characters))))))
 
 (provide 'benedict-files)

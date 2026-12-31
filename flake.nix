@@ -40,7 +40,7 @@
       in
       {
         devShells.default = pkgs.mkShell {
-          packages = [ emacs pkgs.eask-cli pkgs.git ];
+          packages = [ emacs pkgs.eask-cli pkgs.git pkgs.ripgrep ];
           EASK_EMACS = "${emacs}/bin/emacs";
           EASK_NONINTERACTIVE = "1";
         };
@@ -48,6 +48,7 @@
         apps.test = {
           type = "app";
           program = toString (runBatch "run-tests" ''
+            export PATH="${pkgs.ripgrep}/bin''${PATH:+:$PATH}"
             if (( $# == 0 )); then
               set -- test/*-test.el
             fi

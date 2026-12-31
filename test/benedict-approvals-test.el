@@ -10,8 +10,10 @@
 (require 'test-helper)
 (require 'benedict-approvals)
 (require 'benedict-process)
+(require 'benedict-files)
 
 (defconst benedict-approvals-test--process-tool (benedict-tool-get 'process-start))
+(defconst benedict-approvals-test--search-tool (benedict-tool-get 'search))
 
 (defun benedict-approvals-test--session (tool root &optional script)
   "Return a fake SESSION offering TOOL, rooted at ROOT, using SCRIPT."
@@ -406,6 +408,141 @@
                 (benedict-session-abort session))
               (benedict-approvals-detach session)
               (benedict-process-detach session))))))))
+
+(ert-deftest benedict-approvals-default-search-path-is-captured-and-reviewed ()
+  "Review and dispatch the captured project root when search path is omitted."
+  (benedict-test-with-clean-registries
+    (let (received shown respond)
+      (benedict-deftool search :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (benedict-tool-arg invocation :path))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (benedict-approvals-test--with-root outside
+          (let* ((project (expand-file-name "project" outside))
+                 (session (benedict-approvals-test--session
+                           'search root
+                           '(((:tool-call search (:pattern "needle")))
+                             ((:text "done"))))))
+            (make-directory project)
+            (benedict-session-put session :benedict-project-root project)
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request callback) (setq shown request respond callback) nil))
+            (benedict-test-with-manual-defer
+              (benedict-session-submit session "go") (benedict-test-drain)
+              (should shown)
+              (should (eq (benedict-approval-request-category shown) 'outside-root))
+              (should (equal (benedict-approval-request-target shown) (file-truename project)))
+              (should (equal (plist-get (benedict-approvals-inspect session shown) :target)
+                             (file-truename project)))
+              (benedict-session-put session :benedict-project-root root)
+              (funcall respond (benedict-approval-request-id shown) 'allow-once)
+              (benedict-test-drain)
+              (should (equal received (file-truename project)))
+              (should (equal (benedict-approvals-test--result session) "ran")))))))))
+
+(ert-deftest benedict-approvals-default-search-path-falls-back-to-default-directory ()
+  "Capture default-directory for a search when the session has no project root."
+  (benedict-test-with-clean-registries
+    (let (received)
+      (benedict-deftool search :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (benedict-tool-arg invocation :path))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let ((default-directory root)
+              (session (benedict-approvals-test--session
+                        'search root '(((:tool-call search (:pattern "needle")))
+                                       ((:text "done"))))))
+          (benedict-approvals-attach session root)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (should (equal received (file-truename root)))
+            (should (equal (benedict-approvals-test--result session) "ran"))))))))
+
+(ert-deftest benedict-approvals-explicit-search-path-overrides-project-root ()
+  "An explicit search path remains the reviewed and dispatched target."
+  (benedict-test-with-clean-registries
+    (let (received shown respond)
+      (benedict-deftool search :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (benedict-tool-arg invocation :path))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (benedict-approvals-test--with-root outside
+          (let ((session (benedict-approvals-test--session
+                          'search root `(((:tool-call search
+                                           (:path ,outside :pattern "needle")))
+                                        ((:text "done"))))))
+            (benedict-session-put session :benedict-project-root root)
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request callback) (setq shown request respond callback) nil))
+            (benedict-test-with-manual-defer
+              (benedict-session-submit session "go") (benedict-test-drain)
+              (should (eq (benedict-approval-request-category shown) 'outside-root))
+              (should (equal (benedict-approval-request-target shown) (file-truename outside)))
+              (funcall respond (benedict-approval-request-id shown) 'allow-once)
+              (benedict-test-drain)
+              (should (equal received (file-truename outside))))))))))
+
+(ert-deftest benedict-approvals-real-search-uses-reviewed-default-path ()
+  "Search the reviewed project root when the real tool omits its path."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approvals-test--search-tool)
+    (benedict-approvals-test--with-root root
+      (let* ((file (expand-file-name "match.txt" root))
+             (session (benedict-approvals-test--session
+                       'search root '(((:tool-call search (:pattern "needle")))
+                                      ((:text "done")))))
+             shown respond)
+        (with-temp-file file (insert "needle\n"))
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-approvals-attach
+         session root '((read . ask))
+         (lambda (request callback) (setq shown request respond callback) nil))
+        (benedict-test-with-manual-defer
+          (benedict-session-submit session "go") (benedict-test-drain)
+          (should (equal (benedict-approval-request-target shown) (file-truename root)))
+          (funcall respond (benedict-approval-request-id shown) 'allow-once)
+          (benedict-test-drain)
+          (let ((result (read (benedict-approvals-test--result session))))
+            (should (equal (plist-get result :path) (file-truename root)))
+            (should (= (plist-get result :count) 1))
+            (should (equal (plist-get (car (plist-get result :matches)) :path)
+                           (file-truename file)))))))))
+
+(ert-deftest benedict-approvals-default-search-path-rejects-retargeting ()
+  "Retargeting the captured default search path cannot authorize execution."
+  (benedict-test-with-clean-registries
+    (let (shown respond ran)
+      (benedict-deftool search :parameters nil :sync t
+        :handler (lambda (_invocation) (setq ran t) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let* ((first (expand-file-name "first" root))
+               (second (expand-file-name "second" root))
+               (link (expand-file-name "project" root))
+               (session (benedict-approvals-test--session
+                         'search root '(((:tool-call search (:pattern "needle")))
+                                        ((:text "done"))))))
+          (make-directory first)
+          (make-directory second)
+          (make-symbolic-link first link)
+          (benedict-session-put session :benedict-project-root link)
+          (benedict-approvals-attach
+           session root '((read . ask))
+           (lambda (request callback) (setq shown request respond callback) nil))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (should (equal (benedict-approval-request-target shown) (file-truename first)))
+            (delete-file link)
+            (make-symbolic-link second link)
+            (funcall respond (benedict-approval-request-id shown) 'allow-once)
+            (benedict-test-drain)
+            (should-not ran)
+            (should (equal (benedict-approvals-test--result session)
+                           "Approved target changed before execution"))))))))
 
 (ert-deftest benedict-approvals-default-process-cwd-is-session-project-root ()
   "Review and dispatch the captured project root when process cwd is omitted."

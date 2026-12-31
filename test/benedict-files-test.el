@@ -535,5 +535,152 @@
         (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
                     'benedict-files-error))))))
 
+(ert-deftest benedict-files-ripgrep-syntax-and-ignore ()
+  (let ((directory (make-temp-file "benedict-rg-" t)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name ".git" directory))
+          (with-temp-file (expand-file-name ".gitignore" directory) (insert "ignored\n"))
+          (with-temp-file (expand-file-name "included" directory) (insert "foo\nbar\n-dash\n"))
+          (with-temp-file (expand-file-name "ignored" directory) (insert "foo\n"))
+          (let ((result (benedict-files-search directory "foo|bar")))
+            (should (= (plist-get result :count) 2))
+            (should (equal (mapcar (lambda (m) (plist-get m :text))
+                                   (plist-get result :matches)) '("foo" "bar"))))
+          (should (= (plist-get (benedict-files-search directory "-dash") :count) 1)))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-ripgrep-errors-and-empty-results ()
+  (benedict-files-test--with-file "hello\n"
+    (should-error (benedict-files-search path "[") :type 'benedict-files-error)
+    (should (= (plist-get (benedict-files-search path "unmatched") :count) 0))))
+
+(ert-deftest benedict-files-ripgrep-bounds-and-columns ()
+  (benedict-files-test--with-file "éfoo long\nbar second\n"
+    (let* ((result (benedict-files-search path "foo|bar" :max-results 1
+                                          :max-match-characters 4))
+           (match (car (plist-get result :matches))))
+      (should (= (plist-get result :count) 1))
+      (should (= (plist-get match :column) 1))
+      (should (equal (plist-get match :text) "éfoo"))
+      (should (memq 'matches (plist-get result :truncation-reasons)))
+      (should (memq 'match-characters (plist-get result :truncation-reasons))))
+    (should (memq 'output-characters
+                  (plist-get (benedict-files-search path "foo|bar" :max-output-characters 3)
+                             :truncation-reasons)))
+    (should (memq 'file-size
+                  (plist-get (benedict-files-search path "foo|bar" :max-file-size 3)
+                             :truncation-reasons)))))
+
+(ert-deftest benedict-files-ripgrep-searches-unsaved-content ()
+  (let* ((directory (make-temp-file "benedict-rg-buffer-" t))
+         (path (expand-file-name "file" directory)) buffer)
+    (unwind-protect
+        (progn
+          (with-temp-file path (insert "foo stale\n"))
+          (setq buffer (find-file-noselect path))
+          (with-current-buffer buffer (erase-buffer) (insert "bar live\n"))
+          (let* ((result (benedict-files-search directory "foo|bar"))
+                 (match (car (plist-get result :matches))))
+            (should (= (plist-get result :count) 1))
+            (should (equal (plist-get match :text) "bar live"))
+            (should (eq (plist-get match :source) 'buffer))
+            (should (plist-get match :buffer-modified))))
+      (when (buffer-live-p buffer) (kill-buffer buffer))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-ripgrep-excludes-ignored-dirty-visitors ()
+  (let* ((directory (make-temp-file "benedict-rg-ignore-buffer-" t))
+         (ignored (expand-file-name "result-secret" directory))
+         (hidden (expand-file-name ".hidden" directory))
+         (visible (expand-file-name "visible" directory)) buffers)
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name ".gitignore" directory) (insert "result-*\n"))
+          (dolist (file (list ignored hidden visible))
+            (with-temp-file file (insert "old\n"))
+            (let ((buffer (find-file-noselect file)))
+              (push buffer buffers)
+              (with-current-buffer buffer (erase-buffer) (insert "needle live\n"))))
+          (let* ((result (benedict-files-search directory "needle"))
+                 (matches (plist-get result :matches)))
+            (should (= (length matches) 1))
+            (should (equal (plist-get (car matches) :path) (file-truename visible)))
+            (should (eq (plist-get (car matches) :source) 'buffer)))
+          (let* ((result (benedict-files-search ignored "needle"))
+                 (match (car (plist-get result :matches))))
+            (should (= (plist-get result :count) 1))
+            (should (equal (plist-get match :path) (file-truename ignored)))
+            (should (eq (plist-get match :source) 'buffer))))
+      (mapc #'kill-buffer buffers)
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-ripgrep-omits-unverified-new-visitors ()
+  (let* ((directory (make-temp-file "benedict-rg-new-buffer-" t))
+         (ignored (expand-file-name "result-new" directory))
+         (visible (expand-file-name "visible-new" directory)) buffers)
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name ".gitignore" directory) (insert "result-*\n"))
+          (dolist (file (list ignored visible))
+            (let ((buffer (find-file-noselect file)))
+              (push buffer buffers)
+              (with-current-buffer buffer (insert "needle live\n"))))
+          (let ((result (benedict-files-search directory "needle")))
+            (should-not (plist-get result :matches))
+            (should (plist-get result :truncated))
+            (should (memq 'unverified-buffer (plist-get result :truncation-reasons))))
+          (should-not (file-exists-p ignored))
+          (should-not (file-exists-p visible)))
+      (mapc #'kill-buffer buffers)
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-search-fallback-advances-zero-width-matches ()
+  (benedict-files-test--with-file "first\nsecond"
+    (let* ((benedict-files-ripgrep-executable nil)
+           (result (benedict-files-search path "^" :max-results 5))
+           (matches (plist-get result :matches)))
+      (should (= (length matches) 2))
+      (should (equal (mapcar (lambda (match) (plist-get match :line)) matches) '(1 2)))
+      (should-not (plist-get result :truncated))
+      (with-temp-file path)
+      (let ((empty-result (benedict-files-search path "^" :max-results 5)))
+        (should (= (plist-get empty-result :count) 1))
+        (should-not (plist-get empty-result :truncated))))))
+
+(ert-deftest benedict-files-search-uses-entire-narrowed-buffer ()
+  (benedict-files-test--with-file "disk\n"
+    (let ((buffer (find-file-noselect path)))
+      (with-current-buffer buffer
+        (erase-buffer) (insert "needle outside\nother\n")
+        (narrow-to-region 16 (point-max)))
+      (let ((result (benedict-files-search path "needle")))
+        (should (= (plist-get result :count) 1))
+        (should (eq (plist-get (car (plist-get result :matches)) :source) 'buffer))))))
+
+(ert-deftest benedict-files-search-elisp-fallback ()
+  (benedict-files-test--with-file "foo\nbar\n"
+    (dolist (executable '(nil "benedict-ripgrep-not-installed"))
+      (let ((benedict-files-ripgrep-executable executable))
+        (should (= (plist-get (benedict-files-search path "foo\\|bar") :count) 2))))))
+
+(ert-deftest benedict-files-search-tool-defaults-to-project-root ()
+  (let* ((directory (make-temp-file "benedict-search-root-" t))
+         (benedict-current-session (benedict-session-create))
+         (tool (benedict-tool-get 'search)) result)
+    (unwind-protect
+        (progn
+          (with-temp-file (expand-file-name "file" directory) (insert "needle"))
+          (benedict-session-put benedict-current-session :benedict-project-root directory)
+          (funcall (benedict-tool-handler tool)
+                   (benedict-invocation-create :id "search" :name 'search :tool tool
+                                               :arguments '(:pattern "needle"))
+                   (lambda (value) (setq result value)))
+          (should-not (benedict-tool-result-value-error-p result))
+          (should (equal (plist-get (benedict-tool-result-value-meta result) :path)
+                         (file-truename directory)))
+          (should (= (plist-get (benedict-tool-result-value-meta result) :count) 1)))
+      (delete-directory directory t))))
+
 (provide 'benedict-files-test)
 ;;; benedict-files-test.el ends here
