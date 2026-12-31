@@ -830,5 +830,51 @@
                                  "Approval denied")))
               (when (buffer-live-p buffer) (kill-buffer buffer)))))))))
 
+(ert-deftest benedict-approvals-process-cancel-uses-process-category-and-notes-metadata ()
+  "process-cancel uses `process' category and approval notes carry tool/category."
+  (benedict-test-with-clean-registries
+    (benedict-deftool process-cancel :parameters '((job_id :type string)) :sync t
+      :handler (lambda (_i) (benedict-tool-result :content "cancelled")))
+    (benedict-approvals-test--with-root root
+      (benedict-test-with-manual-defer
+        (let* ((session (benedict-approvals-test--session
+                         'process-cancel root
+                         '(((:tool-call process-cancel (:job_id "job-secret-1")))
+                           ((:text "done"))))))
+          (benedict-approvals-attach session root '((process . allow) (write . deny)))
+          (benedict-session-submit session "go")
+          (benedict-test-drain)
+          (should (equal (benedict-approvals-test--result session) "cancelled"))))
+      (benedict-test-with-manual-defer
+        (let* ((seen nil)
+               (session (benedict-approvals-test--session
+                         'process-cancel root
+                         '(((:tool-call process-cancel (:job_id "job-secret-2")))
+                           ((:text "done"))))))
+          (benedict-session-put session :benedict-recovery-journal (lambda (_s _e) t))
+          (benedict-approvals-attach
+           session root '((process . ask) (write . allow))
+           (lambda (request respond)
+             (setq seen request)
+             (funcall respond (benedict-approval-request-id request) 'allow-once)
+             nil))
+          (benedict-session-submit session "go")
+          (benedict-test-drain)
+          (should (eq (benedict-approval-request-category seen) 'process))
+          (should (eq (benedict-approval-request-tool seen) 'process-cancel))
+          (let ((notes (seq-filter (lambda (entry)
+                                     (eq (plist-get (benedict-entry-meta-get entry :benedict-operation) :kind)
+                                         'approval))
+                                   (benedict-session-path session))))
+            (should (= (length notes) 2))
+            (dolist (entry notes)
+              (let ((op (benedict-entry-meta-get entry :benedict-operation)))
+                (should (eq (plist-get op :tool) 'process-cancel))
+                (should (eq (plist-get op :category) 'process))
+                (should-not (plist-member op :command))
+                (should-not (plist-member op :form))
+                (should-not (plist-member op :content))
+                (should (string-match-p "process-cancel, process" (benedict-entry-text entry)))))))))))
+
 (provide 'benedict-approvals-test)
 ;;; benedict-approvals-test.el ends here

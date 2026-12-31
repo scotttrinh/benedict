@@ -46,7 +46,8 @@
   "Return latest discovered rule texts by path from REQUEST."
   (let (records)
     (dolist (entry (plist-get request :entries))
-      (when-let* ((event (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
+      (when-let* ((raw (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+                  (event (or (benedict-project--scope-event entry (plist-get raw :root)) raw)))
         (dolist (path (plist-get event :removed))
           (setq records (seq-remove (lambda (record) (equal path (plist-get record :path))) records)))
         (dolist (removed (plist-get event :removed-origins))
@@ -2037,6 +2038,59 @@
             (when buffer
               (with-current-buffer buffer (set-buffer-modified-p nil))
               (kill-buffer buffer))))))))
+
+(ert-deftest benedict-project-scope-v4-deduplicates-text-and-validates-content ()
+  "Version 4 events omit `:text' from metadata, detect content tampering, and keep v3 replay."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((file (expand-file-name "AGENTS.md" root))
+             (body "UNIQUE-V4-RULE-BODY\nLine two with unicode λ.")
+             (session (benedict-session-create)))
+        (benedict-project-context-test--write file body)
+        (benedict-session-put session :benedict-project-root root)
+        (benedict-project-attach-instructions session root)
+        (let* ((entry (seq-find (lambda (e)
+                                  (benedict-entry-meta-get e :benedict-project-instruction-scope))
+                                (benedict-session-path session)))
+               (event (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+               (event-root (plist-get event :root))
+               (stored-record (car (plist-get event :records))))
+          (should (eql (plist-get event :version) 4))
+          (should-not (plist-member stored-record :text))
+          (should (eql (plist-get stored-record :text-length) (length body)))
+          (should (equal (plist-get stored-record :identity) (secure-hash 'sha256 body)))
+          ;; Hydrated in-memory event includes :text.
+          (let* ((hydrated (benedict-project--scope-event entry event-root))
+                 (hydrated-record (car (plist-get hydrated :records))))
+            (should (equal (plist-get hydrated-record :text) body)))
+          (should (equal (mapcar (lambda (r) (plist-get r :text))
+                                 (benedict-project-active-instructions session))
+                         (list body)))
+          ;; Tampering with content invalidates v4 event.
+          (let* ((raw-text (benedict-entry-text entry))
+                 (tampered-text (string-replace "UNIQUE-V4-RULE-BODY" "TAMPERED-V4-RULE-BO" raw-text))
+                 (tampered (benedict-entry-with entry :content
+                                                (benedict-entry-normalize-content tampered-text))))
+            (should (= (length raw-text) (length tampered-text)))
+            (should-not (benedict-project--scope-event tampered event-root)))
+          ;; Version 3 replay remains valid.
+          (let* ((v3-record (list :path (plist-get stored-record :path)
+                                  :origin (plist-get stored-record :origin)
+                                  :identity (plist-get stored-record :identity)
+                                  :text body))
+                 (v3-event (list :version 3 :root event-root
+                                 :scope (plist-get event :scope)
+                                 :records (list v3-record)
+                                 :removed nil :removed-origins nil :superseded nil))
+                 (v3-entry (benedict-entry-create
+                            :role 'note
+                            :content (benedict-project--delta-text (list v3-record) nil nil)
+                            :meta (list :context t :source 'benedict-project
+                                        :benedict-project-instruction-scope v3-event))))
+            (should (benedict-project--scope-event v3-entry event-root))
+            (should (equal (mapcar (lambda (r) (plist-get r :text))
+                                   (benedict-project--seen-records (list v3-entry) event-root))
+                           (list body)))))))))
 
 (provide 'benedict-project-context-test)
 ;;; benedict-project-context-test.el ends here

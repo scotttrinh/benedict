@@ -71,22 +71,31 @@ function is read-only and never retries an operation."
              :reason "No tool result was recorded; the call may not have started or may have completed with side effects")))
      pending)))
 
-(defun benedict-recovery-record-operation (session kind id state)
+(defun benedict-recovery-record-operation (session kind id state &optional details)
   "Append an inert operation lifecycle note to SESSION and return the entry.
 KIND is `approval' or `process', ID is its opaque string identity, and STATE
-is `pending' or a terminal symbol.  Notes never restore executable state or
-permissions.  Propagate persistence errors; an uncertain writer must be retired."
+is `pending' or a terminal symbol.  Optional DETAILS is a plist of non-secret
+metadata (such as `:tool' and `:category' for approvals) merged into the
+`:benedict-operation' record; never pass commands, forms, or file contents.
+Notes never restore executable state or permissions.  Propagate persistence
+errors; an uncertain writer must be retired."
   (unless (and (memq kind '(approval process)) (stringp id) (symbolp state))
     (signal 'wrong-type-argument (list 'benedict-recovery-operation (list kind id state))))
-  (benedict-session-note session (format "%s %s: %s" kind id state)
-                         (list :benedict-operation
-                               (list :kind kind :id id :state state))))
+  (let* ((tool (plist-get details :tool))
+         (category (plist-get details :category))
+         (text (if (and tool category)
+                   (format "%s %s (%s, %s): %s" kind id tool category state)
+                 (format "%s %s: %s" kind id state))))
+    (benedict-session-note session text
+                           (list :benedict-operation
+                                 (append (list :kind kind :id id :state state)
+                                         details)))))
 
-(defun benedict-recovery-record-if-enabled (session kind id state)
-  "Record KIND, ID, and STATE on SESSION when its recovery journal is enabled.
+(defun benedict-recovery-record-if-enabled (session kind id state &optional details)
+  "Record KIND, ID, STATE, and optional DETAILS on SESSION when enabled.
 Mutates SESSION by appending an inert note.  Propagate persistence errors."
   (when-let* ((verify (benedict-session-get session :benedict-recovery-journal)))
-    (let ((entry (benedict-recovery-record-operation session kind id state)))
+    (let ((entry (benedict-recovery-record-operation session kind id state details)))
       (funcall verify session entry)
       entry)))
 

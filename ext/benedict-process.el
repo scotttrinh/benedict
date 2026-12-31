@@ -31,6 +31,10 @@
   "Milliseconds process-start waits for completion by default; zero returns immediately."
   :type 'natnum :group 'benedict)
 
+(defcustom benedict-process-cancel-settle-ms 200
+  "Milliseconds process-cancel waits asynchronously for exit after signalling."
+  :type 'natnum :group 'benedict)
+
 (cl-defstruct (benedict-process-job (:constructor benedict-process--job-create)
                                     (:copier nil))
   "One extension-owned asynchronous process."
@@ -412,9 +416,11 @@ when SESSION does not own a current-image handle."
             (benedict-process-job-waiters job)))
     job-id))
 
-(defun benedict-process--wait-or-yield (session job-id milliseconds callback)
+(defun benedict-process--wait-or-yield (session job-id milliseconds callback &optional wait-after-cancel)
   "Call CALLBACK with JOB-ID's completed inspection or after MILLISECONDS.
-SESSION owns the job.  A zero timeout returns its inspection immediately."
+SESSION owns the job.  A zero timeout returns its inspection immediately.
+When WAIT-AFTER-CANCEL is non-nil, wait up to MILLISECONDS even if
+cancellation has already been requested."
   (let* ((job (benedict-process--get session job-id))
          (generation (benedict-process-job-generation job))
          timer waiter entry delivered)
@@ -447,7 +453,8 @@ SESSION owns the job.  A zero timeout returns its inspection immediately."
        ((or delivered (not (benedict-process--current-p job generation)))
         (cancel-timer timer))
        ((or (benedict-process-job-completed job)
-            (benedict-process-job-cancel-requested job))
+            (and (not wait-after-cancel)
+                 (benedict-process-job-cancel-requested job)))
         (cancel-timer timer)
         (benedict-process--schedule-delivery job (cdr waiter) generation))
        (t
@@ -498,6 +505,32 @@ the session has no current-image handle."
           (error (benedict-process--deliver job (car waiter) (cdr waiter))))))
     (append (benedict-process-inspect session job-id)
             (list :tree-cleanup (if group 'process-group 'unverifiable)))))
+
+(defun benedict-process-cancel-async (session job-id callback &optional settle-ms)
+  "Cancel SESSION's JOB-ID and asynchronously await settlement for SETTLE-MS.
+Initiate cancellation via `benedict-process-cancel', then wait asynchronously
+up to SETTLE-MS (defaulting to `benedict-process-cancel-settle-ms') for the
+process sentinel to settle.  Call CALLBACK once with the settled inspection
+plist augmented with `:tree-cleanup' and `:cancel-requested' t when still
+running after the settle window.  When inspection fails, CALLBACK receives
+`(:error CONDITION-DATA)'.  Return JOB-ID.  Signal `benedict-process-unknown'
+when SESSION has no current-image handle."
+  (let* ((cancelled (benedict-process-cancel session job-id))
+         (tree-cleanup (plist-get cancelled :tree-cleanup))
+         (timeout (if (null settle-ms) benedict-process-cancel-settle-ms settle-ms))
+         (job (benedict-process--get session job-id))
+         (wrap (lambda (value)
+                 (funcall callback
+                          (if (plist-get value :error)
+                              value
+                            (append value
+                                    (list :tree-cleanup tree-cleanup)
+                                    (when (eq (plist-get value :status) 'running)
+                                      (list :cancel-requested t))))))))
+    (if (or (benedict-process-job-completed job) (zerop timeout))
+        (benedict-process--schedule-delivery job wrap)
+      (benedict-process--wait-or-yield session job-id timeout wrap t))
+    job-id))
 
 (defun benedict-process--invalidate-waiters (job)
   "Invalidate JOB's deferred wait callbacks and cancel their timers."
@@ -637,15 +670,29 @@ the session has no current-image handle."
                       (funcall done (benedict-process--result value)))))
                (error (funcall done (benedict-process--error-result error))))))
 
+(defun benedict-process--omit-key (plist key)
+  "Return a shallow copy of PLIST without KEY and its value."
+  (let (result)
+    (while plist
+      (let ((k (pop plist))
+            (v (pop plist)))
+        (unless (eq k key)
+          (setq result (cons v (cons k result))))))
+    (nreverse result)))
+
 (benedict-deftool process-cancel :label "Cancel process"
-  :description "Cancel a session-owned process and its subprocess group on supported POSIX platforms."
-  :parameters '((job_id :type string :required t)) :sync t
-  :handler (lambda (invocation)
+  :description "Cancel a session-owned process and its subprocess group on supported POSIX platforms, waiting briefly for exit."
+  :parameters '((job_id :type string :required t))
+  :handler (lambda (invocation done)
              (condition-case error
-                 (benedict-process--result
-                  (benedict-process-cancel benedict-current-session
-                                           (benedict-tool-arg invocation :job_id)))
-               (error (benedict-process--error-result error)))))
+                 (benedict-process-cancel-async
+                  benedict-current-session (benedict-tool-arg invocation :job_id)
+                  (lambda (value)
+                    (if-let ((error (plist-get value :error)))
+                        (funcall done (benedict-process--error-result error))
+                      (funcall done (benedict-process--result
+                                     (benedict-process--omit-key value :command))))))
+               (error (funcall done (benedict-process--error-result error))))))
 
 (provide 'benedict-process)
 ;;; benedict-process.el ends here

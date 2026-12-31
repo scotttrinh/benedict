@@ -304,8 +304,15 @@ unvalidated history."
                   records "")
      "\n\nNo project instructions apply.")))
 
-(defun benedict-project--delta-text (records removed superseded &optional removed-origins restored-origins)
-  "Render RECORDS, REMOVED, SUPERSEDED, REMOVED-ORIGINS and RESTORED-ORIGINS."
+(defun benedict-project--compact-record (record)
+  "Return RECORD without `:text', storing `:text-length' for version 4 events."
+  (list :path (plist-get record :path)
+        :origin (plist-get record :origin)
+        :identity (plist-get record :identity)
+        :text-length (length (plist-get record :text))))
+
+(defun benedict-project--delta-prefix (removed superseded &optional removed-origins restored-origins)
+  "Return the delta header prefix for REMOVED, SUPERSEDED, REMOVED-ORIGINS, and RESTORED-ORIGINS."
   (concat
    "Project instruction update: Rules apply only within the discovery directory and descendants, and wherever this file is linked as AGENTS.md."
    (when (or removed removed-origins)
@@ -320,39 +327,105 @@ unvalidated history."
                   (format "\n\nRestored instruction origin %s resolves to %s (sha256 %s)."
                           (benedict-project--origin record) (plist-get record :path)
                           (plist-get record :identity)))
-                restored-origins ""))
+                restored-origins ""))))
+
+(defun benedict-project--delta-text (records removed superseded &optional removed-origins restored-origins)
+  "Render RECORDS, REMOVED, SUPERSEDED, REMOVED-ORIGINS and RESTORED-ORIGINS."
+  (concat
+   (benedict-project--delta-prefix removed superseded removed-origins restored-origins)
    (mapconcat (lambda (record)
                 (format "\n\nProject instructions from %s (discovered at %s):\n\n%s"
                         (plist-get record :path) (or (plist-get record :origin) (plist-get record :path))
                         (plist-get record :text)))
               records "")))
 
+(defun benedict-project--hydrate-v4-records (content event)
+  "Extract and verify version 4 records from CONTENT for EVENT.
+Return `(t . RECORDS)' with `:text' hydrated when valid, or nil if invalid."
+  (let* ((prefix (benedict-project--delta-prefix (plist-get event :removed)
+                                                 (plist-get event :superseded)
+                                                 (plist-get event :removed-origins)
+                                                 (plist-get event :restored-origins)))
+         (text (and (listp content) content
+                    (eq (benedict-block-type (car content)) 'text)
+                    (null (cdr content))
+                    (benedict-block-get (car content) :text))))
+    (when (and (stringp text) (string-prefix-p prefix text))
+      (let ((pos (length prefix))
+            (ok t)
+            hydrated)
+        (dolist (record (plist-get event :records))
+          (when ok
+            (let* ((path (plist-get record :path))
+                   (origin (or (plist-get record :origin) path))
+                   (identity (plist-get record :identity))
+                   (len (plist-get record :text-length))
+                   (header (and (stringp path) (stringp origin)
+                                (format "\n\nProject instructions from %s (discovered at %s):\n\n"
+                                        path origin)))
+                   (end (and header (natnump len) (+ pos (length header) len))))
+              (if (and header
+                       (not (plist-member record :text))
+                       (natnump len)
+                       (stringp identity)
+                       (<= end (length text))
+                       (string= header (substring text pos (+ pos (length header)))))
+                  (let ((extracted (substring text (+ pos (length header)) end)))
+                    (if (equal identity (secure-hash 'sha256 extracted))
+                        (progn
+                          (push (list :path path
+                                      :origin (plist-get record :origin)
+                                      :identity identity
+                                      :text extracted)
+                                hydrated)
+                          (setq pos end))
+                      (setq ok nil)))
+                (setq ok nil)))))
+        (when (and ok (= pos (length text)))
+          (let ((records (nreverse hydrated)))
+            (when (equal content
+                         (benedict-entry-normalize-content
+                          (benedict-project--delta-text
+                           records
+                           (plist-get event :removed)
+                           (plist-get event :superseded)
+                           (plist-get event :removed-origins)
+                           (plist-get event :restored-origins))))
+              (cons t records))))))))
+
 (defun benedict-project--scope-event (entry root)
   "Return ENTRY's valid instruction event for ROOT, or nil."
-  (let ((event (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
+  (let* ((event (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+         (version (plist-get event :version)))
     (when (and (benedict-entry-note-p entry)
                (benedict-entry-context-p entry)
                (equal (plist-get event :root) root)
-               (stringp (plist-get event :scope))
-               (seq-every-p (lambda (record)
-                              (and (stringp (plist-get record :path))
-                                   (stringp (plist-get record :text))
-                                   (equal (plist-get record :identity)
-                                          (secure-hash 'sha256 (plist-get record :text)))))
-                            (plist-get event :records))
-               (equal (benedict-entry-content entry)
-                      (benedict-entry-normalize-content
-                       (if (memq (plist-get event :version) '(2 3))
-                           (benedict-project--delta-text (plist-get event :records)
-                                                         (plist-get event :removed)
-                                                         (plist-get event :superseded)
-                                                         (plist-get event :removed-origins)
-                                                         (plist-get event :restored-origins))
-                         (benedict-project--scope-text (plist-get event :scope)
-                                                       (plist-get event :records)
-                                                       (plist-get event :removed)
-                                                       (plist-get event :superseded))))))
-      event)))
+               (stringp (plist-get event :scope)))
+      (if (eql version 4)
+          (when-let* ((result (benedict-project--hydrate-v4-records
+                               (benedict-entry-content entry) event)))
+            (let ((copy (copy-sequence event)))
+              (plist-put copy :records (cdr result))
+              copy))
+        (when (and (seq-every-p (lambda (record)
+                                  (and (stringp (plist-get record :path))
+                                       (stringp (plist-get record :text))
+                                       (equal (plist-get record :identity)
+                                              (secure-hash 'sha256 (plist-get record :text)))))
+                                (plist-get event :records))
+                   (equal (benedict-entry-content entry)
+                          (benedict-entry-normalize-content
+                           (if (memq version '(2 3))
+                               (benedict-project--delta-text (plist-get event :records)
+                                                             (plist-get event :removed)
+                                                             (plist-get event :superseded)
+                                                             (plist-get event :removed-origins)
+                                                             (plist-get event :restored-origins))
+                             (benedict-project--scope-text (plist-get event :scope)
+                                                           (plist-get event :records)
+                                                           (plist-get event :removed)
+                                                           (plist-get event :superseded))))))
+          event)))))
 
 (defun benedict-project--seen-records (entries root &optional initial)
   "Reconstruct per-origin records in ENTRIES for ROOT, starting with INITIAL."
@@ -362,7 +435,7 @@ unvalidated history."
         (let ((event (benedict-project--scope-event entry root)))
           (if (not event)
               (setq records nil bodies nil)
-            (unless (memq (plist-get event :version) '(2 3))
+            (unless (memq (plist-get event :version) '(2 3 4))
               (setq records nil bodies nil))
             (dolist (path (plist-get event :removed))
               (setq records (seq-remove (lambda (record) (equal path (plist-get record :path))) records)))
@@ -390,7 +463,7 @@ unvalidated history."
   (let (active removed)
     (dolist (entry entries removed)
       (when-let* ((event (benedict-project--scope-event entry root)))
-        (unless (memq (plist-get event :version) '(2 3)) (setq active nil removed nil))
+        (unless (memq (plist-get event :version) '(2 3 4)) (setq active nil removed nil))
         (dolist (path (plist-get event :removed))
           (let* ((old (or (seq-find (lambda (record) (equal path (plist-get record :path))) active)
                           (cdr (seq-find (lambda (item) (equal path (plist-get (cdr item) :path)))
@@ -457,7 +530,8 @@ Do not fall back to an earlier scope when the latest event is invalid."
        session (benedict-project--delta-text changes nil superseded removed)
        (list :context t :source 'benedict-project
              :benedict-project-instruction-scope
-             (list :version 3 :root root :scope scope :records changes
+             (list :version 4 :root root :scope scope
+                   :records (mapcar #'benedict-project--compact-record changes)
                    :removed nil :removed-origins removed :superseded superseded))))
     records))
 
@@ -550,7 +624,8 @@ Signal `benedict-project-error' for a missing session root or out-of-root PATH."
        session (benedict-project--delta-text changes nil superseded)
        (list :context t :source 'benedict-project
              :benedict-project-instruction-scope
-             (list :version 3 :root root :scope scope :records changes
+             (list :version 4 :root root :scope scope
+                   :records (mapcar #'benedict-project--compact-record changes)
                    :removed nil :removed-origins nil :superseded superseded))))
     (when (and (eq state (benedict-session-get session benedict-project--instructions-key))
                (equal generation (plist-get queue :generation)))

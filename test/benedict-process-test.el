@@ -932,5 +932,32 @@
         (should-error (benedict-process-inspect resumed job-id)
                       :type 'benedict-process-unknown)))))
 
+(ert-deftest benedict-process-cancel-tool-settles-async-and-omits-command ()
+  "The process-cancel tool waits asynchronously for exit and omits `:command'."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (script "echo secret-script-marker; sleep 30")
+           (started (benedict-process-start session :cwd default-directory :shell script))
+           (job-id (plist-get started :job-id))
+           (tool (benedict-tool-get 'process-cancel))
+           (benedict-process-cancel-settle-ms 2000)
+           (result nil))
+      (let ((benedict-current-session session)
+            (invocation (benedict-invocation-create
+                         :name 'process-cancel
+                         :arguments (list :job_id job-id)
+                         :tool tool)))
+        (funcall (benedict-tool-handler tool) invocation
+                 (lambda (value) (setq result value))))
+      (should-not result)
+      (benedict-process-test-wait-until (lambda () result))
+      (should-not (benedict-tool-result-value-error-p result))
+      (let ((meta (benedict-tool-result-value-meta result)))
+        (should (eq (plist-get meta :status) 'cancelled))
+        (should (plist-member meta :tree-cleanup))
+        (should-not (plist-member meta :command))
+        (should-not (string-match-p "secret-script-marker"
+                                    (benedict-tool-result-value-content result)))))))
+
 (provide 'benedict-process-test)
 ;;; benedict-process-test.el ends here

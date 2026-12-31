@@ -101,7 +101,8 @@
     (let ((base (cond
                  ((memq name '(read-file search describe process-inspect process-wait
                                read-skill-resource list-skills)) 'read)
-                 ((memq name '(write-file edit-file process-cancel)) 'write)
+                 ((memq name '(write-file edit-file)) 'write)
+                ((eq name 'process-cancel) 'process)
                  ((eq name 'process-start)
                   (if (benedict-tool-arg invocation :shell) 'shell 'process))
                  ((eq name 'eval-elisp) 'unrestricted-eval)
@@ -133,6 +134,11 @@
   "Return STATE's action for CATEGORY."
   (or (alist-get category (benedict-approvals--state-policy state) nil nil #'eq)
       'ask))
+
+(defun benedict-approvals--operation-details (request)
+  "Return non-secret operation note metadata for approval REQUEST."
+  (list :tool (benedict-approval-request-tool request)
+        :category (benedict-approval-request-category request)))
 
 (defun benedict-approvals--record (state request decision)
   "Append sanitized REQUEST DECISION to STATE."
@@ -329,7 +335,8 @@ itself does not authorize execution."
                                            (t 'deny))))
                                (condition-case condition
                                    (benedict-recovery-record-if-enabled
-                                    session 'approval id outcome)
+                                    session 'approval id outcome
+                                    (benedict-approvals--operation-details request))
                                  (error
                                   (benedict-session-abort session)
                                   (signal (car condition) (cdr condition))))
@@ -354,7 +361,8 @@ itself does not authorize execution."
                                      (when (benedict-approvals--run-current-p session run generation)
                                        (condition-case condition
                                            (benedict-recovery-record-if-enabled
-                                            session 'approval id outcome)
+                                            session 'approval id outcome
+                                            (benedict-approvals--operation-details request))
                                          (error (benedict-session-abort session)
                                                 (signal (car condition) (cdr condition)))))))
                                  (when (benedict-approvals--run-current-p session run generation)
@@ -382,7 +390,9 @@ itself does not authorize execution."
                                         ((not file-valid)
                                          "Approved file changed before execution")
                                         (t "Approval denied")))))))))))))))
-             (benedict-recovery-record-if-enabled session 'approval id 'pending)
+             (benedict-recovery-record-if-enabled
+              session 'approval id 'pending
+              (benedict-approvals--operation-details request))
              (puthash id (list :request request :cancel nil :invocation reviewed
                                :fingerprint (copy-sequence fingerprint)
                                :category category :target (copy-sequence target)
@@ -410,7 +420,8 @@ itself does not authorize execution."
       (condition-case nil
           (benedict-recovery-record-if-enabled
            session 'approval (benedict-approval-request-id (plist-get request :request))
-           'cancelled)
+           'cancelled
+           (benedict-approvals--operation-details (plist-get request :request)))
         (error nil)))
     (dolist (request pending)
       (when-let ((cancel (plist-get request :cancel)))
@@ -445,7 +456,8 @@ itself does not authorize execution."
               (benedict-approvals--record state request outcome)
               (unwind-protect
                   (benedict-recovery-record-if-enabled
-                   session 'approval (benedict-approval-request-id request) outcome)
+                   session 'approval (benedict-approval-request-id request) outcome
+                   (benedict-approvals--operation-details request))
                 (benedict-session-abort session)))))))))
 
 (defun benedict-approvals--tool-end (session invocation result)
