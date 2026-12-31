@@ -250,6 +250,91 @@ routing failure wedged the run instead of reaching the model."
       (should (string-match-p "Transport is down"
                               (benedict-tool-result-value-content result))))))
 
+(ert-deftest benedict-tool-execute-rejects-unknown-arguments ()
+  "Constrained object schemas reject undeclared arguments without calling the handler."
+  (benedict-tool-test--with-tools
+    (let ((called nil))
+      (benedict-deftool benedict-test-a
+        :description "a"
+        :parameters '((yield_ms :type integer)
+                      (argv :type array :items (:type string))
+                      (cwd :type string)
+                      (shell :type boolean))
+        :sync t
+        :handler (lambda (invocation)
+                   (setq called t)
+                   (benedict-tool-result
+                    :content (format "%s" (benedict-tool-arg invocation :cwd)))))
+      (let ((result nil))
+        (benedict-tool-execute
+         (benedict-invocation-create :id "1" :name 'benedict-test-a
+                                     :arguments '(:yield_time_ms 5000))
+         (lambda (value) (setq result value)))
+        (should-not called)
+        (should (benedict-tool-result-value-error-p result))
+        (should (equal (benedict-tool-result-value-content result)
+                       "Unknown argument(s) for benedict-test-a: yield_time_ms (allowed: argv, cwd, shell, yield_ms)")))
+      (let ((result nil))
+        (benedict-tool-execute
+         (benedict-invocation-create :id "2" :name 'benedict-test-a
+                                     :arguments '(:cwd "/tmp"))
+         (lambda (value) (setq result value)))
+        (should called)
+        (should-not (benedict-tool-result-value-error-p result))
+        (should (equal (benedict-tool-result-value-content result) "/tmp"))))))
+
+(ert-deftest benedict-tool-execute-rejects-any-arg-when-additional-properties-false ()
+  "Empty `:properties' with `:additionalProperties :false' reports `(none)'."
+  (benedict-tool-test--with-tools
+    (let ((tool (benedict-tool-create :id 'benedict-test-a
+                                      :parameters nil
+                                      :sync t
+                                      :handler (lambda (_inv) (benedict-tool-result :content "ok")))))
+      (setf (benedict-tool-schema tool)
+            '(:type "object" :properties nil :additionalProperties :false))
+      (let ((result nil))
+        (benedict-tool-execute
+         (benedict-invocation-create :id "1" :name 'benedict-test-a
+                                     :tool tool
+                                     :arguments '(:extra 1))
+         (lambda (value) (setq result value)))
+        (should (benedict-tool-result-value-error-p result))
+        (should (equal (benedict-tool-result-value-content result)
+                       "Unknown argument(s) for benedict-test-a: extra (allowed: (none))"))))))
+
+(ert-deftest benedict-tool-execute-allows-unconstrained-schemas ()
+  "Tools with nil parameters or `:additionalProperties t' accept extra arguments."
+  (benedict-tool-test--with-tools
+    (let ((open (benedict-tool-create
+                 :id 'benedict-test-a
+                 :parameters '((known :type string))
+                 :sync t
+                 :handler (lambda (inv)
+                            (benedict-tool-result
+                             :content (format "%s" (benedict-tool-arg inv :extra)))))))
+      (setf (benedict-tool-schema open)
+            (plist-put (benedict-tool-schema open) :additionalProperties t))
+      (let ((result nil))
+        (benedict-tool-execute
+         (benedict-invocation-create :id "1" :name 'benedict-test-a
+                                     :tool open
+                                     :arguments '(:known "a" :extra 42))
+         (lambda (value) (setq result value)))
+        (should-not (benedict-tool-result-value-error-p result))
+        (should (equal (benedict-tool-result-value-content result) "42"))))
+    (benedict-deftool benedict-test-b
+      :description "b" :parameters nil :sync t
+      :handler (lambda (inv)
+                 (benedict-tool-result
+                  :content (format "%s" (benedict-tool-arg inv :anything)))))
+    (let ((result nil))
+      (benedict-tool-execute
+       (benedict-invocation-create :id "2" :name 'benedict-test-b
+                                   :arguments '(:anything "ok"))
+       (lambda (value) (setq result value)))
+      (should-not (benedict-tool-result-value-error-p result))
+      (should (equal (benedict-tool-result-value-content result) "ok")))))
+
 (ert-deftest benedict-tool-result-block-pairs-with-its-call ()
   "The result block carries the call's id, which is what pairs them on the wire."
   (let* ((invocation (benedict-invocation-create :id "call_7" :name 'thing))

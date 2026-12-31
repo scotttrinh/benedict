@@ -376,12 +376,52 @@ its call when the transcript is lowered to the wire."
 ;; second way to spell tool substitution, and the worse one, since a custom
 ;; executor ran outside the `condition-case' below.
 
+(defun benedict-tool--key-name (key)
+  "Return KEY as a name string without a leading colon."
+  (let ((name (cond ((symbolp key) (symbol-name key))
+                    ((stringp key) key)
+                    (t (format "%s" key)))))
+    (if (string-prefix-p ":" name) (substring name 1) name)))
+
+(defun benedict-tool--unknown-arguments-error (invocation tool)
+  "Return an error message string if INVOCATION passes unknown args for TOOL.
+Return nil when TOOL's compiled schema is not a constrained object schema or
+every supplied argument key is declared in `:properties'."
+  (let ((schema (benedict-tool-schema tool))
+        (args (benedict-invocation-arguments invocation)))
+    (when (and args (listp args) (cl-evenp (length args))
+               (listp schema) (cl-evenp (length schema))
+               (equal (plist-get schema :type) "object")
+               (not (eq (plist-get schema :additionalProperties) t))
+               (let ((props (plist-get schema :properties)))
+                 (or (and props (listp props) (cl-evenp (length props)))
+                     (eq (plist-get schema :additionalProperties) :false))))
+      (let ((allowed nil)
+            (unknown nil)
+            (rest (plist-get schema :properties)))
+        (while rest
+          (push (benedict-tool--key-name (car rest)) allowed)
+          (setq rest (cddr rest)))
+        (setq rest args)
+        (while rest
+          (let ((name (benedict-tool--key-name (car rest))))
+            (unless (member name allowed)
+              (push name unknown)))
+          (setq rest (cddr rest)))
+        (when unknown
+          (format "Unknown argument(s) for %s: %s (allowed: %s)"
+                  (benedict-invocation-name invocation)
+                  (mapconcat #'identity (sort (delete-dups unknown) #'string<) ", ")
+                  (if allowed
+                      (mapconcat #'identity (sort (delete-dups allowed) #'string<) ", ")
+                    "(none)")))))))
+
 (defun benedict-tool-execute (invocation done)
   "Execute INVOCATION and call DONE with a `benedict-tool-result-value'.
 
-Blocked calls, unknown tools, and errors signalled by a handler become failed
-tool results instead of escaping this function.  This ensures the model receives
-a result for every call it made.
+Blocked calls, unknown tools, unknown arguments for constrained object schemas,
+and errors signalled by a handler become failed tool results instead of escaping
+this function.  This ensures the model receives a result for every call it made.
 
 DONE may be called asynchronously.  Until it is called, the run remains
 suspended."
@@ -393,15 +433,18 @@ suspended."
     (funcall done (benedict-tool-result-error
                    (format "No such tool: %s" (benedict-invocation-name invocation)))))
    (t
-    (condition-case error
-        (funcall (benedict-tool-handler (benedict-invocation-tool invocation))
-                 invocation done)
-      (error
-       (funcall done
-                (benedict-tool-result-error
-                 (format "Tool %s signalled: %s"
-                         (benedict-invocation-name invocation)
-                         (error-message-string error)))))))))
+    (if-let* ((err (benedict-tool--unknown-arguments-error
+                    invocation (benedict-invocation-tool invocation))))
+        (funcall done (benedict-tool-result-error err))
+      (condition-case error
+          (funcall (benedict-tool-handler (benedict-invocation-tool invocation))
+                   invocation done)
+        (error
+         (funcall done
+                  (benedict-tool-result-error
+                   (format "Tool %s signalled: %s"
+                           (benedict-invocation-name invocation)
+                           (error-message-string error))))))))))
 
 (provide 'benedict-tool)
 

@@ -273,8 +273,8 @@ See `benedict-block-text' and its siblings for the shapes, and
   (meta nil
         :documentation "Property list of entry metadata.
 `:provider', `:api', and `:model' record the origin used for wire lowering.
-Other defined keys are `:usage', `:stop-reason', `:error-message', opaque
-persistence-safe `:error-data', and `:context'; see
+Other defined keys are `:usage', `:stop-reason', `:completed-at', `:duration-ms',
+`:error-message', opaque persistence-safe `:error-data', and `:context'; see
 `benedict-entry-context-p'."))
 
 (defun benedict-entry-normalize-content (content)

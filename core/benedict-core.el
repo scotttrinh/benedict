@@ -246,6 +246,7 @@ one best-effort turn-end notification before run-end cleanup."
         (setf (benedict-run-streaming-entry run) nil)
         (benedict-core--tag-origin session entry)
         (benedict-entry-meta-put entry :stop-reason 'error)
+        (benedict-core--record-completion entry)
         (benedict-entry-meta-put entry :error-message
                                  (error-message-string condition))
         (condition-case append-error
@@ -886,6 +887,7 @@ error message, so a failed turn is visible history rather than a gap."
        (if (eq kind 'done)
            (or (plist-get event :reason) 'stop)
          (or (plist-get event :reason) 'error)))
+      (benedict-core--record-completion entry)
       (when-let* ((usage (plist-get event :usage)))
         (benedict-entry-meta-put entry :usage usage))
       (when-let* ((response-id (plist-get event :response-id)))
@@ -909,6 +911,20 @@ error message, so a failed turn is visible history rather than a gap."
       (benedict-core--end-turn session)
       (benedict-core--finish-run session))))
   nil)
+
+(defun benedict-core--record-completion (entry)
+  "Record `:completed-at' and `:duration-ms' in ENTRY's metadata.
+
+Mutates ENTRY metadata.  `:completed-at' is the current `float-time'.
+`:duration-ms' is the non-negative rounded millisecond delta from ENTRY's
+timestamp when that timestamp is a number."
+  (let ((completed-at (float-time))
+        (started-at (benedict-entry-timestamp entry)))
+    (benedict-entry-meta-put entry :completed-at completed-at)
+    (when (numberp started-at)
+      (benedict-entry-meta-put
+       entry :duration-ms
+       (max 0 (round (* 1000.0 (- completed-at started-at))))))))
 
 (defun benedict-core--tag-origin (session entry)
   "Record on ENTRY the copied origin of SESSION's active request.
@@ -1116,6 +1132,7 @@ half-written one."
         (setf (benedict-run-streaming-entry run) nil)
         (benedict-core--tag-origin session entry)
         (benedict-entry-meta-put entry :stop-reason 'aborted)
+        (benedict-core--record-completion entry)
         (benedict-entry-meta-put entry :error-message "Aborted")
         (benedict-core--append-entry session entry)
         (setf (benedict-run-assistant-entry run) entry)))

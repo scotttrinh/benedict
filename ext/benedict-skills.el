@@ -830,23 +830,27 @@ missing or relocated definitions remain inactive historical data.  Return SESSIO
                         :source (benedict-skill-source skill)
                         :instructions (benedict-skill-body skill)))))))
 
-(benedict-deftool read-skill-resource :label "Read skill resource"
-  :description "Resolve and read one relative regular file inside an explicitly selected skill directory."
-  :parameters '((name :type string :required t) (relative :type string :required t)
-                (source :type string)) :sync t
-  :handler (lambda (invocation)
-             (benedict-skills--tool-result
-              (lambda ()
-                (let* ((source (when-let* ((value (benedict-tool-arg invocation :source)))
-                                 (intern value)))
-                       (path (benedict-skills-resource-path
-                              benedict-current-session
-                              (benedict-tool-arg invocation :name)
-                              (benedict-tool-arg invocation :relative) source)))
-                  (unless (equal path (benedict-tool-arg invocation :path))
-                    (signal 'benedict-skills-resource-error
-                            (list "Resource path was not approved" path)))
-                  (list :path path :content (benedict-skills--read-text path)))))))
+(let ((tool (benedict-deftool read-skill-resource :label "Read skill resource"
+              :description "Resolve and read one relative regular file inside an explicitly selected skill directory."
+              :parameters '((name :type string :required t) (relative :type string :required t)
+                            (source :type string)) :sync t
+              :handler (lambda (invocation)
+                         (benedict-skills--tool-result
+                          (lambda ()
+                            (let* ((source (when-let* ((value (benedict-tool-arg invocation :source)))
+                                             (intern value)))
+                                   (path (benedict-skills-resource-path
+                                          benedict-current-session
+                                          (benedict-tool-arg invocation :name)
+                                          (benedict-tool-arg invocation :relative) source)))
+                              (unless (equal path (benedict-tool-arg invocation :path))
+                                (signal 'benedict-skills-resource-error
+                                        (list "Resource path was not approved" path)))
+                              (list :path path :content (benedict-skills--read-text path)))))))))
+  ;; `benedict-skills--route-resource' injects the canonical `:path' after
+  ;; model invocation for approval review, so keep execution open to it.
+  (setf (benedict-tool-schema tool)
+        (plist-put (benedict-tool-schema tool) :additionalProperties t)))
 
 (provide 'benedict-skills)
 ;;; benedict-skills.el ends here

@@ -1364,6 +1364,63 @@ running image saying so, from inside the call that did it."
         (should-not (benedict-provider-fake-requests script))
         (should (eq (benedict-session-stop-reason session) 'aborted))))))
 
+(ert-deftest benedict-core-assistant-entries-record-completion-timing ()
+  "Assistant entries record `:completed-at' and `:duration-ms' on stop, error, and abort."
+  ;; Normal stop
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session '(((:text "done"))))))
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (let* ((entry (car (last (benedict-session-path session))))
+               (completed-at (benedict-entry-meta-get entry :completed-at))
+               (duration-ms (benedict-entry-meta-get entry :duration-ms)))
+          (should (eq (benedict-entry-meta-get entry :stop-reason) 'stop))
+          (should (numberp completed-at))
+          (should (>= completed-at (benedict-entry-timestamp entry)))
+          (should (integerp duration-ms))
+          (should (>= duration-ms 0))))))
+  ;; Stream error
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session
+                      '(((:text "partial")
+                         (:error :reason error :message "boom"))))))
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (let* ((entry (car (last (benedict-session-path session))))
+               (completed-at (benedict-entry-meta-get entry :completed-at))
+               (duration-ms (benedict-entry-meta-get entry :duration-ms)))
+          (should (eq (benedict-entry-meta-get entry :stop-reason) 'error))
+          (should (numberp completed-at))
+          (should (>= completed-at (benedict-entry-timestamp entry)))
+          (should (integerp duration-ms))
+          (should (>= duration-ms 0))))))
+  ;; Abort mid-stream
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session
+                      '(((:type :start)
+                         (:type :block-start :index 0 :block-type text)
+                         (:type :block-delta :index 0 :delta "Hel")
+                         (:type :block-delta :index 0 :delta "lo")
+                         (:type :done :reason stop))))))
+        (benedict-session-submit session "go")
+        (should (benedict-test-run-until
+                 (lambda ()
+                   (when-let* ((partial (benedict-session-streaming-entry session)))
+                     (equal (benedict-entry-text partial) "Hel")))))
+        (benedict-session-abort session)
+        (benedict-test-drain)
+        (let* ((entry (car (last (benedict-session-path session))))
+               (completed-at (benedict-entry-meta-get entry :completed-at))
+               (duration-ms (benedict-entry-meta-get entry :duration-ms)))
+          (should (eq (benedict-entry-meta-get entry :stop-reason) 'aborted))
+          (should (numberp completed-at))
+          (should (>= completed-at (benedict-entry-timestamp entry)))
+          (should (integerp duration-ms))
+          (should (>= duration-ms 0)))))))
+
 (provide 'benedict-core-test)
 
 ;;; benedict-core-test.el ends here
