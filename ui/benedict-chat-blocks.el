@@ -36,6 +36,7 @@
 
 ;;; Code:
 
+(require 'ansi-color)
 (require 'benedict)
 (require 'benedict-message)
 (require 'vui)
@@ -191,24 +192,200 @@ structure; anything else is printed rather than dropped."
      "\n"))
    (t (prin1-to-string content))))
 
+(defun benedict-chat--result-plist (text)
+  "Read a single serialized keyword plist from TEXT, or return nil."
+  (condition-case nil
+      (let* ((read-eval nil)
+             (read-circle nil)
+             (parsed (read-from-string text))
+             (value (car parsed)))
+        (when (and (string-match-p "\\`[[:space:]]*\\'" (substring text (cdr parsed)))
+                   (proper-list-p value) (cl-evenp (length value))
+                   (cl-loop for (key _value) on value by #'cddr
+                            always (keywordp key)))
+          value))
+    (error nil)))
+
+(defun benedict-chat--instruction-change-result (name text)
+  "Return NAME's structured instruction-change refusal from TEXT, or nil."
+  (when (memq name '(edit-file write-file))
+    (let ((data (benedict-chat--result-plist text)))
+      (when (and (eq (plist-get data :status) 'instructions-changed)
+                 (stringp (plist-get data :path))
+                 (stringp (plist-get data :action))
+                 (proper-list-p (plist-get data :instruction-paths))
+                 (cl-every #'stringp (plist-get data :instruction-paths)))
+        data))))
+
+(defun benedict-chat--file-result (name text)
+  "Return NAME's validated serialized file result from TEXT, or nil."
+  (let ((data (benedict-chat--result-plist text)))
+    (when (and data (stringp (plist-get data :path))
+               (pcase name
+                 ('read-file (and (stringp (plist-get data :content))
+                                  (integerp (plist-get data :start-line))
+                                  (integerp (plist-get data :end-line))))
+                 ((or 'edit-file 'write-file) (stringp (plist-get data :diff)))
+                 ('search (and (stringp (plist-get data :pattern))
+                               (integerp (plist-get data :count))
+                               (proper-list-p (plist-get data :matches))
+                               (cl-every (lambda (match)
+                                           (and (proper-list-p match)
+                                                (stringp (plist-get match :path))
+                                                (stringp (plist-get match :text))))
+                                         (plist-get data :matches))))))
+      data)))
+
 (defun benedict-chat--process-result (name text)
   "Return structured process inspection from NAME and TEXT, or nil."
-  (when (and (memq name '(process-start process-wait process-inspect process-cancel))
-             (string-prefix-p "(:job-id " text))
-    (condition-case nil
-        (let* ((read-eval nil)
-               (read-circle nil)
-               (parsed (read-from-string text))
-               (value (car parsed)))
-          (when (and (= (cdr parsed) (length text))
-                     (proper-list-p value) (cl-evenp (length value))
-                     (cl-loop for (key _value) on value by #'cddr
-                              always (keywordp key))
-                     (stringp (plist-get value :job-id)))
-            value))
-      (error nil))))
+  (when (memq name '(process-start process-wait process-inspect process-cancel))
+    (let ((value (benedict-chat--result-plist text)))
+      (when (and (stringp (plist-get value :job-id))
+                 (cl-every (lambda (key)
+                             (let ((field (plist-get value key)))
+                               (or (null field) (stringp field))))
+                           '(:stdout :stderr)))
+        value))))
 
-(vui-defcomponent benedict-chat-tool-result-block (name content error-p inspect-artifact)
+(defun benedict-chat--snapshot (title text mode)
+  "Display frozen TEXT in a new read-only buffer titled TITLE using MODE."
+  (let ((buffer (generate-new-buffer (format "*Benedict %s*" title))))
+    (with-current-buffer buffer
+      (insert text)
+      (funcall mode)
+      (goto-char (point-min))
+      (setq buffer-read-only t)
+      (set-buffer-modified-p nil))
+    (pop-to-buffer buffer)))
+
+(defun benedict-chat--open-result-file (path line)
+  "Visit the local result PATH and its positive LINE, when available."
+  (unless (and (stringp path) (file-name-absolute-p path)
+               (not (file-remote-p path))
+               (not (find-file-name-handler path 'insert-file-contents))
+               (file-regular-p path))
+    (user-error "Result file is unavailable or not local"))
+  (find-file path)
+  (when (and (fixnump line) (> line 0))
+    (widen)
+    (goto-char (point-min))
+    (forward-line (1- line))))
+
+(defun benedict-chat--result-display-path (path root)
+  "Return PATH relative to ROOT when both resolve inside the local project."
+  (if (and (stringp path) (stringp root)
+           (file-name-absolute-p path) (file-name-absolute-p root)
+           (not (file-remote-p path)) (not (file-remote-p root))
+           (not (find-file-name-handler path 'file-truename))
+           (not (find-file-name-handler root 'file-truename)))
+      (condition-case nil
+          (let* ((file-name-handler-alist nil)
+                 (base (file-name-as-directory (file-truename root)))
+                 (file (file-truename path)))
+            (if (string-prefix-p base file) (file-relative-name file base) path))
+        (file-error path))
+    path))
+
+(defun benedict-chat--search-snapshot (result)
+  "Format the captured matches and truncation information in RESULT."
+  (concat
+   (mapconcat (lambda (match)
+                (format "%s:%s:%s: %s%s"
+                        (plist-get match :path) (plist-get match :line)
+                        (plist-get match :column) (or (plist-get match :text) "")
+                        (if (plist-get match :text-truncated) " [truncated]" "")))
+              (plist-get result :matches) "\n")
+   (if (plist-get result :truncated)
+       (format "\n[Search truncated: %s]" (plist-get result :truncation-reasons)) "")))
+
+(defvar benedict-chat--live-output-buffer nil
+  "The single buffer owned by the process output viewer.")
+(defvar-local benedict-chat--live-output-timer nil)
+(defvar-local benedict-chat--live-output-session nil)
+(defvar-local benedict-chat--live-output-job nil)
+(defvar-local benedict-chat--live-output-snapshot nil)
+
+(defun benedict-chat--live-output-stop ()
+  "Cancel the current live output buffer's refresh timer."
+  (when (timerp benedict-chat--live-output-timer)
+    (cancel-timer benedict-chat--live-output-timer))
+  (setq benedict-chat--live-output-timer nil))
+
+(defun benedict-chat--output-buffer ()
+  "Return the owned output viewer, creating it without clobbering other buffers."
+  (unless (buffer-live-p benedict-chat--live-output-buffer)
+    (when (get-buffer "*benedict-output*")
+      (user-error "Buffer *benedict-output* is already in use"))
+    (setq benedict-chat--live-output-buffer (generate-new-buffer "*benedict-output*"))
+    (with-current-buffer benedict-chat--live-output-buffer
+      (special-mode)
+      (add-hook 'kill-buffer-hook #'benedict-chat--live-output-stop nil t)))
+  benedict-chat--live-output-buffer)
+
+(defun benedict-chat--show-artifact-output (text)
+  "Display retained output TEXT in the shared viewer, stopping any live tail."
+  (let ((buffer (benedict-chat--output-buffer)))
+    (with-current-buffer buffer
+      (benedict-chat--live-output-stop)
+      (setq benedict-chat--live-output-session nil
+            benedict-chat--live-output-job nil
+            benedict-chat--live-output-snapshot nil)
+      (let ((inhibit-read-only t) (ansi-color-context-region nil))
+        (erase-buffer)
+        (insert text)
+        (ansi-color-apply-on-region (point-min) (point-max))
+        (goto-char (point-min))
+        (set-buffer-modified-p nil)))
+    (pop-to-buffer buffer)))
+
+(defun benedict-chat--live-output-refresh (buffer)
+  "Refresh BUFFER from its session's current process inspection."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t)
+            (at-end (= (point) (point-max)))
+            (position (point)))
+        (let* ((inspection (condition-case err
+                               (cons (benedict-process-inspect benedict-chat--live-output-session
+                                                               benedict-chat--live-output-job) nil)
+                             (error (cons nil (error-message-string err)))))
+               (result (or (car inspection) benedict-chat--live-output-snapshot))
+               (status (plist-get result :status)))
+          (erase-buffer)
+          (when (cdr inspection)
+            (insert (format "Live output unavailable: %s\nShowing saved snapshot.\n\n"
+                            (cdr inspection))))
+          (insert (format "Job %s: %s%s\n\n" benedict-chat--live-output-job status
+                          (if (integerp (plist-get result :exit-status))
+                              (format " (exit %d)" (plist-get result :exit-status)) "")))
+          (dolist (stream '(("stdout" :stdout :stdout-truncated)
+                            ("stderr" :stderr :stderr-truncated)))
+            (insert (format "%s%s:\n" (car stream)
+                            (if (plist-get result (nth 2 stream)) " (tail truncated)" "")))
+            (let ((start (point)) (ansi-color-context-region nil))
+              (insert (or (plist-get result (nth 1 stream)) ""))
+              (ansi-color-apply-on-region start (point)))
+            (insert "\n"))
+          (unless (and (car inspection) (eq status 'running))
+            (benedict-chat--live-output-stop)))
+        (goto-char (if at-end (point-max) (min position (point-max))))
+        (set-buffer-modified-p nil)))))
+
+(defun benedict-chat--show-live-output (session job-id snapshot)
+  "Display SESSION's JOB-ID in one viewer, falling back to SNAPSHOT."
+  (require 'benedict-process)
+  (let ((buffer (benedict-chat--output-buffer)))
+    (with-current-buffer buffer
+      (benedict-chat--live-output-stop)
+      (setq benedict-chat--live-output-session session
+            benedict-chat--live-output-job job-id
+            benedict-chat--live-output-snapshot snapshot)
+      (setq benedict-chat--live-output-timer
+            (run-at-time 0.5 0.5 #'benedict-chat--live-output-refresh (current-buffer)))
+      (benedict-chat--live-output-refresh (current-buffer)))
+    (pop-to-buffer buffer)))
+
+(vui-defcomponent benedict-chat-tool-result-block (name content error-p inspect-artifact session)
   "Render a tool result for NAME, collapsed by default.
 
 CONTENT is the payload and ERROR-P marks a failed tool invocation.
@@ -216,30 +393,106 @@ A process result can also report a nonzero job exit despite a successful tool
 invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
   :render
   (let* ((text (benedict-chat--result-text content))
-         (process (benedict-chat--process-result name text))
+         (process-tool (memq name '(process-start process-wait process-inspect process-cancel)))
+         (process (and (not error-p) (benedict-chat--process-result name text)))
+         (file-tool (memq name '(read-file edit-file write-file search)))
+         (data (and (not error-p) file-tool (benedict-chat--file-result name text)))
+         (instruction-change (and error-p (benedict-chat--instruction-change-result name text)))
+         (path (plist-get (or data instruction-change) :path))
+         (root (and session (benedict-session-get session :benedict-project-root)))
+         (display-path (benedict-chat--result-display-path path root))
+         (instruction-summary
+          (when instruction-change
+            (format "Instructions changed; file not modified — %s — %s"
+                    (benedict-chat-one-line display-path 500)
+                    (benedict-chat-one-line (plist-get instruction-change :action) 500))))
          (exit-status (plist-get process :exit-status))
          (job-id (plist-get process :job-id))
          (status (plist-get process :status))
-         (process-tool (memq name '(process-start process-wait process-inspect process-cancel)))
-         (failed (or error-p (and (integerp exit-status) (not (zerop exit-status))))))
+         (failed (or error-p (and (integerp exit-status) (not (zerop exit-status)))))
+         (summary
+          (cond
+           (instruction-change instruction-summary)
+           (error-p (benedict-chat-one-line text benedict-chat-tool-result-summary-width))
+           (process-tool
+            (if process
+                (format "%s %s%s"
+                        (if (string-match-p "\\`job-[[:alnum:]-]+\\'" job-id)
+                            (benedict-chat-one-line job-id 80) "job")
+                        (if (memq status '(running exited signaled cancelled)) status 'unknown)
+                        (concat (if (integerp exit-status) (format " exit %d" exit-status) "")
+                                (if (or (plist-get process :stdout-truncated)
+                                        (plist-get process :stderr-truncated))
+                                    " (tail truncated)" "")))
+              "result"))
+           ((and data (eq name 'read-file) (stringp path))
+            (format "%s lines %s–%s%s" display-path (plist-get data :start-line)
+                    (plist-get data :end-line) (if (plist-get data :truncated) " (truncated)" "")))
+           ((and data (memq name '(write-file edit-file)) (stringp path))
+            (format "%s — %s" display-path (if (plist-get data :changed) "changed" "unchanged")))
+           ((and data (eq name 'search))
+            (format "%s matches%s — %s in %s" (or (plist-get data :count) 0)
+                    (if (plist-get data :truncated) " (truncated)" "")
+                    (benedict-chat-one-line (or (plist-get data :pattern) "") 60)
+                    (or display-path "")))
+           ((and file-tool (string-prefix-p "(:" text)) "unrecognized result")
+           (t (benedict-chat-one-line text benedict-chat-tool-result-summary-width))))
+         (body
+          (cond
+           (instruction-change
+            (format "Instructions changed; file not modified — %s\n%s"
+                    display-path (plist-get instruction-change :action)))
+           (process (format "Status: %s%s\nstdout%s:\n%s\nstderr%s:\n%s"
+                            status (if (integerp exit-status) (format " (exit %d)" exit-status) "")
+                            (if (plist-get process :stdout-truncated) " (tail truncated)" "")
+                            (ansi-color-filter-apply (or (plist-get process :stdout) ""))
+                            (if (plist-get process :stderr-truncated) " (tail truncated)" "")
+                            (ansi-color-filter-apply (or (plist-get process :stderr) ""))))
+           ((and data (eq name 'read-file) (stringp (plist-get data :content)))
+            (plist-get data :content))
+           ((and data (memq name '(write-file edit-file)) (stringp (plist-get data :diff)))
+            (plist-get data :diff))
+           ((and data (eq name 'search) (proper-list-p (plist-get data :matches)))
+            (benedict-chat--search-snapshot data))
+           ((and (or file-tool process-tool) (not error-p) (string-prefix-p "(:" text))
+            "Unrecognized structured result.")
+           (t text))))
     (vui-collapsible
-     :title (format "%s %s — %s"
-                    (if failed "✗" "→") name
-                    (if process-tool
-                        (if process
-                            (format "%s %s%s"
-                                    (if (and (stringp job-id)
-                                             (string-match-p "\\`job-[[:alnum:]-]+\\'" job-id))
-                                        (benedict-chat-one-line job-id 80) "job")
-                                    (if (memq status '(running exited signaled cancelled))
-                                        status 'unknown)
-                                    (if (integerp exit-status)
-                                        (format " exit %d" exit-status) ""))
-                          "result")
-                      (benedict-chat-one-line text benedict-chat-tool-result-summary-width)))
+     :title (format "%s %s — %s" (if failed "✗" "→") name summary)
      :title-face (if failed 'benedict-chat-error 'benedict-chat-tool)
      :initially-expanded nil
-     (vui-text text :face (and failed 'benedict-chat-error))
+     (vui-text body :face (and failed 'benedict-chat-error))
+     (when (and (or data instruction-change)
+                (memq name '(read-file write-file edit-file)) (stringp path))
+       (vui-fragment (vui-newline)
+                     (vui-button "Open file"
+                       :on-click (lambda () (benedict-chat--open-result-file
+                                             path (plist-get data :start-line))))))
+     (when instruction-change
+       (apply #'vui-fragment
+              (mapcar
+               (lambda (instruction-path)
+                 (vui-fragment
+                  (vui-newline)
+                  (vui-button (format "Open instructions: %s"
+                                      (benedict-chat--result-display-path instruction-path root))
+                    :on-click (lambda () (benedict-chat--open-result-file instruction-path nil)))))
+               (plist-get instruction-change :instruction-paths))))
+     (when (and data (memq name '(write-file edit-file)) (stringp (plist-get data :diff)))
+       (vui-fragment (vui-newline)
+                     (vui-button "View diff"
+                       :on-click (lambda () (benedict-chat--snapshot
+                                             "diff" (plist-get data :diff) #'diff-mode)))))
+     (when (and data (eq name 'search) (proper-list-p (plist-get data :matches)))
+       (vui-fragment (vui-newline)
+                     (vui-button "View search results"
+                       :on-click (lambda () (require 'grep)
+                                   (benedict-chat--snapshot
+                                    "search" (benedict-chat--search-snapshot data) #'grep-mode)))))
+     (when (and session process)
+       (vui-fragment (vui-newline)
+                     (vui-button "View live output"
+                       :on-click (lambda () (benedict-chat--show-live-output session job-id process)))))
      (when (and inspect-artifact process)
        (apply #'vui-fragment
               (delq nil
@@ -256,10 +509,11 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
 
 ;;;; Dispatch
 
-(defun benedict-chat-block-vnode (block &optional status inspect-artifact assistant)
+(defun benedict-chat-block-vnode (block &optional status inspect-artifact assistant session)
   "Return the vnode rendering BLOCK, with STATUS for a `tool-call'.
 INSPECT-ARTIFACT, when non-nil, displays a retained artifact by id.
 ASSISTANT marks completed assistant text for project-reference navigation.
+SESSION supplies context for process and file result viewers.
 
 The result is a CONTENT vnode for a `text' block and a COMPONENT vnode
 for the rest; `benedict-chat-block-streams-p' is the predicate that tells
@@ -282,7 +536,8 @@ callers which they are holding without re-dispatching on the type."
        :name (benedict-block-get block :name)
        :content (benedict-block-get block :content)
        :error-p (benedict-block-get block :error-p)
-       :inspect-artifact inspect-artifact))
+       :inspect-artifact inspect-artifact
+       :session session))
     (_ (vui-text (format "[unrenderable block: %s]"
                          (benedict-block-type block))
                  :face 'benedict-chat-badge))))

@@ -104,6 +104,14 @@ explicitly.  Each value is itself a hash of block index to the
 (defvar-local benedict-chat--approval-prompts nil
   "Hash table of active approval prompt descriptors by request id.")
 
+(defcustom benedict-chat-show-internal-notes nil
+  "Non-nil to show internal bookkeeping notes in chat buffers by default.
+`benedict-chat-toggle-internal-notes' overrides this setting in the current
+chat buffer without changing the global default.  After changing the default,
+use `benedict-chat-revert' to redraw existing buffers that inherit it."
+  :type 'boolean
+  :group 'benedict-chat)
+
 (defvar benedict-chat--buffers
   (make-hash-table :test 'eq :weakness 'key)
   "Weak map from session to the buffer rendering it.
@@ -346,17 +354,12 @@ Derived by pairing on the call id rather than read off the block: a
 (defun benedict-chat--inspect-artifact (session artifact)
   "Display SESSION's retained ARTIFACT without launching a process."
   (require 'benedict-artifacts)
-  (let* ((result (condition-case err
-                     (benedict-artifacts-read session artifact)
-                   (benedict-artifacts-error
-                    (user-error "Cannot read retained output: %s"
-                                (error-message-string err)))))
-         (buffer (generate-new-buffer (format "*Benedict output %s*" artifact))))
-    (with-current-buffer buffer
-      (insert (plist-get result :content))
-      (goto-char (point-min))
-      (special-mode))
-    (pop-to-buffer buffer)))
+  (let ((result (condition-case err
+                    (benedict-artifacts-read session artifact)
+                  (benedict-artifacts-error
+                   (user-error "Cannot read retained output: %s"
+                               (error-message-string err))))))
+    (benedict-chat--show-artifact-output (plist-get result :content))))
 
 (defun benedict-chat--block-vnode (session block &optional assistant)
   "Return BLOCK's vnode for SESSION; ASSISTANT marks completed assistant text."
@@ -365,20 +368,87 @@ Derived by pairing on the call id rather than read off the block: a
    (when (eq (benedict-block-type block) 'tool-call)
      (benedict-chat--tool-status session (benedict-block-get block :id)))
    (lambda (artifact) (benedict-chat--inspect-artifact session artifact))
-   assistant))
+   assistant session))
+
+(defun benedict-chat--internal-note-p (entry)
+  "Return non-nil when ENTRY is a bookkeeping note, not user-facing content."
+  (and (benedict-entry-note-p entry)
+       (seq-some (lambda (key) (benedict-entry-meta-member entry key))
+                 '(:benedict-workspace :benedict-project-association
+                   :benedict-operation))))
+
+(defun benedict-chat--instruction-paths (entry)
+  "Return labelled paths in project instruction ENTRY's stored metadata."
+  (let* ((scope (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+         (legacy (benedict-entry-meta-get entry :benedict-project-instruction))
+         paths)
+    (when (proper-list-p scope)
+      (dolist (pair '((:records . "Instructions")
+                      (:removed-origins . "Removed")
+                      (:restored-origins . "Restored")))
+        (let ((records (plist-get scope (car pair))))
+          (when (proper-list-p records)
+            (dolist (record records)
+              (when (proper-list-p record)
+                (let ((path (or (plist-get record :origin) (plist-get record :path))))
+                  (when (stringp path) (push (cons (cdr pair) path) paths))))))))
+      (dolist (pair '((:removed . "Removed") (:superseded . "Superseded")))
+        (let ((items (plist-get scope (car pair))))
+          (when (proper-list-p items)
+            (dolist (path items)
+              (when (stringp path) (push (cons (cdr pair) path) paths)))))))
+    (when (proper-list-p legacy)
+      (when-let* ((path (plist-get legacy :path)) ((stringp path)))
+        (push (cons "Instructions" path) paths)))
+    (delete-dups (nreverse paths))))
+
+(defun benedict-chat--open-instruction (session path)
+  "Visit instruction PATH only if it is still a safe file in SESSION's root."
+  (let* ((root (benedict-session-get session :benedict-project-root))
+         (relative (and (stringp root) (file-name-absolute-p root)
+                        (not (file-remote-p root))
+                        (not (find-file-name-handler root 'file-truename))
+                        (stringp path) (file-name-absolute-p path)
+                        (not (file-remote-p path))
+                        (not (find-file-name-handler path 'file-truename))
+                        (condition-case nil
+                            (let ((file-name-handler-alist nil))
+                              (file-relative-name (file-truename path)
+                                                  (file-name-as-directory (file-truename root))))
+                          (file-error nil))))
+         (target (and relative (benedict-chat--reference-target root relative))))
+    (unless target (user-error "Project instruction file is unavailable or outside the project"))
+    (find-file target)))
+
+(defun benedict-chat--append-instruction-note (session entry)
+  "Append a compact representation of project instruction ENTRY for SESSION."
+  (let ((paths (benedict-chat--instruction-paths entry)))
+    (vui-stream-append benedict-chat--handle (vui-text "Project instruction update"))
+    (dolist (item paths)
+      (let ((path (substring-no-properties (cdr item))))
+        (vui-stream-append
+         benedict-chat--handle
+         (vui-fragment
+          (vui-text (concat (car item) ": "))
+          (vui-button (benedict-chat-one-line path 180)
+            :on-click (lambda () (benedict-chat--open-instruction session path)))))))))
 
 (defun benedict-chat--append-entry (session entry)
   "Append ENTRY of SESSION to the stream complete, as static content.
 
-For an entry that did not stream -- a user message, a tool result, a note
--- whose content is already whole when it reaches the buffer.  Nothing is
-opened, so nothing needs finalizing."
-  (vui-stream-append benedict-chat--handle
-                     (benedict-chat-entry-header-vnode session entry))
-  (dolist (block (benedict-entry-content entry))
+Skip hidden bookkeeping notes and summarize project instruction notes."
+  (unless (and (benedict-chat--internal-note-p entry)
+               (not benedict-chat-show-internal-notes))
     (vui-stream-append benedict-chat--handle
-                       (benedict-chat--block-vnode
-                        session block (benedict-entry-assistant-p entry)))))
+                       (benedict-chat-entry-header-vnode session entry))
+    (if (and (benedict-entry-note-p entry)
+             (or (benedict-entry-meta-member entry :benedict-project-instruction-scope)
+                 (benedict-entry-meta-member entry :benedict-project-instruction)))
+        (benedict-chat--append-instruction-note session entry)
+      (dolist (block (benedict-entry-content entry))
+        (vui-stream-append benedict-chat--handle
+                           (benedict-chat--block-vnode
+                            session block (benedict-entry-assistant-p entry)))))))
 
 (defun benedict-chat--rebuild (session)
   "Rebuild this buffer's transcript from SESSION's current path.
@@ -397,6 +467,11 @@ and a full rebuild is both correct and, being user-initiated, rare."
              (buffer-name))
   (dolist (entry (benedict-session-path session))
     (benedict-chat--append-entry session entry))
+  (when-let* ((entry (benedict-session-streaming-entry session)))
+    (benedict-chat-on-entry-start session entry)
+    (cl-loop for block in (benedict-entry-content entry)
+             for index from 0
+             when block do (benedict-chat-on-entry-update session entry index nil)))
   (when-let* ((calls (benedict-session-get session :benedict-unknown-tool-calls)))
     (vui-stream-append
      benedict-chat--handle
@@ -585,6 +660,7 @@ Intended for `benedict-tool-end-functions', whose calling convention is
   "Recompute the header line for SESSION in the current buffer."
   (setq header-line-format
         (concat (benedict-chat-header-line session)
+                (when benedict-chat-show-internal-notes "  (internal notes shown)")
                 (when (benedict-retry-pending-p session) "  (retry pending)")
                 (cond ((and benedict-chat--approval-prompts
                             (> (hash-table-count benedict-chat--approval-prompts) 0))
@@ -705,6 +781,7 @@ is unsafe or unavailable, or the line is past the end of the file."
     (define-key map (kbd "C-c C-r") #'benedict-chat-retry)
     (define-key map (kbd "C-c C-k") #'benedict-chat-compact)
     (define-key map (kbd "C-c C-o") #'benedict-chat-open-reference)
+    (define-key map (kbd "C-c C-t") #'benedict-chat-toggle-internal-notes)
     (define-key map (kbd "C-c C-m") #'benedict-chat-switch-model)
     (define-key map (kbd "C-c C-n") #'benedict-chat-next-sibling)
     (define-key map (kbd "C-c C-p") #'benedict-chat-previous-sibling)
@@ -723,7 +800,8 @@ The buffer is read-only: input goes through \\[benedict-chat-send], which
 reads in the minibuffer.  Sending during a run is not an error -- the
 kernel queues it as steering -- so one binding covers both cases.  Use
 \\[benedict-chat-open-reference] on a completed assistant path:line to visit
-an existing file under the captured project root."
+an existing file under the captured project root.  Use
+\\[benedict-chat-toggle-internal-notes] to show or hide bookkeeping notes."
   (setq-local word-wrap t)
   (setq-local truncate-lines nil)
   (setq-local benedict-chat--approval-prompts (make-hash-table :test #'equal))
@@ -859,6 +937,15 @@ so this is also how a resumed session is displayed."
           (benedict-chat--rebuild session))
         (benedict-chat--refresh-header session)))
     buffer))
+
+;;;###autoload
+(defun benedict-chat-toggle-internal-notes ()
+  "Toggle visibility of bookkeeping notes in this chat buffer.
+Rebuild the transcript without interrupting a live stream or pending approvals."
+  (interactive)
+  (benedict-chat--session-or-error)
+  (setq-local benedict-chat-show-internal-notes (not benedict-chat-show-internal-notes))
+  (benedict-chat-revert))
 
 ;;;###autoload
 (defun benedict-chat-revert ()
