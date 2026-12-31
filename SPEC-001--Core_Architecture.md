@@ -1987,32 +1987,33 @@ containment rejects paths outside the captured root, so sessions in the same
 Emacs image cannot exchange roots or instruction state accidentally.
 
 Instruction files are inert text. They do not grant permissions, select tools,
-evaluate forms, or load project Lisp. Discovery records the canonical origin,
-SHA-256 content identity, and text. `benedict-project-refresh-instructions`
-rereads the selected scope before each provider request and scoped editor
-snapshot. A scope change, edit, removal, or reversion appends a contextual
-snapshot identifying the active scope, root-to-nested rules, and superseded or
-no-longer-active origins. Earlier snapshots remain in chronological context;
-the newest snapshot explicitly supersedes them. Unchanged scopes do not add
-notes. Scoped access during tool dispatch publishes after all results in that
-turn, so the notes do not split the call/result group; a stopped run publishes
-its pending selections at run end. Selections are published in discovery order,
-including every blocked mutation's rules; the last scope is active. Pending
-selections are run- and branch-local. Disabling instruction handling filters all
-historical project instruction notes even if the project association remains;
-snapshots do not rediscover rules while disabled. If instruction handling is
-disabled while a request is being prepared, that request is rejected before
-dispatch even if subsequent hooks alter its entries.
+evaluate forms, or load project Lisp. Discovery records the canonical file,
+discovery location, SHA-256 content identity, and text. Each discovery location is
+tracked separately, even when multiple `AGENTS.md` symlinks share a canonical
+file. `benedict-project-refresh-instructions` rereads the selected scope before
+each provider request and scoped editor snapshot. It appends contextual updates
+for newly discovered, changed, removed, or restored origins in root-to-nested
+order; moving between scopes with unchanged already-seen origins adds no note. An empty project requires no empty-scope note.
+Earlier updates remain in chronological context, and updates identify changed
+or removed files without deactivating unrelated rules. Scoped access during tool
+dispatch publishes after all results in that turn, so the notes do not split the
+call/result group; a stopped run publishes its pending selections at run end.
+Selections are published in discovery order. Pending selections are run- and
+branch-local. Disabling instruction handling filters all historical project
+instruction notes even if the project association remains; snapshots do not
+rediscover rules while disabled. If instruction handling is disabled while a
+request is being prepared, that request is rejected before dispatch even if
+subsequent hooks alter its entries.
 
-For a structured mutation, compare current applicable records with the latest
-complete scope event in the producing request's actual filtered entries,
-including its rendered text and identities. A mismatch requires reconsideration
-and makes no change. Compaction and branch selection reconstruct the active
-scope from selected context history; detached or relocated sessions do not
-replay another root's instructions. `benedict-project-active-instructions`
-exposes the selected records. These contextual notes are retained through
-compaction under §5.6; project instruction handling preserves the ordinary
-conversation prefix.
+For a structured mutation, compare each current applicable record against
+validated instruction events in the producing request's actual filtered entries,
+including rendered text and identities. A mismatch or unreported applicable
+removal requires reconsideration and makes no change. Compaction and branch
+selection reconstruct seen records from selected context history; detached or
+relocated sessions do not replay another root's instructions.
+`benedict-project-active-instructions` exposes the selected applicable records.
+These contextual notes are retained through compaction under §5.6; project
+instruction handling preserves the ordinary conversation prefix.
 
 Every instruction candidate and editor source resolves existing symlinks before
 containment is checked.  A missing future source resolves its existing parent.

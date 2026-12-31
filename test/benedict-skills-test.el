@@ -1754,7 +1754,7 @@
                                                   'project)))
                                          (plist-get request :entries)))))
               (should (equal events
-                             (if read-first '(project project skill) '(project skill project))))
+                             (if read-first '(project skill) '(skill project))))
               (should-not (string-match-p "No result provided" wire))
               (should (string-match-p "BODY" wire))
               (should (string-match-p "nested" wire)))))))))

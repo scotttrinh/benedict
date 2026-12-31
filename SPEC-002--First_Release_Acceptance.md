@@ -122,15 +122,17 @@ loss.
 The root `AGENTS.md` applies throughout the captured project. A structured file access
 selects applicable ancestor instructions for its canonical path, in root-to-nearest
 order. Editor snapshots and agent-initiated file access use the same rules. Discovery
-does not add unrelated sibling rules. Previously sent scope events remain chronological
-and are explicitly superseded when scope changes; they do not govern later mutations.
-A link outside the root cannot introduce instructions.
+does not add unrelated sibling rules. Previously sent instruction events remain
+chronological and apply only within their discovery scope; changing directories does
+not supersede or repeat unchanged files. A link outside the root cannot introduce
+instructions.
 
-If an edit targets a scope whose currently applicable instructions do not match those
-actually sent in the producing request, the tool makes no change. It returns enough
-information for the next request to include the rules and for the model to propose the
-edit again. The same applies when instructions change or when two calls in one response
-target different scopes. Instructions and skills are
+If an edit targets a scope whose currently applicable instruction identities have not
+all been sent in the producing request, or whose removed instructions have not been
+revoked there, the tool makes no change. It returns enough information for the next
+request to include the updates and for the model to propose the edit again. The same
+applies when instructions change or when two calls in one response target scopes
+whose instructions have not yet been sent. Instructions and skills are
 text, not authority to execute a command or grant permission. This contract covers
 structured tools; it does not imply that Benedict can interpret every path touched by
 arbitrary Elisp or shell code.

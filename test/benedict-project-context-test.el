@@ -43,15 +43,23 @@
     session))
 
 (defun benedict-project-context-test--instruction-texts (request)
-  "Return active rule texts from the latest scope event in REQUEST."
-  (let* ((entry (seq-find (lambda (item)
-                            (benedict-entry-meta-get item :benedict-project-instruction-scope))
-                          (reverse (plist-get request :entries))))
-         (event (and entry (benedict-entry-meta-get entry :benedict-project-instruction-scope))))
+  "Return latest discovered rule texts by path from REQUEST."
+  (let (records)
+    (dolist (entry (plist-get request :entries))
+      (when-let* ((event (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
+        (dolist (path (plist-get event :removed))
+          (setq records (seq-remove (lambda (record) (equal path (plist-get record :path))) records)))
+        (dolist (removed (plist-get event :removed-origins))
+          (setq records (seq-remove (lambda (record) (equal (plist-get removed :origin)
+                                                           (plist-get record :origin))) records)))
+        (dolist (record (plist-get event :records))
+          (setq records (seq-remove (lambda (old) (equal (plist-get old :origin)
+                                                        (plist-get record :origin))) records))
+          (setq records (append records (list record))))))
     (mapcar (lambda (record)
               (format "Project instructions from %s:\n\n%s"
                       (plist-get record :path) (plist-get record :text)))
-            (plist-get event :records))))
+            records)))
 
 (defun benedict-project-context-test--assert-snapshot-meta (entry kind path text)
   "Assert ENTRY metadata describes KIND, PATH, and TEXT completely."
@@ -63,8 +71,8 @@
     (should (= (plist-get meta :bytes) (string-bytes text)))
     (should (equal (plist-get meta :identity) (secure-hash 'sha256 text)))))
 
-(ert-deftest benedict-project-model-file-access-selects-next-request-scope ()
-  "Real read and search calls select canonical rules, not matching siblings."
+(ert-deftest benedict-project-model-file-access-loads-discovered-rules ()
+  "Real reads and searches accumulate canonical rules without outside rules."
   (benedict-test-with-clean-registries
     (benedict-project-context-test--with-project root
       (benedict-project-context-test--with-project outside
@@ -89,12 +97,12 @@
         (benedict-project-context-test--write
          (expand-file-name "linked/file.el" root) "needle")
         (let* ((cases `((read-file "alias/code.el" ("root rule" "src rule" "lib rule"))
-                        (read-file "docs/code.el" ("root rule" "docs rule"))
-                        (search "." ("root rule"))
-                        (search "src" ("root rule" "src rule"))
-                        (search "alias/code.el" ("root rule" "src rule" "lib rule"))
-                        (read-file "linked/file.el" ("root rule"))
-                        (read-file "escape/secret.el" ("root rule"))))
+                        (read-file "docs/code.el" ("root rule" "src rule" "lib rule" "docs rule"))
+                        (search "." ("root rule" "src rule" "lib rule" "docs rule"))
+                        (search "src" ("root rule" "src rule" "lib rule" "docs rule"))
+                        (search "alias/code.el" ("root rule" "src rule" "lib rule" "docs rule"))
+                        (read-file "linked/file.el" ("root rule" "src rule" "lib rule" "docs rule"))
+                        (read-file "escape/secret.el" ("root rule" "src rule" "lib rule" "docs rule"))))
                (turns (append
                        (mapcar (lambda (case)
                                  (list (list :tool-call (car case)
@@ -129,6 +137,566 @@
                        (should (= (length texts) (length (caddr case))))
                        (cl-loop for text in texts for rule in (caddr case) do
                                 (should (string-suffix-p (concat "\n\n" rule) text)))))))))))
+
+(ert-deftest benedict-project-lazy-instructions-publish-only-new-files ()
+  "Directory hops publish only newly discovered instruction files."
+  (benedict-project-context-test--with-project root
+    (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule")
+                     ("b/AGENTS.md" "b rule") ("a/file" "a") ("b/file" "b")
+                     ("c/file" "c")))
+      (benedict-project-context-test--write (expand-file-name (car entry) root) (cadr entry)))
+    (let* ((session (benedict-project-context-test--session root))
+           (count (lambda () (length (seq-filter #'benedict-entry-context-p
+                                                  (benedict-session-path session))))))
+      (should (= (funcall count) 1))
+      (benedict-project-record-access session (expand-file-name "c/file" root))
+      (should (= (funcall count) 1))
+      (benedict-project-record-access session (expand-file-name "a/file" root))
+      (should (= (funcall count) 2))
+      (should-not (string-match-p "root rule" (benedict-entry-text (car (last (benedict-session-path session))))))
+      (benedict-project-record-access session (expand-file-name "b/file" root))
+      (should (= (funcall count) 3))
+      (benedict-project-record-access session (expand-file-name "a/file" root))
+      (benedict-project-record-access session root)
+      (should (= (funcall count) 3)))))
+
+(ert-deftest benedict-project-lazy-empty-root-does-not-publish ()
+  "An empty project publishes no instruction notes when moving around."
+  (benedict-project-context-test--with-project root
+    (benedict-project-context-test--write (expand-file-name "a/file" root) "a")
+    (let ((session (benedict-project-context-test--session root)))
+      (benedict-project-record-access session (expand-file-name "a/file" root))
+      (should-not (seq-filter #'benedict-entry-context-p (benedict-session-path session))))))
+
+(ert-deftest benedict-project-lazy-batched-access-publishes-once ()
+  "Repeated reads and a blocked write in one turn publish a new rule once."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (dolist (entry '(("AGENTS.md" "root") ("a/AGENTS.md" "nested") ("a/file" "before")))
+        (benedict-project-context-test--write (expand-file-name (car entry) root) (cadr entry)))
+      (let ((path (expand-file-name "a/file" root)))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call read-file (:path ,path) :id "r1")
+                               (:tool-call read-file (:path ,path) :id "r2")
+                               (:tool-call write-file (:path ,path :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done"))))))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "read and write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (notes (seq-filter (lambda (entry)
+                                      (and (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                                           (string-match-p "nested" (benedict-entry-text entry))))
+                                    (plist-get request :entries))))
+            (should (= 1 (length notes)))
+            (should (plist-get (benedict-project-context-test--result request "w") :error-p))
+            (should (equal (plist-get (benedict-files-read path) :content) "before"))))))))
+
+(ert-deftest benedict-project-lazy-approved-batch-publishes-once ()
+  "Approved batched mutations with a recovery journal publish a new rule once."
+  (dolist (kind '(read-and-write two-writes))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-store-dir _store-dir
+        (benedict-project-context-test--with-project root
+          (dolist (entry '(("AGENTS.md" "root") ("a/AGENTS.md" "nested")
+                           ("a/f" "before") ("a/g" "before")))
+            (benedict-project-context-test--write (expand-file-name (car entry) root) (cadr entry)))
+          (let* ((f (expand-file-name "a/f" root))
+                 (g (expand-file-name "a/g" root))
+                 (id (secure-hash 'sha256 "before"))
+                 (calls (pcase kind
+                          ('read-and-write
+                           `((:tool-call read-file (:path ,f) :id "r1")
+                             (:tool-call write-file (:path ,f :content "after"
+                                                      :expected_identity ,id) :id "w1")))
+                          ('two-writes
+                           `((:tool-call write-file (:path ,f :content "after"
+                                                      :expected_identity ,id) :id "w1")
+                             (:tool-call write-file (:path ,g :content "after"
+                                                      :expected_identity ,id) :id "w2")))))
+                 (script (benedict-provider-fake-script (list calls '((:text "done")))))
+                 (model (benedict-provider-fake-model script))
+                 (configure (lambda (s)
+                              (benedict-project-attach-instructions s root)
+                              (benedict-approvals-attach
+                               s root nil
+                               (lambda (request respond)
+                                 (funcall respond (benedict-approval-request-id request) 'allow-once)))
+                              (setf (benedict-session-tool-selection s)
+                                    benedict-project-context-test--file-tools)))
+                 session)
+            (unwind-protect
+                (progn
+                  (setq session (benedict-distro-new-session
+                                 :directory root :model model :configure configure))
+                  (benedict-test-with-manual-defer
+                    (benedict-session-submit session "batch")
+                    (benedict-test-drain))
+                  (should-not (benedict-session-last-error session))
+                  (let* ((request (cadr (benedict-provider-fake-requests script)))
+                         (notes (seq-filter (lambda (entry)
+                                              (and (benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                                                   (string-match-p "nested" (benedict-entry-text entry))))
+                                            (plist-get request :entries))))
+                    (should (= 1 (length notes)))
+                    (should (plist-get (benedict-project-context-test--result request "w1") :error-p))
+                    (when (eq kind 'two-writes)
+                      (should (plist-get (benedict-project-context-test--result request "w2") :error-p)))
+                    (should (equal (plist-get (benedict-files-read f) :content) "before"))
+                    (should (equal (plist-get (benedict-files-read g) :content) "before"))))
+              (when session (benedict-store-close-session session)))))))))
+
+(ert-deftest benedict-project-lazy-alias-origins-are-durable ()
+  "Different symlinks to one instruction file publish distinct origins."
+  (benedict-project-context-test--with-project root
+    (let ((real (expand-file-name "shared/rules.md" root)))
+      (benedict-project-context-test--write real "shared rule")
+      (dolist (dir '("a" "b"))
+        (benedict-project-context-test--write (expand-file-name (concat dir "/file") root) "data")
+        (make-symbolic-link real (expand-file-name (concat dir "/AGENTS.md") root)))
+      (let ((session (benedict-project-context-test--session root)))
+        (benedict-project-record-access session (expand-file-name "a/file" root))
+        (benedict-project-record-access session (expand-file-name "b/file" root))
+        (should (= 2 (length (seq-filter #'benedict-entry-context-p
+                                          (benedict-session-path session)))))))))
+
+(ert-deftest benedict-project-lazy-second-alias-removal-after-fork-blocks-mutation ()
+  "A selected branch retains a second origin and reports its removal."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((real (expand-file-name "shared/rules.md" root))
+             (a (expand-file-name "a/file" root)) (b (expand-file-name "b/file" root))
+             (link (expand-file-name "b/AGENTS.md" root)))
+        (benedict-project-context-test--write real "shared rule")
+        (dolist (target (list a b))
+          (benedict-project-context-test--write target "before")
+          (make-symbolic-link real (expand-file-name "AGENTS.md" (file-name-directory target))))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,b :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done"))))))
+          (benedict-project-record-access session a)
+          (benedict-project-record-access session b)
+          (let ((head (benedict-session-head session)))
+            (benedict-session-note session "branch marker")
+            (benedict-session-fork session head))
+          (let ((first t))
+            (benedict-session-add-hook
+             session 'benedict-request-prepare-functions
+             (lambda (request next _fail)
+               (when first (setq first nil) (delete-file link))
+               (funcall next request) nil) 0))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (should (plist-get (benedict-project-context-test--result
+                              (cadr (benedict-provider-fake-requests script)) "w") :error-p))
+          (should (equal (plist-get (benedict-files-read b) :content) "before")))))))
+
+(ert-deftest benedict-project-lazy-alias-removal-after-resume-blocks-mutation ()
+  "Resumed histories, including compacted histories, retain alias origins."
+  (dolist (compact '(nil t))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-store-dir store-dir
+        (benedict-project-context-test--with-project root
+          (let* ((real (expand-file-name "shared/rules.md" root))
+                 (a (expand-file-name "a/file" root)) (b (expand-file-name "b/file" root))
+                 (link (expand-file-name "b/AGENTS.md" root))
+                 (script (benedict-provider-fake-script
+                          `(((:tool-call write-file (:path ,b :content "after"
+                                                           :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                            ((:text "done")))))
+                 (model (benedict-provider-fake-model script))
+                 (configure (lambda (s)
+                              (benedict-project-attach-instructions s root)
+                              (benedict-compact-attach s)
+                              (setf (benedict-session-tool-selection s)
+                                    benedict-project-context-test--file-tools)))
+                 session)
+            (unwind-protect
+                (progn
+                  (benedict-project-context-test--write real "shared rule")
+                  (dolist (target (list a b))
+                    (benedict-project-context-test--write target "before")
+                    (make-symbolic-link real (expand-file-name "AGENTS.md" (file-name-directory target))))
+                  (setq session (benedict-distro-new-session :directory root :model model :configure configure))
+                  (benedict-project-record-access session a)
+                  (benedict-project-record-access session b)
+                  (when compact
+                    (let* ((store (benedict-store-for-session session))
+                           (path (benedict-session-path session))
+                           (notes (seq-filter (lambda (entry)
+                                                (and (benedict-entry-note-p entry)
+                                                     (benedict-entry-context-p entry))) path)))
+                      (benedict-store-publish-summary
+                       store (copy-tree (benedict-store-cursor store)) (benedict-session-head session)
+                       (mapcar #'benedict-entry-id path) nil (mapcar #'benedict-entry-id notes)
+                       (benedict-entry-create :role 'note :content "safe summary" :meta '(:context t)))))
+                  (let ((id (benedict-session-id session)))
+                    (benedict-store-close-session session)
+                    (setq session (benedict-distro-resume-session id :model model :configure configure)))
+                  (let ((first t))
+                    (benedict-session-add-hook
+                     session 'benedict-request-prepare-functions
+                     (lambda (request next _fail)
+                       (when first (setq first nil) (delete-file link))
+                       (funcall next request) nil) 0))
+                  (benedict-test-with-manual-defer
+                    (benedict-session-submit session "write")
+                    (benedict-test-drain))
+                  (should-not (benedict-session-last-error session))
+                  (should (plist-get (benedict-project-context-test--result
+                                      (cadr (benedict-provider-fake-requests script)) "w") :error-p))
+                  (should (equal (plist-get (benedict-files-read b) :content) "before")))
+              (when session (benedict-store-close-session session)))))))))
+
+(ert-deftest benedict-project-lazy-second-alias-removal-blocks-mutation ()
+  "Removing a second alias is reported and blocks a write under that alias."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((real (expand-file-name "shared/rules.md" root))
+             (a (expand-file-name "a/file" root))
+             (b (expand-file-name "b/file" root))
+             (link (expand-file-name "b/AGENTS.md" root)))
+        (benedict-project-context-test--write real "shared rule")
+        (dolist (target (list a b))
+          (benedict-project-context-test--write target "before")
+          (make-symbolic-link real (expand-file-name "AGENTS.md" (file-name-directory target))))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,b :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:tool-call write-file (:path ,b :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "retry"))
+                              ((:text "done")))))
+                     (first t))
+          (benedict-project-record-access session a)
+          (let ((head (benedict-session-head session)))
+            (benedict-project-record-access session b)
+            (should-not (equal head (benedict-session-head session))))
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (when first (setq first nil) (delete-file link))
+             (funcall next request) nil) 0)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w"))
+                 (wire (benedict-api-openai-responses--build request (plist-get request :model))))
+            (should (plist-get result :error-p))
+            (should (string-match-p "No longer active" wire))
+            (should (string-match-p (regexp-quote link) wire))
+            (should-not (plist-get (benedict-project-context-test--result
+                                    (nth 2 (benedict-provider-fake-requests script)) "retry") :error-p))
+            (should (equal (plist-get (benedict-files-read b) :content) "after"))
+            (let ((head (benedict-session-head session)))
+              (benedict-project-record-access session a)
+              (should (equal head (benedict-session-head session))))))))))
+
+(ert-deftest benedict-project-lazy-batched-alias-removal-blocks-mutation ()
+  "A discovered alias removed before queued publication still blocks a write."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((real (expand-file-name "shared/rules.md" root))
+             (a (expand-file-name "a/file" root))
+             (b (expand-file-name "b/file" root))
+             (link (expand-file-name "b/AGENTS.md" root)))
+        (benedict-project-context-test--write real "shared rule")
+        (dolist (target (list a b))
+          (benedict-project-context-test--write target "before")
+          (make-symbolic-link real (expand-file-name "AGENTS.md" (file-name-directory target))))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call read-file (:path ,a) :id "a")
+                               (:tool-call read-file (:path ,b) :id "b")
+                               (:tool-call write-file (:path ,b :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done"))))))
+          (benedict-session-add-hook
+           session 'benedict-tool-end-functions
+           (lambda (_session invocation _result)
+             (when (equal (benedict-invocation-id invocation) "b") (delete-file link))))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "read and write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w")))
+            (should (plist-get result :error-p))
+            (should (string-match-p "No longer active" (format "%S" (plist-get request :entries))))
+            (should (equal (plist-get (benedict-files-read b) :content) "before"))))))))
+
+(ert-deftest benedict-project-lazy-restored-alias-removal-blocks-again ()
+  "Restoring and deleting an alias again requires a new reconsideration."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((real (expand-file-name "shared/rules.md" root))
+             (a (expand-file-name "a/file" root))
+             (b (expand-file-name "b/file" root))
+             (link (expand-file-name "b/AGENTS.md" root)))
+        (benedict-project-context-test--write real "shared rule")
+        (dolist (target (list a b))
+          (benedict-project-context-test--write target "before")
+          (make-symbolic-link real (expand-file-name "AGENTS.md" (file-name-directory target))))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,b :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "one"))
+                              ((:text "first"))
+                              ((:tool-call write-file (:path ,b :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "two"))
+                              ((:text "second")))))
+                     (delete-next t))
+          (benedict-project-record-access session a)
+          (benedict-project-record-access session b)
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (when delete-next (setq delete-next nil) (delete-file link))
+             (funcall next request) nil) 0)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "first")
+            (benedict-test-drain)
+            (make-symbolic-link real link)
+            (benedict-project-record-access session b)
+            (setq delete-next t)
+            (benedict-session-submit session "second")
+            (benedict-test-drain))
+          (let* ((requests (benedict-provider-fake-requests script))
+                 (first (benedict-project-context-test--result (nth 1 requests) "one"))
+                 (second (benedict-project-context-test--result (nth 3 requests) "two")))
+            (should (plist-get first :error-p))
+            (should (plist-get second :error-p))
+            (should (equal (plist-get (benedict-files-read b) :content) "before"))))))))
+
+(ert-deftest benedict-project-lazy-filtered-alias-retarget-blocks-mutation ()
+  "A filtered retarget update cannot authorize a write under that alias."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((old (expand-file-name "shared/old.md" root))
+             (new (expand-file-name "shared/new.md" root))
+             (a (expand-file-name "a/file" root))
+             (b (expand-file-name "b/file" root))
+             (link (expand-file-name "a/AGENTS.md" root)))
+        (benedict-project-context-test--write old "old rule")
+        (benedict-project-context-test--write new "new rule")
+        (benedict-project-context-test--write a "before")
+        (benedict-project-context-test--write b "before")
+        (make-symbolic-link old link)
+        (make-symbolic-link new (expand-file-name "b/AGENTS.md" root))
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,a :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:tool-call write-file (:path ,a :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "retry"))
+                              ((:text "done")))))
+                     (first t))
+          (benedict-project-record-access session a)
+          (benedict-project-record-access session b)
+          (delete-file link)
+          (make-symbolic-link new link)
+          (benedict-project-record-access session a)
+          (let ((transition (benedict-session-head session)))
+            (benedict-session-add-hook
+             session 'benedict-request-prepare-functions
+             (lambda (request next _fail)
+               (when first
+                 (setq first nil request (copy-sequence request))
+                 (plist-put request :entries
+                            (seq-remove (lambda (entry) (equal (benedict-entry-id entry) transition))
+                                        (plist-get request :entries))))
+               (funcall next request) nil) 0))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w")))
+            (should (plist-get result :error-p))
+            (should (string-match-p "No longer active" (format "%S" (plist-get request :entries))))
+            (should-not (plist-get (benedict-project-context-test--result
+                                    (nth 2 (benedict-provider-fake-requests script)) "retry") :error-p))
+            (should (equal (plist-get (benedict-files-read a) :content) "after"))))))))
+
+(ert-deftest benedict-project-lazy-first-alias-removal-keeps-second-active ()
+  "Revoking one alias does not revoke another alias of the same content."
+  (benedict-project-context-test--with-project root
+    (let ((real (expand-file-name "shared/rules.md" root))
+          (a (expand-file-name "a/file" root))
+          (b (expand-file-name "b/file" root)))
+      (benedict-project-context-test--write real "shared rule")
+      (dolist (target (list a b))
+        (benedict-project-context-test--write target "data")
+        (make-symbolic-link real (expand-file-name "AGENTS.md" (file-name-directory target))))
+      (let ((session (benedict-project-context-test--session root)))
+        (benedict-project-record-access session a)
+        (benedict-project-record-access session b)
+        (delete-file (expand-file-name "a/AGENTS.md" root))
+        (benedict-project-record-access session a)
+        (let ((head (benedict-session-head session)))
+          (should (string-match-p "No longer active" (benedict-entry-text
+                                                       (car (last (benedict-session-path session))))))
+          (should (equal (mapcar (lambda (record) (plist-get record :text))
+                                 (benedict-project-active-instructions session b))
+                         '("shared rule")))
+          (should (equal head (benedict-session-head session))))))))
+
+(ert-deftest benedict-project-lazy-filtered-rule-removed-after-preparation-blocks-mutation ()
+  "A filtered known rule removed after preparation blocks the write."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let ((rules (expand-file-name "AGENTS.md" root))
+            (target (expand-file-name "file" root)))
+        (benedict-project-context-test--write rules "old rule")
+        (benedict-project-context-test--write target "before")
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,target :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done")))))
+                     (first t))
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (when first
+               (setq first nil request (copy-sequence request))
+               (plist-put request :entries
+                          (seq-remove (lambda (entry)
+                                        (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+                                      (plist-get request :entries)))
+               (delete-file rules))
+             (funcall next request) nil) 0)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w")))
+            (should (plist-get result :error-p))
+            (should (string-match-p "No longer active" (format "%S" (plist-get request :entries))))
+            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
+
+(ert-deftest benedict-project-lazy-symlink-removal-revokes-rules ()
+  "Removing an instruction symlink revokes it even if its target survives."
+  (benedict-project-context-test--with-project root
+    (let* ((real (expand-file-name "shared/rules.md" root))
+           (link (expand-file-name "a/AGENTS.md" root))
+           (target (expand-file-name "a/file" root)))
+      (benedict-project-context-test--write real "alias rule")
+      (benedict-project-context-test--write target "before")
+      (make-symbolic-link real link)
+      (let ((session (benedict-project-context-test--session root)))
+        (benedict-project-record-access session target)
+        (should (string-match-p (regexp-quote link)
+                                (benedict-entry-text (car (last (benedict-session-path session))))))
+        (delete-file link)
+        (benedict-project-record-access session target)
+        (should (string-match-p "No longer active" (benedict-entry-text
+                                                    (car (last (benedict-session-path session))))))))))
+
+(ert-deftest benedict-project-lazy-removed-symlink-blocks-mutation ()
+  "A removed instruction alias blocks a write until revocation is sent."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let* ((real (expand-file-name "shared/rules.md" root))
+             (link (expand-file-name "a/AGENTS.md" root))
+             (target (expand-file-name "a/file" root)))
+        (benedict-project-context-test--write real "alias rule")
+        (benedict-project-context-test--write target "before")
+        (make-symbolic-link real link)
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,target :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done")))))
+                     (first t))
+          (benedict-project-record-access session target)
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (when first (setq first nil) (delete-file link))
+             (funcall next request) nil) 0)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w")))
+            (should (plist-get result :error-p))
+            (should (string-match-p "No longer active" (format "%S" (plist-get request :entries))))
+            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
+
+(ert-deftest benedict-project-lazy-tampered-removal-blocks-mutation ()
+  "An invalid removal event cannot erase the previously sent rule."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let ((rules (expand-file-name "AGENTS.md" root))
+            (target (expand-file-name "file" root)))
+        (benedict-project-context-test--write rules "old rule")
+        (benedict-project-context-test--write target "before")
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,target :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done")))))
+                     (first t))
+          (delete-file rules)
+          (benedict-project-refresh-instructions session root)
+          (let ((removal (benedict-session-head session)))
+            (benedict-session-add-hook
+             session 'benedict-request-prepare-functions
+             (lambda (request next _fail)
+               (when first
+                 (setq first nil request (copy-sequence request))
+                 (plist-put request :entries
+                            (mapcar (lambda (entry)
+                                      (if (equal (benedict-entry-id entry) removal)
+                                          (benedict-entry-with entry :content "tampered") entry))
+                                    (plist-get request :entries))))
+               (funcall next request) nil) 0))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w")))
+            (should (plist-get result :error-p))
+            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
+
+(ert-deftest benedict-project-lazy-filtered-removal-blocks-mutation ()
+  "A filtered removal cannot authorize a write without reconsideration."
+  (benedict-test-with-clean-registries
+    (benedict-project-context-test--with-project root
+      (let ((rules (expand-file-name "AGENTS.md" root))
+            (target (expand-file-name "file" root)))
+        (benedict-project-context-test--write rules "old rule")
+        (benedict-project-context-test--write target "before")
+        (pcase-let* ((`(,session ,script)
+                      (benedict-project-context-test--model-session
+                       root `(((:tool-call write-file (:path ,target :content "after"
+                                                        :expected_identity ,(secure-hash 'sha256 "before")) :id "w"))
+                              ((:text "done")))))
+                     (first t))
+          (delete-file rules)
+          (benedict-session-add-hook
+           session 'benedict-request-prepare-functions
+           (lambda (request next _fail)
+             (when first
+               (setq first nil request (copy-sequence request))
+               (plist-put request :entries
+                          (seq-remove (lambda (entry)
+                                        (benedict-entry-meta-get entry :benedict-project-instruction-scope))
+                                      (plist-get request :entries))))
+             (funcall next request) nil) 0)
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "write")
+            (benedict-test-drain))
+          (let* ((request (cadr (benedict-provider-fake-requests script)))
+                 (result (benedict-project-context-test--result request "w")))
+            (should (plist-get result :error-p))
+            (should (string-match-p "No longer active" (format "%S" (plist-get request :entries))))
+            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
 
 (ert-deftest benedict-project-instructions-follow-path-precedence ()
   "Only root and ancestor instructions apply, ordered least to most specific."
@@ -169,7 +737,7 @@
           (should (= (length context) 2))
           (should (string-match-p "first" (benedict-entry-text (car context))))
           (should (string-match-p "second" (benedict-entry-text (cadr context))))
-          (should (string-match-p "replaces all earlier" (benedict-entry-text (cadr context)))))))))
+          (should (string-match-p "Superseded by changed instructions" (benedict-entry-text (cadr context)))))))))
 
 (ert-deftest benedict-project-current-request-sees-edits-and-removals ()
   "Preparation refreshes instructions in the request already being dispatched."
@@ -475,8 +1043,8 @@
                                          (benedict-entry-text entry)))
                        (benedict-session-path session))))))))
 
-(ert-deftest benedict-project-provider-dedupes-canonical-instruction-aliases ()
-  "A root alias to an applicable nested AGENTS.md reaches the provider once."
+(ert-deftest benedict-project-provider-includes-distinct-alias-origins ()
+  "A root alias and nested AGENTS.md each reach the provider."
   (benedict-test-with-clean-registries
     (benedict-project-context-test--with-project root
       (let* ((nested (expand-file-name "src/AGENTS.md" root))
@@ -495,8 +1063,8 @@
           (benedict-test-drain))
         (let ((texts (benedict-project-context-test--instruction-texts
                       (benedict-provider-fake-last-request script))))
-          (should (= (length texts) 1))
-          (should (string-match-p "one canonical rule" (car texts))))))))
+          (should (= (length texts) 2))
+          (should (seq-every-p (lambda (text) (string-match-p "one canonical rule" text)) texts)))))))
 
 (ert-deftest benedict-project-instructions-are-inert-and-precede-snapshots ()
   "Instruction text is never evaluated and enters context before a snapshot."
@@ -712,7 +1280,7 @@
       (when (equal (plist-get item :type) "message")
         (dolist (part (plist-get item :content))
           (when-let* ((text (plist-get part :text))
-                      ((string-prefix-p "Project instruction scope:" text)))
+                      ((string-prefix-p "Project instruction update:" text)))
             (push text texts)))))
     (nreverse texts)))
 
@@ -748,7 +1316,7 @@
           (should (string-match-p "nested rule" (car (last (nth 1 scopes)))))
           (should (string-match-p "b rule" (car (last (nth 3 scopes)))))
           (should-not (string-match-p "nested rule" (car (last (nth 3 scopes)))))
-          (should (string-match-p "omitted rules are no longer active" (car (last (nth 3 scopes)))))
+          (should (string-match-p "only within the discovery directory" (car (last (nth 3 scopes)))))
           (cl-loop for (first second) on bodies while second do
                    (let ((before (plist-get first :input))
                          (after (plist-get second :input)))
@@ -772,7 +1340,7 @@
                                     (seq-filter (lambda (item) (equal (plist-get item :type) "function_call_output")) items))))))))))
 
 (ert-deftest benedict-project-wire-edits-removal-and-reversion-append ()
-  "Changed, removed and restored rules append complete superseding snapshots."
+  "Changed, removed and restored rules append incremental updates."
   (benedict-test-with-clean-registries
     (benedict-project-context-test--with-project root
       (let* ((rules (expand-file-name "AGENTS.md" root))
@@ -800,10 +1368,10 @@
           (should (equal (mapcar #'length scopes) '(1 2 3 4 4)))
           (should (string-match-p "changed rule" (car (last (nth 1 scopes)))))
           (should (string-match-p "Superseded by changed instructions" (car (last (nth 1 scopes)))))
-          (should (string-match-p "No longer active (removed or outside scope)" (car (last (nth 2 scopes)))))
+          (should (string-match-p "No longer active (removed)" (car (last (nth 2 scopes)))))
           (should (string-match-p (regexp-quote (file-truename (expand-file-name "AGENTS.md" root)))
                                   (car (last (nth 1 scopes)))))
-          (should (string-match-p "No project instructions apply" (car (last (nth 2 scopes)))))
+          (should-not (string-match-p "original rule" (car (last (nth 2 scopes)))))
           (should (string-match-p "original rule" (car (last (nth 3 scopes)))))
           (cl-loop for (first second) on bodies while second do
                    (let ((before (plist-get first :input))
@@ -840,14 +1408,14 @@
                  (items (plist-get body :input))
                  (outputs (seq-filter (lambda (item)
                                         (equal (plist-get item :type) "function_call_output")) items))
-                 (scope (car (last (benedict-project-context-test--wire-scope-texts body)))))
+                 (scopes (benedict-project-context-test--wire-scope-texts body)))
             (should (equal (mapcar (lambda (item) (plist-get item :call_id)) outputs)
                            '("ra" "rb" "blocked")))
             (should (string-match-p "before" (plist-get (nth 0 outputs) :output)))
             (should (string-match-p "other" (plist-get (nth 1 outputs) :output)))
             (should (string-match-p "instructions-changed" (plist-get (nth 2 outputs) :output)))
-            (should (string-match-p "a rule" scope))
-            (should-not (string-match-p "b rule" scope))
+            (should (seq-some (lambda (scope) (string-match-p "a rule" scope)) scopes))
+            (should (seq-some (lambda (scope) (string-match-p "b rule" scope)) scopes))
             (should-not (plist-get (benedict-project-context-test--result (nth 2 requests) "allowed") :error-p))
             (should (equal (plist-get (benedict-files-read a) :content) "after"))))))))
 
@@ -892,7 +1460,7 @@
               (should (= (length scopes) 3))
               (cl-loop for scope in (cdr scopes) for rule in expected do
                        (should (string-match-p rule scope)))
-              (should (string-match-p "replaces all earlier" (car (last scopes))))
+              (should (string-match-p "only within the discovery directory" (car (last scopes))))
               (should (= (length outputs) 2))
               (dolist (output outputs)
                 (should-not (equal (plist-get output :output) "No result provided"))
@@ -906,8 +1474,8 @@
               (should (equal (plist-get (benedict-files-read a) :content) "before-a"))
               (should (equal (plist-get (benedict-files-read b) :content) "before-b")))))))))
 
-(ert-deftest benedict-project-sibling-read-does-not-authorize-an-earlier-write ()
-  "An earlier reconsideration note cannot override the final sibling scope."
+(ert-deftest benedict-project-sibling-read-preserves-write-authorization ()
+  "A sibling access does not invalidate previously delivered rules."
   (benedict-test-with-clean-registries
     (benedict-project-context-test--with-project root
       (dolist (entry '(("AGENTS.md" "root rule") ("a/AGENTS.md" "a rule")
@@ -923,18 +1491,16 @@
                        root `(((:tool-call write-file ,args :id "first")
                                (:tool-call read-file (:path ,b) :id "read"))
                               ((:tool-call write-file ,args :id "retry"))
-                              ((:tool-call write-file ,args :id "allowed"))
                               ((:text "done"))))))
           (benedict-test-with-manual-defer
             (benedict-session-submit session "write")
             (benedict-test-drain))
           (let* ((requests (benedict-provider-fake-requests script))
                  (second (benedict-project-context-test--wire (nth 1 requests)))
-                 (third (nth 2 requests)) (fourth (nth 3 requests)))
+                 (third (nth 2 requests)))
             (should (string-match-p "b rule" (car (last (benedict-project-context-test--wire-scope-texts second)))))
             (should (plist-get (benedict-project-context-test--result (nth 1 requests) "first") :error-p))
-            (should (plist-get (benedict-project-context-test--result third "retry") :error-p))
-            (should-not (plist-get (benedict-project-context-test--result fourth "allowed") :error-p))
+            (should-not (plist-get (benedict-project-context-test--result third "retry") :error-p))
             (should (equal (plist-get (benedict-files-read a) :content) "after"))))))))
 
 (ert-deftest benedict-project-aborted-access-survives-and-fork-drops-pending ()
@@ -1103,7 +1669,7 @@
               (should (equal (plist-get (benedict-files-read target) :content) "before")))))))))
 
 (ert-deftest benedict-project-empty-scope-is-stable-on-ordinary-requests ()
-  "An empty scope is sent once and does not grow across unchanged requests."
+  "An empty scope adds no notes across unchanged requests."
   (benedict-test-with-clean-registries
     (benedict-project-context-test--with-project root
       (let* ((script (benedict-provider-fake-script
@@ -1119,13 +1685,13 @@
                               (benedict-provider-fake-requests script))))
           (should (equal (mapcar (lambda (body)
                                    (length (benedict-project-context-test--wire-scope-texts body)))
-                                 bodies) '(1 1 1)))
+                                 bodies) '(0 0 0)))
           (cl-loop for (first second) on bodies while second do
                    (let ((input (plist-get first :input)))
                      (should (equal input (seq-take (plist-get second :input) (length input)))))))))))
 
-(ert-deftest benedict-project-mutation-rejects-filtered-empty-scope ()
-  "Even an empty applicable rule set must have been sent before a write."
+(ert-deftest benedict-project-mutation-allows-empty-scope ()
+  "A write without applicable rules needs no empty scope note."
   (benedict-test-with-clean-registries
     (benedict-project-context-test--with-project root
       (let ((target (expand-file-name "file" root))
@@ -1154,9 +1720,8 @@
                  (result (benedict-project-context-test--result (cadr requests) "write")))
             (should-not (benedict-project-context-test--wire-scope-texts
                          (benedict-project-context-test--wire (car requests))))
-            (should (plist-get result :error-p))
-            (should (string-match-p "instructions-changed" (plist-get result :content)))
-            (should (equal (plist-get (benedict-files-read target) :content) "before"))))))))
+            (should-not (plist-get result :error-p))
+            (should (equal (plist-get (benedict-files-read target) :content) "after"))))))))
 
 (ert-deftest benedict-project-model-mutations-compare-producing-request ()
   "Direct writes and sibling edits use the scope in the producing request."
@@ -1213,7 +1778,7 @@
             (should-not (plist-get a2 :error-p))
             (should-not (plist-get b2 :error-p))
             (should (string-match-p "a rule" (cadr (benedict-project-context-test--instruction-texts second))))
-            (should (string-match-p "b rule" (cadr (benedict-project-context-test--instruction-texts third))))
+            (should (string-match-p "b rule" (car (last (benedict-project-context-test--instruction-texts third)))))
             (should (equal (plist-get (benedict-files-read a) :content) "after"))
             (should (equal (plist-get (benedict-files-read b) :content) "after"))))))))
 
@@ -1419,21 +1984,16 @@
           (pcase-let* ((`(,session ,script)
                         (benedict-project-context-test--model-session
                          root `(((:tool-call read-file (:path ,nested)))
-                                ((:tool-call write-file (:path ,alias :content "wrong"
-                                                                :expected_identity ,identity) :id "first"))
                                 ((:tool-call write-file (:path ,alias :content "after"
-                                                                :expected_identity ,identity) :id "retry"))
+                                                                :expected_identity ,identity) :id "first"))
                                 ((:text "done"))))))
             (benedict-test-with-manual-defer
               (benedict-session-submit session "change")
               (benedict-test-drain))
             (let* ((requests (benedict-provider-fake-requests script))
                    (next (nth 2 requests))
-                   (first (benedict-project-context-test--result next "first"))
-                   (retry (benedict-project-context-test--result (nth 3 requests) "retry")))
-              (should (plist-get first :error-p))
-              (should-not (plist-get retry :error-p))
-              (should (= (length (benedict-project-context-test--instruction-texts next)) 1))
+                   (first (benedict-project-context-test--result next "first")))
+              (should-not (plist-get first :error-p))
               (should (string-match-p "root" (car (benedict-project-context-test--instruction-texts next))))
               (dolist (request requests)
                 (should-not (seq-some (lambda (text) (string-match-p "outside secret" text))

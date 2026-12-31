@@ -217,9 +217,10 @@ component unchanged."
         (file-in-directory-p path root))))
 
 (defun benedict-project--instruction-files (root path)
-  "Return applicable AGENTS.md files from ROOT outward to PATH.
+  "Return applicable AGENTS.md file pairs from ROOT outward to PATH.
 
-The root file comes first.  A nested file applies to its directory and every
+Each pair holds the discovery path and the validated canonical path.  The root
+file comes first.  A nested file applies to its directory and every
 descendant, so later entries have more specific precedence.  Signal
 `benedict-project-error' when PATH is outside ROOT."
   (let* ((root (file-name-as-directory (file-truename root)))
@@ -235,7 +236,6 @@ descendant, so later entries have more specific precedence.  Signal
                     (split-string relative "/" t)))
            (directories (list root))
            (cursor root)
-           seen
            files)
       (dolist (part parts)
         (setq cursor (file-name-as-directory (expand-file-name part cursor)))
@@ -244,26 +244,37 @@ descendant, so later entries have more specific precedence.  Signal
         (let ((candidate (expand-file-name "AGENTS.md" dir)))
           (when (file-regular-p candidate)
             (setq candidate (file-truename candidate))
-            (when (and (benedict-project--path-in-root-p candidate root)
-                       (not (member candidate seen)))
-              (push candidate seen)
-              (setq files (append files (list candidate))))))))))
+            (when (benedict-project--path-in-root-p candidate root)
+              (setq files (append files (list (cons (expand-file-name "AGENTS.md" dir)
+                                                    candidate)))))))))))
 
-(defun benedict-project--read-instruction (path)
-  "Return a persistence-safe instruction record for PATH."
+(defun benedict-project--read-instruction (file)
+  "Return a persistence-safe record for FILE's discovery and canonical paths."
   (let ((text (with-temp-buffer
-                (insert-file-contents path)
+                (insert-file-contents (cdr file))
                 (buffer-substring-no-properties (point-min) (point-max)))))
-    (list :path (file-truename path)
+    (list :path (cdr file)
+          :origin (car file)
           :identity (secure-hash 'sha256 text)
           :text text)))
+
+(defun benedict-project--origin (record)
+  "Return RECORD's discovery origin, including legacy records."
+  (or (plist-get record :origin) (plist-get record :path)))
+
+(defun benedict-project--same-instruction-p (first second)
+  "Return non-nil when FIRST and SECOND identify the same instruction origin."
+  (and (equal (benedict-project--origin first) (benedict-project--origin second))
+       (equal (plist-get first :path) (plist-get second :path))
+       (equal (plist-get first :identity) (plist-get second :identity))
+       (equal (plist-get first :text) (plist-get second :text))))
 
 (defun benedict-project--state (session)
   "Return SESSION's instruction state, creating it when necessary."
   (or (benedict-session-get session benedict-project--instructions-key)
       (benedict-session-put
        session benedict-project--instructions-key
-       (list :attached t))))
+       (list :attached t :scope nil :records nil))))
 
 (defun benedict-project--context-history (session)
   "Return SESSION's applicable context history in chronological order.
@@ -293,20 +304,114 @@ unvalidated history."
                   records "")
      "\n\nNo project instructions apply.")))
 
+(defun benedict-project--delta-text (records removed superseded &optional removed-origins restored-origins)
+  "Render RECORDS, REMOVED, SUPERSEDED, REMOVED-ORIGINS and RESTORED-ORIGINS."
+  (concat
+   "Project instruction update: Rules apply only within the discovery directory and descendants, and wherever this file is linked as AGENTS.md."
+   (when (or removed removed-origins)
+     (format "\n\nNo longer active (removed): %s"
+             (mapconcat #'identity
+                        (delete-dups (append removed (mapcar (lambda (record) (plist-get record :origin))
+                                                             removed-origins))) ", ")))
+   (when superseded
+     (format "\n\nSuperseded by changed instructions: %s" (mapconcat #'identity superseded ", ")))
+   (when restored-origins
+     (mapconcat (lambda (record)
+                  (format "\n\nRestored instruction origin %s resolves to %s (sha256 %s)."
+                          (benedict-project--origin record) (plist-get record :path)
+                          (plist-get record :identity)))
+                restored-origins ""))
+   (mapconcat (lambda (record)
+                (format "\n\nProject instructions from %s (discovered at %s):\n\n%s"
+                        (plist-get record :path) (or (plist-get record :origin) (plist-get record :path))
+                        (plist-get record :text)))
+              records "")))
+
 (defun benedict-project--scope-event (entry root)
-  "Return ENTRY's valid instruction scope for ROOT, or nil."
+  "Return ENTRY's valid instruction event for ROOT, or nil."
   (let ((event (benedict-entry-meta-get entry :benedict-project-instruction-scope)))
     (when (and (benedict-entry-note-p entry)
                (benedict-entry-context-p entry)
                (equal (plist-get event :root) root)
                (stringp (plist-get event :scope))
+               (seq-every-p (lambda (record)
+                              (and (stringp (plist-get record :path))
+                                   (stringp (plist-get record :text))
+                                   (equal (plist-get record :identity)
+                                          (secure-hash 'sha256 (plist-get record :text)))))
+                            (plist-get event :records))
                (equal (benedict-entry-content entry)
                       (benedict-entry-normalize-content
-                       (benedict-project--scope-text (plist-get event :scope)
-                                                     (plist-get event :records)
-                                                     (plist-get event :removed)
-                                                     (plist-get event :superseded)))))
+                       (if (memq (plist-get event :version) '(2 3))
+                           (benedict-project--delta-text (plist-get event :records)
+                                                         (plist-get event :removed)
+                                                         (plist-get event :superseded)
+                                                         (plist-get event :removed-origins)
+                                                         (plist-get event :restored-origins))
+                         (benedict-project--scope-text (plist-get event :scope)
+                                                       (plist-get event :records)
+                                                       (plist-get event :removed)
+                                                       (plist-get event :superseded))))))
       event)))
+
+(defun benedict-project--seen-records (entries root &optional initial)
+  "Reconstruct per-origin records in ENTRIES for ROOT, starting with INITIAL."
+  (let ((records (copy-sequence initial)) (bodies (copy-sequence initial)))
+    (dolist (entry entries records)
+      (when (benedict-entry-meta-member entry :benedict-project-instruction-scope)
+        (let ((event (benedict-project--scope-event entry root)))
+          (if (not event)
+              (setq records nil bodies nil)
+            (unless (memq (plist-get event :version) '(2 3))
+              (setq records nil bodies nil))
+            (dolist (path (plist-get event :removed))
+              (setq records (seq-remove (lambda (record) (equal path (plist-get record :path))) records)))
+            (dolist (old (plist-get event :removed-origins))
+              (setq records (seq-remove (lambda (record) (equal (benedict-project--origin old)
+                                                               (benedict-project--origin record))) records)))
+            (dolist (restored (plist-get event :restored-origins))
+              (when-let* ((body (seq-find (lambda (record)
+                                           (and (equal (plist-get record :path) (plist-get restored :path))
+                                                (equal (plist-get record :identity) (plist-get restored :identity))))
+                                         bodies)))
+                (let ((record (copy-sequence body)))
+                  (plist-put record :origin (benedict-project--origin restored))
+                  (setq records (seq-remove (lambda (old) (equal (benedict-project--origin old)
+                                                                (benedict-project--origin record))) records))
+                  (setq records (append records (list record))))))
+            (dolist (record (plist-get event :records))
+              (push record bodies)
+              (setq records (seq-remove (lambda (old) (equal (benedict-project--origin old)
+                                                            (benedict-project--origin record))) records))
+              (setq records (append records (list record))))))))))
+
+(defun benedict-project--removed-records (entries root)
+  "Reconstruct removed records in ENTRIES for ROOT, indexed by discovery origin."
+  (let (active removed)
+    (dolist (entry entries removed)
+      (when-let* ((event (benedict-project--scope-event entry root)))
+        (unless (memq (plist-get event :version) '(2 3)) (setq active nil removed nil))
+        (dolist (path (plist-get event :removed))
+          (let* ((old (or (seq-find (lambda (record) (equal path (plist-get record :path))) active)
+                          (cdr (seq-find (lambda (item) (equal path (plist-get (cdr item) :path)))
+                                         removed))))
+                 (origin (or (plist-get old :origin) path)))
+            (setq active (seq-remove (lambda (record) (equal path (plist-get record :path))) active))
+            (setq removed (cons (cons origin old) (assoc-delete-all origin removed)))))
+        (dolist (record (plist-get event :removed-origins))
+          (let ((origin (benedict-project--origin record)))
+            (setq active (seq-remove (lambda (old) (equal origin (benedict-project--origin old))) active))
+            (setq removed (cons (cons origin record) (assoc-delete-all origin removed)))))
+        (dolist (record (append (plist-get event :restored-origins) (plist-get event :records)))
+          (let ((origin (benedict-project--origin record)))
+            (setq active (cons record (seq-remove (lambda (old) (equal origin (benedict-project--origin old))) active)))
+            (setq removed (assoc-delete-all origin removed))))))))
+
+(defun benedict-project--origin-current-p (record)
+  "Return non-nil if RECORD's discovery origin still resolves to its file."
+  (let ((origin (benedict-project--origin record)))
+    (and (file-regular-p origin)
+         (equal (file-truename origin) (plist-get record :path)))))
 
 (defun benedict-project--latest-scope (entries root)
   "Return ENTRIES' latest instruction scope for ROOT, or nil if invalid.
@@ -317,45 +422,54 @@ Do not fall back to an earlier scope when the latest event is invalid."
                       (reverse entries))))
     (benedict-project--scope-event entry root)))
 
+(defun benedict-project--refresh-instructions (session path &optional sent head)
+  "Refresh SESSION at PATH against SENT records and history after HEAD."
+  (let* ((root (or (benedict-session-get session :benedict-project-root)
+                   (signal 'benedict-project-error (list "Session has no captured project root"))))
+         (root (file-name-as-directory (file-truename root)))
+         (history (benedict-project--context-history session))
+         (state (benedict-session-get session benedict-project--instructions-key))
+         (target (or path (plist-get state :scope)
+                     (plist-get (benedict-project--latest-scope history root) :scope) root))
+         (canonical (benedict-project--canonical-path target))
+         (scope (file-name-as-directory
+                 (if (file-directory-p canonical) canonical (file-name-directory canonical))))
+         (records (mapcar #'benedict-project--read-instruction
+                          (benedict-project--instruction-files root target)))
+         (subsequent (and sent (if head (cdr (seq-drop-while
+                                              (lambda (entry) (not (equal (benedict-entry-id entry) head)))
+                                              history)) history)))
+         (seen (if sent (benedict-project--seen-records subsequent root (cdr sent))
+                 (benedict-project--seen-records history root)))
+         changes removed superseded)
+    (dolist (old seen)
+      (unless (benedict-project--origin-current-p old) (push old removed)))
+    (dolist (record records)
+      (let ((old (seq-find (lambda (item) (equal (benedict-project--origin item)
+                                                 (benedict-project--origin record))) seen)))
+        (unless (and old (benedict-project--same-instruction-p old record))
+          (when old (push (benedict-project--origin old) superseded))
+          (push record changes))))
+    (setq changes (nreverse changes) removed (nreverse removed) superseded (nreverse superseded))
+    (when state (setf (plist-get state :scope) scope (plist-get state :records) records))
+    (when (or changes removed)
+      (benedict-session-note
+       session (benedict-project--delta-text changes nil superseded removed)
+       (list :context t :source 'benedict-project
+             :benedict-project-instruction-scope
+             (list :version 3 :root root :scope scope :records changes
+                   :removed nil :removed-origins removed :superseded superseded))))
+    records))
+
 (defun benedict-project-refresh-instructions (session &optional path)
   "Mutate SESSION by refreshing PATH's instructions; return applicable records.
 
-PATH defaults to the most recent selected scope, or the captured root.  Append a
-contextual scope event when the applicable scope or contents change.  Each event
-supersedes earlier project instructions, including removed rules.  Instruction
-contents are inert text and do not grant permissions.  Refreshing does not
-attach instruction handling; use `benedict-project-attach-instructions' for that.
+PATH defaults to the most recently accessed scope, or the captured root.  Publish
+only newly discovered, changed, or removed files as contextual instruction
+updates.  Instruction text is inert and does not grant permissions.  Refreshing
+does not attach handling; use `benedict-project-attach-instructions' for that.
 Signal `benedict-project-error' for a missing session root or out-of-root PATH."
-  (let* ((root (or (benedict-session-get session :benedict-project-root)
-                   (signal 'benedict-project-error
-                           (list "Session has no captured project root"))))
-         (root (file-name-as-directory (file-truename root)))
-         (history (benedict-project--context-history session))
-         (previous (benedict-project--latest-scope history root))
-         (target (or path (plist-get previous :scope) root))
-         (canonical (benedict-project--canonical-path target))
-         (scope (file-name-as-directory
-                 (if (file-directory-p canonical) canonical
-                   (file-name-directory canonical))))
-         (records (mapcar #'benedict-project--read-instruction
-                          (benedict-project--instruction-files root target))))
-    (unless (and previous (equal scope (plist-get previous :scope))
-                 (equal records (plist-get previous :records)))
-      (let (removed superseded)
-        (dolist (old (plist-get previous :records))
-          (let ((current (seq-find (lambda (record)
-                                     (equal (plist-get record :path) (plist-get old :path)))
-                                   records)))
-            (cond ((null current) (push (plist-get old :path) removed))
-                  ((not (equal old current)) (push (plist-get old :path) superseded)))))
-        (setq removed (nreverse removed) superseded (nreverse superseded))
-        (benedict-session-note
-         session (benedict-project--scope-text scope records removed superseded)
-         (list :context t :source 'benedict-project
-               :benedict-project-instruction-scope
-               (list :root root :scope scope :records records
-                     :removed removed :superseded superseded)))))
-    records))
+  (benedict-project--refresh-instructions session path))
 
 (defconst benedict-project--context-queue-key :benedict-project-context-queue
   "Session property holding ordered, run-local context publications.")
@@ -401,7 +515,9 @@ Signal `benedict-project-error' for a missing session root or out-of-root PATH."
   "Discard SESSION's pending context on an explicit branch change."
   (when-let* ((queue (benedict-session-get session benedict-project--context-queue-key)))
     (cl-incf (plist-get queue :generation))
-    (setf (plist-get queue :events) nil (plist-get queue :run) nil)))
+    (setf (plist-get queue :events) nil (plist-get queue :run) nil))
+  (when-let* ((state (benedict-session-get session benedict-project--instructions-key)))
+    (setf (plist-get state :scope) nil (plist-get state :records) nil)))
 
 (defun benedict-project--install-context-queue (session)
   "Install ordered context publication hooks on SESSION."
@@ -412,12 +528,53 @@ Signal `benedict-project-error' for a missing session root or out-of-root PATH."
   (benedict-session-add-hook session 'benedict-head-change-functions
                              #'benedict-project--context-forked))
 
+(defun benedict-project--publish-access (session path observed)
+  "Publish SESSION's OBSERVED records for PATH and refresh the current files."
+  (let* ((root (file-name-as-directory (file-truename (benedict-session-get session :benedict-project-root))))
+         (scope (file-name-as-directory
+                 (if (file-directory-p path) path (file-name-directory path))))
+         (state (benedict-session-get session benedict-project--instructions-key))
+         (queue (benedict-session-get session benedict-project--context-queue-key))
+         (generation (plist-get queue :generation))
+         (seen (benedict-project--seen-records (benedict-project--context-history session) root))
+         changes superseded)
+    (dolist (record observed)
+      (let ((old (seq-find (lambda (item) (equal (benedict-project--origin item)
+                                                 (benedict-project--origin record))) seen)))
+        (unless (and old (benedict-project--same-instruction-p old record))
+          (when old (push (benedict-project--origin old) superseded))
+          (push record changes))))
+    (setq changes (nreverse changes) superseded (nreverse superseded))
+    (when changes
+      (benedict-session-note
+       session (benedict-project--delta-text changes nil superseded)
+       (list :context t :source 'benedict-project
+             :benedict-project-instruction-scope
+             (list :version 3 :root root :scope scope :records changes
+                   :removed nil :removed-origins nil :superseded superseded))))
+    (when (and (eq state (benedict-session-get session benedict-project--instructions-key))
+               (equal generation (plist-get queue :generation)))
+      (benedict-project-refresh-instructions session path))))
+
 (defun benedict-project--select-instructions (session scope)
   "Select SCOPE for SESSION, queueing publication during a run."
   (if (benedict-session-run session)
-      (benedict-project--queue-context session benedict-project--instructions-key
-                                       #'benedict-project-refresh-instructions scope)
+      (let* ((root (benedict-session-get session :benedict-project-root))
+             (records (mapcar #'benedict-project--read-instruction
+                              (benedict-project--instruction-files root scope))))
+        (benedict-project--queue-context session benedict-project--instructions-key
+                                         #'benedict-project--publish-access scope records))
     (benedict-project-refresh-instructions session scope)))
+
+(defun benedict-project--pending-instructions (session)
+  "Return instruction observations queued for SESSION's current run."
+  (let ((queue (benedict-session-get session benedict-project--context-queue-key)) result)
+    (when (eq (benedict-session-run session) (plist-get queue :run))
+      (dolist (event (reverse (plist-get queue :events)))
+        (when (and (eq (nth 2 event) #'benedict-project--publish-access)
+                   (eq (nth 1 event) (benedict-session-get session (car event))))
+          (setq result (append result (cadr (nth 3 event)))))))
+    result))
 
 (defun benedict-project-record-access (session path)
   "Update SESSION's instruction scope for a structured access to PATH.
@@ -427,33 +584,82 @@ outside the captured root selects only the root scope, never outside rules.
 PATH may be a file or the requested directory of a search.  Signal
 `benedict-project-error' if the captured project root is unavailable."
   (when (benedict-session-get session benedict-project--instructions-key)
-    (let ((root (or (benedict-session-get session :benedict-project-root)
-                    (signal 'benedict-project-error
-                            (list "Session has no captured project root")))))
-      (benedict-project--select-instructions
-       session (if (benedict-project--path-in-root-p path root) path root)))))
+    (let* ((root (or (benedict-session-get session :benedict-project-root)
+                     (signal 'benedict-project-error
+                             (list "Session has no captured project root"))))
+           (scope (if (benedict-project--path-in-root-p path root) path root)))
+      (benedict-project--select-instructions session scope))))
 
 (defun benedict-project-check-mutation (session path)
   "Mutate SESSION on a rules mismatch and return a reconsideration plist.
 
 PATH is the final canonical target.  Outside-root targets use only root rules.
-Only the latest complete scope event actually sent in the producing request can
-authorize a mutation.  On mismatch select the scope for the next request and
-leave PATH unchanged.  Return nil when discovery is unattached or rules match.
-Signal `benedict-project-error' if the root is unavailable."
+Each applicable current rule must be present in the producing request's actual
+context.  Stale removed rules must also be revoked there.  On mismatch publish
+updates for the next request and leave PATH unchanged.  Return nil when discovery
+is unattached or rules match.  Signal `benedict-project-error' if root is unavailable."
   (when (benedict-session-get session benedict-project--instructions-key)
     (let* ((root (or (benedict-session-get session :benedict-project-root)
-                     (signal 'benedict-project-error
-                             (list "Session has no captured project root"))))
+                     (signal 'benedict-project-error (list "Session has no captured project root"))))
            (root (file-name-as-directory (file-truename root)))
            (scope (if (benedict-project--path-in-root-p path root) path root))
            (records (mapcar #'benedict-project--read-instruction
                             (benedict-project--instruction-files root scope)))
            (run (benedict-session-run session))
-           (sent (and run (benedict-project--latest-scope
-                           (benedict-run-request-entries run) root))))
-      (unless (and sent (equal records (plist-get sent :records)))
-        (benedict-project--select-instructions session scope)
+           (entries (and run (benedict-run-request-entries run)))
+           (sent (and run (benedict-project--seen-records entries root)))
+           (invalid (seq-some (lambda (entry)
+                                (and (benedict-entry-meta-member entry :benedict-project-instruction-scope)
+                                     (not (benedict-project--scope-event entry root))))
+                              entries))
+           (sent-removed (benedict-project--removed-records entries root))
+           (history (benedict-project--context-history session))
+           (head (and history (benedict-entry-id (car (last history)))))
+           (pending (benedict-project--pending-instructions session))
+           (missing-removed
+            (seq-filter
+             (lambda (old)
+               (let* ((record (cdr old))
+                      (origin (and record (or (plist-get record :origin) (car old)))))
+                 (and origin (not (assoc (car old) sent-removed))
+                      (not (seq-some (lambda (current) (equal (benedict-project--origin current) (car old))) records))
+                      (benedict-project--path-in-root-p scope (file-name-directory origin)))))
+             (benedict-project--removed-records history root)))
+           (known (append (benedict-project--seen-records history root) sent))
+           (stale (append
+                   (seq-filter (lambda (record)
+                                 (let ((origin (benedict-project--origin record)))
+                                   (and (not (assoc origin sent-removed))
+                                        (not (benedict-project--origin-current-p record))
+                                        (benedict-project--path-in-root-p scope
+                                         (file-name-directory origin)))))
+                               known)
+                   (seq-filter (lambda (record)
+                                 (and (not (benedict-project--origin-current-p record))
+                                      (benedict-project--path-in-root-p
+                                       scope (file-name-directory (benedict-project--origin record)))))
+                               pending))))
+      (unless (and run (not stale) (not invalid) (not missing-removed)
+                   (seq-every-p (lambda (record)
+                                  (seq-some (lambda (old) (benedict-project--same-instruction-p old record))
+                                            sent))
+                                records))
+        (when (and run invalid)
+          (let* ((valid (seq-filter (lambda (entry) (benedict-project--scope-event entry root)) entries))
+                 (prior (benedict-project--seen-records valid root)))
+            (benedict-project--queue-context session benedict-project--instructions-key
+                                             #'benedict-project--refresh-instructions scope (cons t prior)
+                                             head)))
+        (if run
+            (benedict-project--queue-context session benedict-project--instructions-key
+                                             #'benedict-project--refresh-instructions scope
+                                             (cons t (seq-uniq (append stale (mapcar #'cdr missing-removed) sent)
+                                                               (lambda (a b) (equal (benedict-project--origin a)
+                                                                                     (benedict-project--origin b)))))
+                                             head)
+          (benedict-project--refresh-instructions session scope
+                                                  (cons t (append stale (mapcar #'cdr missing-removed) sent))
+                                                  head))
         (list :status 'instructions-changed :path path
               :instruction-paths (mapcar (lambda (record) (plist-get record :path)) records)
               :action "Reconsider the mutation after reading the project instructions in this request.")))))
@@ -462,17 +668,25 @@ Signal `benedict-project-error' if the root is unavailable."
   "Return active instruction records for SESSION, refreshing when PATH is given.
 
 When PATH is non-nil, refresh and return only records applicable to that path.
-Each returned plist contains `:path', `:identity', and the inert `:text'.
+Each returned plist contains canonical `:path', discovery `:origin', `:identity',
+and the inert `:text'.
 Signal `benedict-project-error' when PATH is outside the captured root."
   (copy-tree
    (if path
        (benedict-project-refresh-instructions session path)
-     (when-let* (((benedict-session-get session benedict-project--instructions-key))
+     (when-let* ((state (benedict-session-get session benedict-project--instructions-key))
                  (root (benedict-session-get session :benedict-project-root)))
-       (plist-get (benedict-project--latest-scope
-                   (benedict-project--context-history session)
-                   (file-name-as-directory (file-truename root)))
-                  :records)))))
+       (if (plist-get state :scope)
+           (plist-get state :records)
+           (let* ((history (benedict-project--context-history session))
+                  (root (file-name-as-directory (file-truename root)))
+                  (scope (plist-get (benedict-project--latest-scope history root) :scope)))
+             (when scope
+               (seq-filter (lambda (record)
+                             (benedict-project--path-in-root-p
+                              scope (file-name-directory (or (plist-get record :origin)
+                                                             (plist-get record :path)))))
+                           (benedict-project--seen-records history root)))))))))
 
 (defun benedict-project--context-event-p (entry)
   "Return non-nil if ENTRY is a project-scope or skill event."
