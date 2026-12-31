@@ -1087,7 +1087,7 @@
     (let* ((store (benedict-store-for-session session))
            (page-dir (benedict-store-file store)))
       (should (file-directory-p page-dir))
-      (should (file-exists-p (expand-file-name "root" page-dir)))
+      (should (file-exists-p (expand-file-name "root.page" page-dir)))
       (should (file-in-directory-p page-dir (getenv "XDG_DATA_HOME")))
       (benedict-store-close-session workspace))
     (with-temp-file (expand-file-name "session-id" user-emacs-directory)

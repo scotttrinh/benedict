@@ -139,8 +139,8 @@
         (benedict-store-race-test--stop right)))))
 
 (ert-deftest benedict-store-race-killed-at-publication-barriers ()
-  "A killed writer exposes only linked records, never its staging file."
-  (dolist (case '(("before-link" nil t) ("after-link" t t) ("before-ack" t nil)))
+  "A killed writer exposes only complete appended records without staging files."
+  (dolist (case '(("before-link" nil nil) ("after-link" t nil) ("before-ack" t nil)))
     (pcase-let ((`(,mode ,published ,staged) case))
       (benedict-test-with-store-dir directory
         (let* ((source (benedict-store-open "race" :directory directory))
@@ -187,13 +187,16 @@
                (entry (benedict-transcript-append
                        (benedict-store-transcript store)
                        (benedict-entry-create :role 'user :content "uncertain")))
-               (real-link (symbol-function 'add-name-to-file))
+               (real-write (symbol-function 'write-region))
                (real-publish (symbol-function 'benedict-store--publish)))
-          (cl-letf (((symbol-function 'add-name-to-file)
-                     (lambda (&rest args)
-                       (when (eq mode 'before-link) (signal 'file-error '("injected")))
-                       (prog1 (apply real-link args)
-                         (when (eq mode 'after-link) (signal 'file-error '("injected"))))))
+          (cl-letf (((symbol-function 'write-region)
+                     (lambda (start end filename &optional append &rest rest)
+                       (if (and append (string-suffix-p ".page" filename))
+                           (progn
+                             (when (eq mode 'before-link) (signal 'file-error '("injected")))
+                             (prog1 (apply real-write start end filename append rest)
+                               (when (eq mode 'after-link) (signal 'file-error '("injected")))))
+                         (apply real-write start end filename append rest))))
                     ((symbol-function 'benedict-store--publish)
                      (lambda (&rest args)
                        (prog1 (apply real-publish args)

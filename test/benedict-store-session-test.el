@@ -140,65 +140,50 @@ The transcript never supplies executable state."
           (should (equal (benedict-session-head session)
                          "page-round-trip-e0001@root"))
           (benedict-store-append store (car (benedict-session-path session)))
-          (should-not (file-exists-p (expand-file-name "root.2" page-dir)))
-          (let ((root (expand-file-name "root" page-dir))
-                (event (expand-file-name "root.1" page-dir)))
-            (should (file-exists-p root))
-            (should (file-exists-p event))
+          (let ((root-page (expand-file-name "root.page" page-dir)))
+            (should (file-exists-p root-page))
+            (should-not (file-exists-p (expand-file-name "root" page-dir)))
+            (should-not (file-exists-p (expand-file-name "root.1" page-dir)))
             (should (= (logand (file-modes page-dir) #o777) #o700))
-            (should (= (logand (file-modes root) #o777) #o600))
-            (should (= (logand (file-modes event) #o777) #o600))
-            (let ((header (with-temp-buffer
-                            (insert-file-contents root)
-                            (read (current-buffer))))
-                  (record (with-temp-buffer
-                            (insert-file-contents event)
-                            (read (current-buffer)))))
-              (should (= (plist-get header :format) 2))
+            (should (= (logand (file-modes root-page) #o777) #o600))
+            (let* ((records (car (benedict-store--read-page root-page "root")))
+                   (header (caar records))
+                   (header-bytes (cadr (car records)))
+                   (record (car (nth 1 records)))
+                   (entry-bytes (cadr (nth 1 records))))
+              (should (= (length records) 2))
+              (should (= (plist-get header :format) 3))
               (should (eq (plist-get header :kind) 'root))
               (should (equal (plist-get header :session-id) "page-round-trip"))
               (should (equal (plist-get header :page) "root"))
               (should (eq (plist-get record :type) 'entry))
               (should (equal (plist-get record :prev)
-                             (list "root" 0
-                                   (with-temp-buffer
-                                     (set-buffer-multibyte nil)
-                                     (insert-file-contents-literally root)
-                                     (secure-hash 'sha256 (current-buffer))))))))
-          (should (equal (benedict-entry-text
-                          (car (benedict-transcript-path
-                                (benedict-store-load "page-round-trip"
-                                                     :directory directory))))
-                         "first"))
-          (let ((header-bytes (with-temp-buffer
-                                (insert-file-contents-literally
-                                 (expand-file-name "root" page-dir))
-                                (buffer-string)))
-                (entry-bytes (with-temp-buffer
-                               (insert-file-contents-literally
-                                (expand-file-name "root.1" page-dir))
-                               (buffer-string))))
-            (benedict-store-close store)
-            (should (file-exists-p (expand-file-name "root.2" page-dir)))
-            (let ((seal (with-temp-buffer
-                          (insert-file-contents (expand-file-name "root.2" page-dir))
-                          (read (current-buffer)))))
-              (should (eq (plist-get seal :type) 'seal))
-              (should (equal (plist-get seal :prev)
-                             (list "root" 1 (secure-hash 'sha256 entry-bytes)))))
-            (should (equal header-bytes
-                           (with-temp-buffer
-                             (insert-file-contents-literally
-                              (expand-file-name "root" page-dir))
-                             (buffer-string))))
-            (should (equal entry-bytes
-                           (with-temp-buffer
-                             (insert-file-contents-literally
-                              (expand-file-name "root.1" page-dir))
-                             (buffer-string))))
-            (should (equal (benedict-transcript-head
-                            (benedict-store-load "page-round-trip" :directory directory))
-                           "page-round-trip-e0001@root"))))))))
+                             (list "root" 0 (secure-hash 'sha256 header-bytes))))
+              (should (equal (benedict-entry-text
+                              (car (benedict-transcript-path
+                                    (benedict-store-load "page-round-trip"
+                                                         :directory directory))))
+                             "first"))
+              (let ((prefix-bytes (with-temp-buffer
+                                    (set-buffer-multibyte nil)
+                                    (insert-file-contents-literally root-page)
+                                    (buffer-string))))
+                (benedict-store-close store)
+                (let* ((after-bytes (with-temp-buffer
+                                      (set-buffer-multibyte nil)
+                                      (insert-file-contents-literally root-page)
+                                      (buffer-string)))
+                       (after-records (car (benedict-store--read-page root-page "root")))
+                       (seal (car (nth 2 after-records))))
+                  (should (= (length after-records) 3))
+                  (should (eq (plist-get seal :type) 'seal))
+                  (should (equal (plist-get seal :prev)
+                                 (list "root" 1 (secure-hash 'sha256 entry-bytes))))
+                  (should (equal (substring after-bytes 0 (length prefix-bytes))
+                                 prefix-bytes))
+                  (should (equal (benedict-transcript-head
+                                  (benedict-store-load "page-round-trip" :directory directory))
+                                 "page-round-trip-e0001@root")))))))))))
 
 (ert-deftest benedict-store-session-fork-publishes-a-successor-only-for-a-move ()
   "An actual fork publishes a successor header and switches entry namespaces."
@@ -216,11 +201,11 @@ The transcript never supplies executable state."
               (benedict-session-fork session (benedict-session-head session))
               (should (equal before (directory-files page-dir nil "\\`[^.]"))))
             (benedict-session-fork session first)
-            (let* ((headers (directory-files page-dir t "\\`[0-9a-f]\\{32\\}\\.0\\'"))
+            (let* ((headers (directory-files page-dir t "\\`[0-9a-f]\\{32\\}\\.page\\'"))
                    (header (and (= (length headers) 1)
-                                (with-temp-buffer
-                                  (insert-file-contents (car headers))
-                                  (read (current-buffer)))))
+                                (caar (car (benedict-store--read-page
+                                            (car headers)
+                                            (file-name-base (car headers)))))))
                    (page (plist-get header :page)))
               (should header)
               (should (eq (plist-get header :kind) 'fork))
@@ -285,7 +270,7 @@ The transcript never supplies executable state."
           (let* ((tip (car (benedict-store-snapshot-tips
                             (benedict-store-snapshot "stale" :directory directory))))
                  (before (directory-files page-dir nil "\\`[^.]")))
-            (with-temp-file (expand-file-name "root.1" page-dir)
+            (with-temp-file (expand-file-name "root.page" page-dir)
               (insert "(:prev nil :type entry :entry nil)\n"))
             (should-error (benedict-store-continue tip) :type 'benedict-store-error)
             (should (equal before (directory-files page-dir nil "\\`[^.]")))))))))
@@ -392,15 +377,31 @@ The transcript never supplies executable state."
                  (session (benedict-session-create
                            :transcript (benedict-store-transcript store) :store store))
                  (page-dir (expand-file-name "damaged.pages" directory))
-                 (first (expand-file-name "root.1" page-dir))
-                 (seal (expand-file-name "root.2" page-dir)))
+                 (root-page (expand-file-name "root.page" page-dir)))
             (benedict-session-note session "first")
             (benedict-store-close store)
-            (pcase damage
-              ('gap (delete-file first))
-              ('bad-link (with-temp-file seal (insert "(:prev nil :type seal)\n")))
-              ('after-seal (copy-file first (expand-file-name "root.3" page-dir)))
-              ('permissions (set-file-modes first #o644)))
+            (let* ((records (car (benedict-store--read-page root-page "root")))
+                   (frame (lambda (bytes)
+                            (concat (number-to-string (length bytes)) "\n" bytes "\n"))))
+              (pcase damage
+                ('gap
+                 (let ((coding-system-for-write 'no-conversion))
+                   (write-region (concat (funcall frame (cadr (nth 0 records)))
+                                         (funcall frame (cadr (nth 2 records))))
+                                 nil root-page nil 'silent)))
+                ('bad-link
+                 (let* ((bad-text (benedict-store--print-record '(:prev nil :type seal)))
+                        (bad-bytes (encode-coding-string (substring bad-text 0 -1) 'utf-8-emacs-unix))
+                        (coding-system-for-write 'no-conversion))
+                   (write-region (concat (funcall frame (cadr (nth 0 records)))
+                                         (funcall frame (cadr (nth 1 records)))
+                                         (funcall frame bad-bytes))
+                                 nil root-page nil 'silent)))
+                ('after-seal
+                 (let ((coding-system-for-write 'no-conversion))
+                   (write-region (funcall frame (cadr (nth 1 records)))
+                                 nil root-page t 'silent)))
+                ('permissions (set-file-modes root-page #o644))))
             (ert-info ((format "damage: %s" damage))
               (should-error (benedict-store-load "damaged" :directory directory)
                             :type 'benedict-store-error))))))))
@@ -414,11 +415,14 @@ The transcript never supplies executable state."
           (let* ((store (benedict-store-open "failure" :directory directory))
                  (session (benedict-session-create
                            :transcript (benedict-store-transcript store) :store store))
-                 (link (symbol-function 'add-name-to-file)))
-            (cl-letf (((symbol-function 'add-name-to-file)
-                       (lambda (&rest args)
-                         (when published (apply link args))
-                         (signal 'file-error '("Injected publication failure")))))
+                 (write (symbol-function 'write-region)))
+            (cl-letf (((symbol-function 'write-region)
+                       (lambda (start end filename &optional append &rest args)
+                         (if (and append (string-suffix-p ".page" filename))
+                             (progn
+                               (when published (apply write start end filename append args))
+                               (signal 'file-error '("Injected publication failure")))
+                           (apply write start end filename append args)))))
               (should-error (benedict-session-note session "uncertain")
                             :type 'file-error))
             (should-error (benedict-session-note session "do not retry")
@@ -437,29 +441,34 @@ The transcript never supplies executable state."
       (benedict-store-close store))))
 
 (ert-deftest benedict-store-session-stage-writes-disable-lockfiles ()
-  "Snapshots can run while a private staging file is being written."
+  "Snapshots can run while a private staging file or append is being written."
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir directory
       (benedict-store-session-test--installed
-        (let* ((store (benedict-store-open "lockfiles" :directory directory))
-               (session (benedict-session-create
-                         :transcript (benedict-store-transcript store) :store store))
-               (write (symbol-function 'write-region))
+        (let* ((write (symbol-function 'write-region))
                (create-lockfiles t)
-               observed)
+               observed-stage observed-append)
           (cl-letf (((symbol-function 'write-region)
-                     (lambda (start end filename &rest args)
-                       (if (string-prefix-p ".benedict-stage-" (file-name-nondirectory filename))
-                           (progn
-                             (should-not create-lockfiles)
-                             (prog1 (apply write start end filename args)
-                               (should (benedict-store-snapshot "lockfiles" :directory directory))
-                               (setq observed t)))
-                         (apply write start end filename args)))))
-            (benedict-session-note session "written"))
-          (should observed)
-          (should create-lockfiles)
-          (benedict-store-close store))))))
+                     (lambda (start end filename &optional append &rest args)
+                       (cond
+                        ((string-prefix-p ".benedict-stage-" (file-name-nondirectory filename))
+                         (should-not create-lockfiles)
+                         (prog1 (apply write start end filename append args)
+                           (setq observed-stage t)))
+                        ((and append (string-suffix-p ".page" filename))
+                         (should-not create-lockfiles)
+                         (prog1 (apply write start end filename append args)
+                           (should (benedict-store-snapshot "lockfiles" :directory directory))
+                           (setq observed-append t)))
+                        (t (apply write start end filename append args))))))
+            (let* ((store (benedict-store-open "lockfiles" :directory directory))
+                   (session (benedict-session-create
+                             :transcript (benedict-store-transcript store) :store store)))
+              (benedict-session-note session "written")
+              (benedict-store-close store)))
+          (should observed-stage)
+          (should observed-append)
+          (should create-lockfiles))))))
 
 (ert-deftest benedict-store-session-survives-a-round-trip ()
   "A run with tool calls reloads from disk as the same tree with the same head."

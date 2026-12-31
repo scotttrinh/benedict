@@ -683,19 +683,35 @@ turns stay on the current page. Resolve
 `benedict/sessions` under `xdg-data-home` at call time unless overridden.
 Discover sessions only from `<session-id>.pages/` directories. Ignore and leave
 `<session-id>.eld` files untouched, including when a page directory shares the ID.
-Within `<session-id>.pages/`, `root` names the initial page via its header.
-Continuation headers use `<page>.0`, events use `<page>.<n>` with consecutive
-decimal ordinals starting at 1. Reserve `root` as the initial page ID. Each
-file holds exactly one `prin1` plist in `utf-8-emacs-unix`. File boundaries
-frame records, even when symbols contain newlines. Reject trailing data.
+
+Format 3 stores each page as a single append-only file within
+`<session-id>.pages/`: `root.page` for the initial page and `<page>.page` for
+each continuation page (32 lowercase hex digits). Reserve `root` as the initial
+page ID. Each record in a `.page` file is framed in `utf-8-emacs-unix` bytes as:
+
+```text
+<byte-length>\n<exact-prin1-bytes>\n
+```
+
+where `<byte-length>` is the unsigned decimal byte length of
+`<exact-prin1-bytes>` (one `prin1` plist, framed unambiguously even when symbols
+contain literal newlines), followed by a single LF. Reject trailing garbage or
+malformed framing. Ordinal 0 is the first record (header); subsequent records
+have consecutive decimal ordinals starting at 1:
 
 ```elisp
-(:format 2 :session-id S :page P :n 0 :kind KIND :base CURSOR :head H)
+(:format 3 :session-id S :page P :n 0 :kind KIND :base CURSOR :head H)
 (:prev CURSOR :type entry :entry ENTRY)
 (:prev CURSOR :type seal)
 ```
 
-A cursor is `(page ordinal sha256-of-exact-file-bytes)` within one conversation.
+Readers also support legacy format 2 pages (`root`, `<page>.0`, `<page>.<n>`,
+one `prin1` plist per file) without rewriting them. New pages and continuations
+always write format 3 `.page` files, and may pin a format 2 `:base` cursor.
+
+A cursor is `(page ordinal sha256-of-exact-record-bytes)` within one
+conversation (for format 2, the exact file bytes; for format 3, the exact
+`<exact-prin1-bytes>` payload).
 The base cursor pins all history consumed, including branches outside the
 starting head's path. The header kind determines how to start replay:
 
@@ -728,25 +744,32 @@ require a recorded agent configuration to be inspected or resumed.
 #### Publication
 
 Require a private local directory, exclusive creation and atomic no-replace hard
-links. Reject unsafe path components, symlink escapes, remote handlers and
-unsupported operations. Network and synced directories are unsupported, even
-when mounted locally. Create directories as 0700 and files as 0600 from birth.
+links for page headers. Reject unsafe path components, symlink escapes, remote
+handlers and unsupported operations. Network and synced directories are
+unsupported, even when mounted locally. Create directories as 0700 and files as
+0600 from birth.
 Reserve a new conversation by exclusive directory creation. Publish the root
-header before any entries. An empty reservation is incomplete, never a reusable
-ID. Claim each subsequent page by publishing its header exclusively. Never
-reopen a page for writing.
+header (`root.page`) before any entries. An empty reservation is incomplete,
+never a reusable ID. Claim each subsequent page (`<page>.page`) by publishing
+its header exclusively. Never reopen an existing page for writing.
 
-For each record, write a private sibling temporary file exclusively with
-`create-lockfiles` bound to nil, close it, verify the bytes and decoded record,
-then call `add-name-to-file` with overwrite nil. The link is publication. Unlink
-only the writer's own temporary name.
-Ignore staging names on replay. Never modify a linked inode. Acknowledge only
-after successful publication. A crash after linking can leave an unacknowledged
-but authoritative event. Never retry it blindly. A write error or uncertain
-publication retires the handle, reports failure and blocks further dispatch
-until reload. A cleanup error cannot undo publication. Serialize callbacks
-within a writer and reject reentrant writes. Close once after pending writes,
-seal and retire. A crash needs no takeover, truncation or lock recovery.
+For a page header (ordinal 0), write the framed record to a private sibling
+temporary file exclusively with `create-lockfiles` bound to nil, close it,
+verify the bytes and decoded record, then call `add-name-to-file` with overwrite
+nil to claim `<page>.page`. The link is publication. Unlink only the writer's
+own temporary name. Ignore staging names on replay.
+
+For subsequent events on an owned page (ordinal ≥ 1), verify the serialized
+bytes and round-trip decode before writing, then append the framed record
+`<byte-length>\n<exact-prin1-bytes>\n` to `<page>.page` with `create-lockfiles`
+nil and `write-region-inhibit-fsync` nil. Acknowledge only after successful
+publication. A crash during or after an append can leave an unacknowledged or
+truncated trailing record; never overwrite earlier bytes or retry blindly. A
+write error or uncertain publication retires the handle, reports failure and
+blocks further dispatch until reload. A cleanup error cannot undo publication.
+Serialize callbacks within a writer and reject reentrant writes. Close once
+after pending writes, seal and retire. A crash needs no takeover, truncation or
+lock recovery (continuation starts a fresh page from the last valid cursor).
 
 P3 covers Emacs process failure. Request file sync on every write. Neither
 readability nor successful publication proves a caller saw success or that

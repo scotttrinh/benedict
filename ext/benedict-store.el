@@ -46,8 +46,12 @@
 
 ;;;; Configuration
 
-(defconst benedict-store-page-format-version 2
-  "Format version of immutable page headers.")
+(defconst benedict-store-page-format-version 3
+  "Format version of newly written immutable page headers.
+Readers also support legacy format 2 per-record pages.")
+
+(defconst benedict-store--read-retry-count 3
+  "Number of retries when reading a `.page' file that shows a trailing error.")
 
 (defcustom benedict-store-directory nil
   "Directory holding Benedict session logs.
@@ -128,6 +132,17 @@ When CREATE is non-nil, create a missing directory with private modes."
         (signal 'benedict-store-error (list "Store directory is not private" directory))))
     directory))
 
+(defun benedict-store--page-file (directory page)
+  "Return the Format 3 `.page' path in DIRECTORY for PAGE."
+  (expand-file-name (concat page ".page") directory))
+
+(defun benedict-store--legacy-record-path (directory page ordinal)
+  "Return the legacy Format 2 record path in DIRECTORY of PAGE at ORDINAL."
+  (expand-file-name (if (and (equal page "root") (zerop ordinal))
+                        "root"
+                      (format "%s.%d" page ordinal))
+                    directory))
+
 (defun benedict-store--print-record (form)
   "Return FORM serialized according to the page record format."
   (let ((print-length nil) (print-level nil) (print-circle t)
@@ -135,8 +150,8 @@ When CREATE is non-nil, create a missing directory with private modes."
         (print-quoted t) (float-output-format nil))
     (concat (prin1-to-string form) "\n")))
 
-(defun benedict-store--read-record (file)
-  "Return (FORM BYTES) from one immutable record FILE.
+(defun benedict-store--read-private-bytes (file)
+  "Return literal unibyte contents of regular, private, local FILE.
 Signal `benedict-store-error' on malformed, nonlocal, or unsafe input."
   (benedict-store--local-path file)
   (unless (and (not (file-symlink-p file)) (file-regular-p file))
@@ -145,54 +160,153 @@ Signal `benedict-store-error' on malformed, nonlocal, or unsafe input."
     (unless (and (= (file-attribute-user-id attributes) (user-uid))
                  (zerop (logand (file-modes file) #o077)))
       (signal 'benedict-store-error (list "Record is not private" file))))
-  (let ((bytes (with-temp-buffer
-                 (set-buffer-multibyte nil)
-                 (insert-file-contents-literally file)
-                 (buffer-string))))
-    (condition-case err
-        (let* ((text (decode-coding-string bytes 'utf-8-emacs-unix))
-               (form (with-temp-buffer
-                       (insert text)
-                       (goto-char (point-min))
-                       (let ((result (read (current-buffer))))
-                         (skip-chars-forward " \t\r\n\f")
-                         (unless (eobp) (error "Trailing data"))
-                         result))))
-          (unless (equal bytes (encode-coding-string text 'utf-8-emacs-unix))
-            (error "Invalid encoded bytes"))
-          (list form bytes))
-      (error (signal 'benedict-store-error (list "Invalid record" file err))))))
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file)
+    (buffer-string)))
+
+(defun benedict-store--decode-payload (bytes context)
+  "Decode unibyte BYTES as one `utf-8-emacs-unix' form and return (FORM BYTES).
+Signal `benedict-store-error' with CONTEXT on invalid encoding, syntax, or
+trailing data."
+  (condition-case err
+      (let* ((text (decode-coding-string bytes 'utf-8-emacs-unix))
+             (form (with-temp-buffer
+                     (insert text)
+                     (goto-char (point-min))
+                     (let ((result (read (current-buffer))))
+                       (skip-chars-forward " \t\r\n\f")
+                       (unless (eobp) (error "Trailing data"))
+                       result))))
+        (unless (equal bytes (encode-coding-string text 'utf-8-emacs-unix))
+          (error "Invalid encoded bytes"))
+        (list form bytes))
+    (error (signal 'benedict-store-error (list "Invalid record" context err)))))
+
+(defun benedict-store--parse-page-bytes (bytes file page)
+  "Parse Format 3 framed records from unibyte BYTES for PAGE in FILE.
+Return (RECORDS . DIAGNOSTIC), where RECORDS is a list of (FORM PAYLOAD-BYTES)
+pairs in ordinal order and DIAGNOSTIC is nil when clean or a plist describing
+the first malformed or truncated trailing record."
+  (let ((total (length bytes))
+        (pos 0)
+        (ordinal 0)
+        records diagnostic)
+    (when (zerop total)
+      (setq diagnostic (list :file file :page page :offset 0
+                             :ordinal 0 :reason 'truncated-frame)))
+    (while (and (< pos total) (not diagnostic))
+      (let ((lf (string-match "\n" bytes pos)))
+        (if (not lf)
+            (setq diagnostic (list :file file :page page :offset pos
+                                   :ordinal ordinal :reason 'truncated-frame))
+          (let ((len-str (substring bytes pos lf)))
+            (if (not (string-match-p "\\`\\(0\\|[1-9][0-9]*\\)\\'" len-str))
+                (setq diagnostic (list :file file :page page :offset pos
+                                       :ordinal ordinal :reason 'malformed-frame))
+              (let* ((len (string-to-number len-str))
+                     (payload-start (1+ lf))
+                     (payload-end (+ payload-start len))
+                     (frame-end (1+ payload-end)))
+                (cond
+                 ((> frame-end total)
+                  (setq diagnostic (list :file file :page page :offset pos
+                                         :ordinal ordinal :reason 'truncated-frame)))
+                 ((not (eql (aref bytes payload-end) ?\n))
+                  (setq diagnostic (list :file file :page page :offset pos
+                                         :ordinal ordinal :reason 'malformed-frame)))
+                 (t
+                  (let ((payload (substring bytes payload-start payload-end)))
+                    (condition-case err
+                        (push (benedict-store--decode-payload payload file) records)
+                      (benedict-store-error
+                       (setq diagnostic (list :file file :page page :offset pos
+                                              :ordinal ordinal :reason 'invalid-record
+                                              :detail (cdr err))))))
+                  (unless diagnostic
+                    (setq pos frame-end)
+                    (cl-incf ordinal))))))))))
+    (cons (nreverse records) diagnostic)))
+
+(defun benedict-store--read-page (file page &optional allow-partial)
+  "Return (RECORDS . DIAGNOSTIC) from Format 3 `.page' FILE for PAGE.
+Retries up to `benedict-store--read-retry-count' times when a trailing parse
+error occurs, to handle transient mid-append reads.  When ALLOW-PARTIAL is nil,
+signal `benedict-store-error' if any diagnostic remains after retries."
+  (let ((attempt 0)
+        result)
+    (while (<= attempt benedict-store--read-retry-count)
+      (let ((bytes (benedict-store--read-private-bytes file)))
+        (setq result (benedict-store--parse-page-bytes bytes file page)))
+      (if (or (null (cdr result))
+              (= attempt benedict-store--read-retry-count))
+          (setq attempt (1+ benedict-store--read-retry-count))
+        (cl-incf attempt)))
+    (when (and (not allow-partial) (cdr result))
+      (signal 'benedict-store-error (list "Damaged page file" file (cdr result))))
+    result))
+
+(defun benedict-store--read-record (file)
+  "Return (FORM BYTES) from one immutable Format 2 record FILE.
+Signal `benedict-store-error' on malformed, nonlocal, or unsafe input."
+  (benedict-store--decode-payload (benedict-store--read-private-bytes file) file))
 
 (defun benedict-store--publish (file form page ordinal &optional link-state)
-  "Publish FORM at FILE and return its (PAGE ORDINAL DIGEST) cursor.
-LINK-STATE, when non-nil, is a one-cell list tracking uncertain publication."
+  "Publish FORM at Format 3 `.page' FILE and return (PAGE ORDINAL DIGEST).
+For ORDINAL 0 (page header), write to a private sibling staging file with
+`create-lockfiles' nil and `write-region-inhibit-fsync' nil, verify by
+read-back, and publish exclusively with `add-name-to-file' overwrite nil.
+For ORDINAL >= 1 (events), verify in memory and append directly to FILE.
+LINK-STATE, when non-nil, is a one-cell list tracking uncertain header link.
+Signal `benedict-store-page-collision' if a header already exists, or
+`benedict-store-error' on verification or file-safety failure."
   (let* ((text (benedict-store--print-record form))
-         (bytes (encode-coding-string text 'utf-8-emacs-unix))
-         (temporary (with-file-modes #o600
-                      (make-temp-file
-                       (expand-file-name ".benedict-stage-"
-                                         (file-name-directory file)))))
-         (coding-system-for-write 'utf-8-emacs-unix)
+         (payload-text (substring text 0 -1))
+         (payload-bytes (encode-coding-string payload-text 'utf-8-emacs-unix))
+         (framed-bytes (concat (number-to-string (length payload-bytes)) "\n"
+                               payload-bytes "\n"))
+         (coding-system-for-write 'no-conversion)
          (create-lockfiles nil)
          (write-region-inhibit-fsync nil))
-    (unwind-protect
-        (progn
-          (write-region text nil temporary nil 'no-message)
-          (pcase-let ((`(,decoded ,actual) (benedict-store--read-record temporary)))
-            (unless (and (equal bytes actual)
-                         (equal text (benedict-store--print-record decoded)))
-              (signal 'benedict-store-error (list "Record verification failed" file))))
-          (when link-state (setcar link-state t))
-          (condition-case err
-              (add-name-to-file temporary file nil)
-            (file-already-exists
-             (if (and (file-exists-p file) (not (file-equal-p temporary file)))
-                 (progn
-                   (when link-state (setcar link-state nil))
-                   (signal 'benedict-store-page-collision (list file)))
-               (signal (car err) (cdr err)))))
-          (list page ordinal (secure-hash 'sha256 bytes)))
-      (ignore-errors (delete-file temporary)))))
+    (if (zerop ordinal)
+        (let ((temporary (with-file-modes #o600
+                           (make-temp-file
+                            (expand-file-name ".benedict-stage-"
+                                              (file-name-directory file))))))
+          (unwind-protect
+              (progn
+                (write-region framed-bytes nil temporary nil 'no-message)
+                (pcase-let* ((`(,records . ,diag) (benedict-store--read-page temporary page)))
+                  (when (or diag (/= (length records) 1))
+                    (signal 'benedict-store-error (list "Record verification failed" file)))
+                  (pcase-let ((`(,decoded ,actual) (car records)))
+                    (unless (and (equal payload-bytes actual)
+                                 (equal text (benedict-store--print-record decoded)))
+                      (signal 'benedict-store-error (list "Record verification failed" file)))))
+                (when link-state (setcar link-state t))
+                (condition-case err
+                    (add-name-to-file temporary file nil)
+                  (file-already-exists
+                   (if (and (file-exists-p file) (not (file-equal-p temporary file)))
+                       (progn
+                         (when link-state (setcar link-state nil))
+                         (signal 'benedict-store-page-collision (list file)))
+                     (signal (car err) (cdr err)))))
+                (list page ordinal (secure-hash 'sha256 payload-bytes)))
+            (ignore-errors (delete-file temporary))))
+      (pcase-let ((`(,decoded ,actual) (benedict-store--decode-payload payload-bytes file)))
+        (unless (and (equal payload-bytes actual)
+                     (equal text (benedict-store--print-record decoded)))
+          (signal 'benedict-store-error (list "Record verification failed" file))))
+      (benedict-store--local-path file)
+      (unless (and (not (file-symlink-p file)) (file-regular-p file))
+        (signal 'benedict-store-error (list "Page file is not a regular file" file)))
+      (let ((attributes (file-attributes file 'integer)))
+        (unless (and (= (file-attribute-user-id attributes) (user-uid))
+                     (zerop (logand (file-modes file) #o077)))
+          (signal 'benedict-store-error (list "Page file is not private" file))))
+      (write-region framed-bytes nil file t 'no-message)
+      (list page ordinal (secure-hash 'sha256 payload-bytes)))))
 
 (cl-defstruct (benedict-store (:constructor benedict-store--create) (:copier nil))
   "A writable handle on one immutable conversation page."
@@ -222,7 +336,7 @@ for an existing reservation.  Never reopen existing history."
        (signal 'benedict-store-session-collision (cdr err))))
     (benedict-transcript-set-namespace transcript "root")
     (let ((cursor (benedict-store--publish
-                   (expand-file-name "root" page-dir)
+                   (benedict-store--page-file page-dir "root")
                    (list :format benedict-store-page-format-version
                          :session-id session-id :page "root" :n 0
                          :kind 'root :base nil :head nil)
@@ -247,8 +361,7 @@ Retry definite ID collisions; propagate other file errors.  Signal
   "Publish event FORM on STORE and update its cursor."
   (let* ((page (car (benedict-store-cursor store)))
          (ordinal (1+ (nth 1 (benedict-store-cursor store))))
-         (file (expand-file-name (format "%s.%d" page ordinal)
-                                 (benedict-store-file store))))
+         (file (benedict-store--page-file (benedict-store-file store) page)))
     (setf (benedict-store-cursor store)
           (benedict-store--publish file form page ordinal))))
 
@@ -307,7 +420,7 @@ The caller owns STORE's writer state."
     (while (and (not cursor) (< attempts 128))
       (cl-incf attempts)
       (let* ((page (benedict-store--new-page-name))
-             (file (expand-file-name (concat page ".0") (benedict-store-file store))))
+             (file (benedict-store--page-file (benedict-store-file store) page)))
         (unless (or (not (string-match-p "\\`[0-9a-f]\\{32\\}\\'" page))
                     (cl-some (lambda (entry)
                                (equal page (benedict-entry-id-namespace
@@ -508,24 +621,57 @@ Treat this struct and its cursor and reasons as immutable."
        (string-match-p "\\`[0-9a-f]\\{64\\}\\'" (nth 2 cursor))))
 
 (defun benedict-store--record-path (directory page ordinal)
-  "Return the path in DIRECTORY of PAGE at ORDINAL."
-  (expand-file-name (if (and (equal page "root") (zerop ordinal))
-                        "root"
-                      (format "%s.%d" page ordinal))
-                    directory))
+  "Return the path in DIRECTORY of PAGE at ORDINAL.
+Returns the `.page' path for Format 3 pages and the per-record path for
+legacy Format 2 pages."
+  (let ((page-file (benedict-store--page-file directory page)))
+    (if (file-exists-p page-file)
+        page-file
+      (benedict-store--legacy-record-path directory page ordinal))))
+
+(defun benedict-store--lookup-record (directory page ordinal cache &optional allow-partial)
+  "Return (FORMAT FORM BYTES PATH) for PAGE at ORDINAL in DIRECTORY.
+CACHE is a hash table caching parsed Format 3 `.page' files and Format 2
+detection per page ID.  When ALLOW-PARTIAL is non-nil, tolerate a trailing
+error in a Format 3 `.page' file when ORDINAL falls within the valid prefix.
+Signal `benedict-store-error' if the record is missing or damaged."
+  (let ((cached (gethash page cache)))
+    (unless cached
+      (let ((page-file (benedict-store--page-file directory page)))
+        (if (file-exists-p page-file)
+            (let* ((parsed (benedict-store--read-page page-file page allow-partial))
+                   (vec (vconcat (car parsed))))
+              (setq cached (cons 3 vec)))
+          (setq cached (cons 2 nil)))
+        (puthash page cached cache)))
+    (if (eql (car cached) 3)
+        (let ((vec (cdr cached))
+              (page-file (benedict-store--page-file directory page)))
+          (when (>= ordinal (length vec))
+            (signal 'benedict-store-error
+                    (list "Missing record ordinal" page-file ordinal)))
+          (let ((entry (aref vec ordinal)))
+            (list 3 (car entry) (cadr entry) page-file)))
+      (let* ((path (benedict-store--legacy-record-path directory page ordinal))
+             (entry (benedict-store--read-record path)))
+        (list 2 (car entry) (cadr entry) path)))))
 
 (defun benedict-store--cursor-at (directory page ordinal)
   "Return the cursor of PAGE at ORDINAL in DIRECTORY."
-  (pcase-let ((`(,_form ,bytes)
-               (benedict-store--read-record
-                (benedict-store--record-path directory page ordinal))))
-    (list page ordinal (secure-hash 'sha256 bytes))))
+  (let* ((cache (make-hash-table :test #'equal))
+         (info (benedict-store--lookup-record directory page ordinal cache)))
+    (list page ordinal (secure-hash 'sha256 (nth 2 info)))))
 
-(defun benedict-store--walk (directory session-id cursor)
+(defun benedict-store--walk (directory session-id cursor &optional cache allow-partial)
   "Return validated record positions leading to CURSOR in DIRECTORY.
-SESSION-ID identifies the conversation.  Signal `benedict-store-error' for
-invalid links, cycles, unsupported events, or malformed headers."
-  (let ((seen (make-hash-table :test #'equal)) positions)
+SESSION-ID identifies the conversation.  CACHE, when non-nil, is reused across
+records in the same walk.  ALLOW-PARTIAL, when non-nil, allows walking a
+validated prefix of a Format 3 `.page' file that has a trailing parse error.
+Signal `benedict-store-error' for invalid links, cycles, unsupported events,
+or malformed headers."
+  (let ((seen (make-hash-table :test #'equal))
+        (page-cache (or cache (make-hash-table :test #'equal)))
+        positions)
     (while cursor
       (unless (benedict-store--valid-cursor-p cursor)
         (signal 'benedict-store-error (list "Invalid cursor" cursor)))
@@ -534,10 +680,13 @@ invalid links, cycles, unsupported events, or malformed headers."
       (puthash cursor t seen)
       (let* ((page (nth 0 cursor))
              (ordinal (nth 1 cursor))
-             (path (benedict-store--record-path directory page ordinal))
-             (record-and-bytes (benedict-store--read-record path))
-             (record (car record-and-bytes))
-             (digest (secure-hash 'sha256 (cadr record-and-bytes)))
+             (info (benedict-store--lookup-record directory page ordinal
+                                                  page-cache allow-partial))
+             (format (nth 0 info))
+             (record (nth 1 info))
+             (bytes (nth 2 info))
+             (path (nth 3 info))
+             (digest (secure-hash 'sha256 bytes))
              previous)
         (unless (equal digest (nth 2 cursor))
           (signal 'benedict-store-error (list "Cursor digest mismatch" cursor)))
@@ -548,7 +697,7 @@ invalid links, cycles, unsupported events, or malformed headers."
                                             (eq (plist-get record :kind) 'summary))
                                        '(:format :session-id :page :n :kind :base :head :entry)
                                      '(:format :session-id :page :n :kind :base :head)))
-                           (eql (plist-get record :format) benedict-store-page-format-version)
+                           (eql (plist-get record :format) format)
                            (equal (plist-get record :session-id) session-id)
                            (equal (plist-get record :page) page)
                            (eql (plist-get record :n) 0)
@@ -595,11 +744,14 @@ SUMMARY is non-nil only for an ordinal-zero summary header."
       ((benedict-entry-error benedict-transcript-error)
        (signal 'benedict-store-error (list "Invalid entry" at err))))))
 
-(defun benedict-store--replay (directory session-id cursor)
+(defun benedict-store--replay (directory session-id cursor &optional cache allow-partial)
   "Replay CURSOR in DIRECTORY for SESSION-ID and return its transcript.
-Signal `benedict-store-error' for malformed entries or impossible moves."
+CACHE, when non-nil, is reused across record lookups.  ALLOW-PARTIAL, when
+non-nil, allows replaying a validated prefix of a Format 3 `.page' file that
+has a trailing parse error.  Signal `benedict-store-error' for malformed
+entries or impossible moves."
   (let ((transcript (benedict-transcript-create :session-id session-id)))
-    (dolist (position (benedict-store--walk directory session-id cursor))
+    (dolist (position (benedict-store--walk directory session-id cursor cache allow-partial))
       (let* ((at (car position)) (record (cdr position))
              (page (car at)) (ordinal (nth 1 at)))
         (if (zerop ordinal)
@@ -634,74 +786,150 @@ Signal `benedict-store-error' for malformed entries or impossible moves."
     transcript))
 
 (defun benedict-store--page-tips (directory session-id page-dir)
-  "Validate PAGE-DIR and return its page tip candidates for SESSION-ID.
-DIRECTORY is the canonical parent store directory."
-  (let ((pages (make-hash-table :test #'equal)) candidates)
+  "Validate PAGE-DIR and return (TIPS . DIAGNOSTICS) for SESSION-ID.
+DIRECTORY is the canonical parent store directory.  Format 3 `.page' files with
+a valid prefix and a truncated or malformed trailing record contribute their
+validated prefix tip with `'damaged' in `reasons' and a diagnostic entry.
+Signal `benedict-store-error' on missing headers, invalid schemas, conflicting
+page formats, seals with trailing records, or damaged legacy Format 2 records."
+  (let ((pages (make-hash-table :test #'equal))
+        (cache (make-hash-table :test #'equal))
+        candidates diagnostics)
     (dolist (name (directory-files page-dir nil nil t))
       (cond
        ((member name '("." "..")) nil)
        ((string-prefix-p ".benedict-stage-" name) nil)
-       ((equal name "root") (push 0 (gethash "root" pages)))
+       ((string-match "\\`\\(root\\|[0-9a-f]\\{32\\}\\)\\.page\\'" name)
+        (let ((page (match-string 1 name)))
+          (when (and (gethash page pages) (not (eq (gethash page pages) 'page)))
+            (signal 'benedict-store-error (list "Conflicting page formats" page)))
+          (puthash page 'page pages)))
+       ((equal name "root")
+        (when (eq (gethash "root" pages) 'page)
+          (signal 'benedict-store-error (list "Conflicting page formats" "root")))
+        (push 0 (gethash "root" pages)))
        ((string-match "\\`\\(root\\|[0-9a-f]\\{32\\}\\)\\.\\(0\\|[1-9][0-9]*\\)\\'" name)
         (let ((page (match-string 1 name)) (ordinal (string-to-number (match-string 2 name))))
           (when (and (equal page "root") (zerop ordinal))
             (signal 'benedict-store-error (list "Invalid root header name" name)))
+          (when (eq (gethash page pages) 'page)
+            (signal 'benedict-store-error (list "Conflicting page formats" page)))
           (push ordinal (gethash page pages))))
        (t (signal 'benedict-store-error (list "Unsupported page record" name)))))
     (unless (gethash "root" pages)
-      (if (file-exists-p (benedict-store--record-path page-dir "root" 0))
-          (puthash "root" '(0) pages)
-        (signal 'benedict-store-error (list "Missing root header" page-dir))))
+      (cond
+       ((file-exists-p (benedict-store--page-file page-dir "root"))
+        (puthash "root" 'page pages))
+       ((file-exists-p (benedict-store--legacy-record-path page-dir "root" 0))
+        (puthash "root" '(0) pages))
+       (t (signal 'benedict-store-error (list "Missing root header" page-dir)))))
+    ;; Populate Format 3 cache entries first so walks can inspect prefixes.
     (maphash
-     (lambda (page ordinals)
-       (setq ordinals (sort ordinals #'<))
-       ;; Replay resolves predecessors directly; the listing can omit them.
-       (let* ((ordinal (car (last ordinals)))
-              (cursor (benedict-store--cursor-at page-dir page ordinal))
-              (record (car (benedict-store--read-record
-                            (benedict-store--record-path page-dir page ordinal))))
-              (seal (and (> ordinal 0)
-                         (benedict-store--record-keys-p record '(:prev :type))
-                         (eq (plist-get record :type) 'seal))))
-         (when seal
-           (let ((previous (plist-get record :prev)))
-             (unless (and (benedict-store--valid-cursor-p previous)
-                          (equal (car previous) page)
-                          (= (nth 1 previous) (1- ordinal)))
-               (signal 'benedict-store-error (list "Invalid seal link" cursor)))
-             (setq cursor previous)))
-         (let ((transcript (benedict-store--replay page-dir session-id cursor)))
+     (lambda (page kind-or-ordinals)
+       (when (eq kind-or-ordinals 'page)
+         (let* ((file (benedict-store--page-file page-dir page))
+                (parsed (benedict-store--read-page file page t))
+                (records (car parsed))
+                (diag (cdr parsed)))
+           (unless records
+             (signal 'benedict-store-error
+                     (list "Damaged page header" file diag)))
+           (when diag
+             (push diag diagnostics))
+           (puthash page (cons 3 (vconcat records)) cache))))
+     pages)
+    (maphash
+     (lambda (page kind-or-ordinals)
+       (let (cursor seal reasons)
+         (if (eq kind-or-ordinals 'page)
+             (let* ((vec (cdr (gethash page cache)))
+                    (count (length vec))
+                    (page-diag (cl-find-if (lambda (d) (equal (plist-get d :page) page))
+                                           diagnostics))
+                    (last-idx (1- count)))
+               ;; Reject any record appearing after a seal.
+               (dotimes (i count)
+                 (when (and (> i 0) (not seal))
+                   (let ((rec (car (aref vec i))))
+                     (when (and (benedict-store--record-keys-p rec '(:prev :type))
+                                (eq (plist-get rec :type) 'seal))
+                       (when (< (1+ i) count)
+                         (signal 'benedict-store-error
+                                 (list "Records after seal" page (1+ i))))
+                       (when page-diag
+                         (signal 'benedict-store-error
+                                 (list "Damaged trailing bytes after seal" page page-diag)))
+                       (let ((previous (plist-get rec :prev)))
+                         (unless (and (benedict-store--valid-cursor-p previous)
+                                      (equal (car previous) page)
+                                      (= (nth 1 previous) (1- i)))
+                           (signal 'benedict-store-error
+                                   (list "Invalid seal link" page i)))
+                         (setq seal t cursor previous))))))
+               (unless seal
+                 (setq cursor (list page last-idx
+                                    (secure-hash 'sha256 (cadr (aref vec last-idx))))))
+               (setq reasons (append (when page-diag '(damaged))
+                                     (unless seal '(unsealed)))))
+           ;; Legacy Format 2 page
+           (let* ((ordinals (sort kind-or-ordinals #'<))
+                  ;; Replay resolves predecessors directly; the listing can omit them.
+                  (ordinal (car (last ordinals)))
+                  (info (benedict-store--lookup-record page-dir page ordinal cache))
+                  (record (nth 1 info))
+                  (bytes (nth 2 info)))
+             (setq cursor (list page ordinal (secure-hash 'sha256 bytes)))
+             (setq seal (and (> ordinal 0)
+                             (benedict-store--record-keys-p record '(:prev :type))
+                             (eq (plist-get record :type) 'seal)))
+             (when seal
+               (let ((previous (plist-get record :prev)))
+                 (unless (and (benedict-store--valid-cursor-p previous)
+                              (equal (car previous) page)
+                              (= (nth 1 previous) (1- ordinal)))
+                   (signal 'benedict-store-error (list "Invalid seal link" cursor)))
+                 (setq cursor previous)))
+             (setq reasons (unless seal '(unsealed)))))
+         (let ((transcript (benedict-store--replay page-dir session-id cursor cache t)))
            (push (benedict-store-tip--create
                   :directory directory :session-id session-id :cursor cursor
                   :head (benedict-transcript-head transcript) :sealed seal
-                  :reasons (unless seal '(unsealed)))
+                  :reasons reasons)
                  candidates))))
      pages)
-    (cl-remove-if
-     (lambda (tip)
-       (cl-some (lambda (other)
-                  (and (not (eq other tip))
-                       (assoc (benedict-store-tip-cursor tip)
-                              (benedict-store--walk page-dir session-id
-                                                    (benedict-store-tip-cursor other)))))
-                candidates))
-     candidates)))
+    (let ((tips (cl-remove-if
+                 (lambda (tip)
+                   (cl-some (lambda (other)
+                              (and (not (eq other tip))
+                                   (assoc (benedict-store-tip-cursor tip)
+                                          (benedict-store--walk
+                                           page-dir session-id
+                                           (benedict-store-tip-cursor other)
+                                           cache t))))
+                            candidates))
+                 candidates)))
+      (cons tips (nreverse diagnostics)))))
 
 (cl-defun benedict-store-snapshot (session-id &key directory)
   "Return a validated snapshot of SESSION-ID under DIRECTORY.
 DIRECTORY defaults to `benedict-store--directory'.  Captured names and their
 published dependencies form a validated view, not a global instant; call
 again to discover later publications.  Tips identify maximal positions by
-ancestry, with a seal marking its preceding position.  Signal
-`benedict-store-error' on damaged or unsupported page histories."
+ancestry, with a seal marking its preceding position.  When a Format 3 `.page'
+file has a valid prefix followed by a truncated or malformed trailing record,
+its validated prefix tip is surfaced with `'damaged' in `reasons' and the
+error recorded in `benedict-store-snapshot-diagnostics'.  Signal
+`benedict-store-error' on missing headers, invalid schemas, conflicting
+formats, or damaged legacy Format 2 records."
   (let* ((directory (benedict-store--private-directory
                      (or directory (benedict-store--directory))))
          (page-dir (benedict-store--page-directory session-id directory)))
     (when (file-symlink-p page-dir)
       (signal 'benedict-store-error (list "Symlinked page directory" page-dir)))
     (setq page-dir (benedict-store--private-directory page-dir))
-    (benedict-store-snapshot--create
-     :tips (benedict-store--page-tips directory session-id page-dir))))
+    (pcase-let ((`(,tips . ,diagnostics)
+                 (benedict-store--page-tips directory session-id page-dir)))
+      (benedict-store-snapshot--create :tips tips :diagnostics diagnostics))))
 
 (defun benedict-store-list (&optional directory)
   "Return validated conversation snapshots in DIRECTORY without writing.
@@ -713,8 +941,10 @@ Signal `file-error' if DIRECTORY itself cannot be listed."
     (when (file-directory-p directory)
       (dolist (file (directory-files directory t "\\.pages\\'" t))
         (condition-case nil
-            (push (benedict-store-snapshot (file-name-base file) :directory directory)
-                  snapshots)
+            (let ((snapshot (benedict-store-snapshot (file-name-base file)
+                                                     :directory directory)))
+              (unless (benedict-store-snapshot-diagnostics snapshot)
+                (push snapshot snapshots)))
           (error nil))))
     snapshots))
 
@@ -752,7 +982,8 @@ Signal `benedict-store-error' for missing summary source entries, or a
       (signal 'benedict-store-error (list "Symlinked page directory" page-dir)))
     (setq page-dir (benedict-store--private-directory page-dir))
     (let ((transcript (benedict-store--replay page-dir session-id
-                                               (benedict-store-tip-cursor tip))))
+                                              (benedict-store-tip-cursor tip)
+                                              nil t)))
       (unless (equal (benedict-transcript-head transcript) (benedict-store-tip-head tip))
         (signal 'benedict-store-error (list "Selected tip changed" tip)))
       transcript)))
@@ -779,13 +1010,14 @@ histories."
     (signal 'benedict-store-error (list "Tips belong to different conversations")))
   (let* ((id (benedict-store-tip-session-id first))
          (page-dir (benedict-store--page-directory id (benedict-store-tip-directory first)))
-         (left (benedict-store--walk page-dir id (benedict-store-tip-cursor first)))
-         (right (benedict-store--walk page-dir id (benedict-store-tip-cursor second)))
+         (cache (make-hash-table :test #'equal))
+         (left (benedict-store--walk page-dir id (benedict-store-tip-cursor first) cache t))
+         (right (benedict-store--walk page-dir id (benedict-store-tip-cursor second) cache t))
          cursor)
     (while (and left right (equal (caar left) (caar right)))
       (setq cursor (caar left) left (cdr left) right (cdr right)))
     (unless cursor (signal 'benedict-store-error (list "Tips have no common cursor")))
-    (cons cursor (benedict-store--replay page-dir id cursor))))
+    (cons cursor (benedict-store--replay page-dir id cursor cache t))))
 
 (defun benedict-store-validated-transcript (store)
   "Return a fresh transcript validated against STORE's published cursor.
@@ -805,15 +1037,19 @@ The result is independent of STORE's mutable in-memory transcript."
 
 (cl-defun benedict-store-load (session-id &key directory tip)
   "Return SESSION-ID's read-only transcript under DIRECTORY.
-TIP selects an exact position; otherwise require one unambiguous tip.  Signal
-`benedict-store-choice-required' for multiple tips and `benedict-store-error'
-for invalid or damaged histories."
+TIP selects an exact position; otherwise require one unambiguous, clean tip
+with no snapshot diagnostics.  Signal `benedict-store-choice-required' for
+multiple tips and `benedict-store-error' for invalid or damaged histories."
   (let* ((directory (benedict-store--private-directory
                      (or directory (benedict-store--directory))))
          (selected
           (or tip
-              (let ((tips (benedict-store-snapshot-tips
-                           (benedict-store-snapshot session-id :directory directory))))
+              (let* ((snapshot (benedict-store-snapshot session-id :directory directory))
+                     (diagnostics (benedict-store-snapshot-diagnostics snapshot))
+                     (tips (benedict-store-snapshot-tips snapshot)))
+                (when diagnostics
+                  (signal 'benedict-store-error
+                          (list "Damaged session history" session-id diagnostics)))
                 (unless (= (length tips) 1)
                   (signal 'benedict-store-choice-required (list tips)))
                 (car tips)))))
@@ -1101,21 +1337,26 @@ propagate configuration and setup conditions."
 (defun benedict-store-select-tip (id &optional directory tip)
   "Select a read-only validated continuation of ID in DIRECTORY.
 TIP explicitly acknowledges uncertainty.  Without it require one sealed tip
-without unknown outcomes.  Signal `benedict-store-choice-required' with the
-available tips otherwise, and `benedict-store-error' for invalid history.
+without snapshot diagnostics or unknown outcomes.  Signal
+`benedict-store-choice-required' with the available tips otherwise, and
+`benedict-store-error' for invalid history.
 No writer is attached and no history is changed."
-  (let* ((tips (benedict-store-snapshot-tips
-                (benedict-store-snapshot id :directory directory)))
-         (selected (or tip (and (= (length tips) 1) (car tips))))
-         (history (and selected (benedict-store-load id :directory directory :tip selected)))
-         (source (and history (benedict-store-transcript-history history))))
-    (unless (or tip
-                (and selected (benedict-store-tip-sealed selected)
-                     (let ((probe (benedict-session-create :transcript history)))
-                       (and (null (benedict-recovery-unknown-tool-calls probe source))
-                            (null (benedict-recovery-unknown-operations probe source))))))
-      (signal 'benedict-store-choice-required (list tips)))
-    selected))
+  (let* ((snapshot (benedict-store-snapshot id :directory directory))
+         (tips (benedict-store-snapshot-tips snapshot))
+         (diagnostics (benedict-store-snapshot-diagnostics snapshot))
+         (selected (or tip (and (= (length tips) 1) (car tips)))))
+    (when (and (not tip) diagnostics)
+      (signal 'benedict-store-error
+              (list "Damaged session history" id diagnostics)))
+    (let* ((history (and selected (benedict-store-load id :directory directory :tip selected)))
+           (source (and history (benedict-store-transcript-history history))))
+      (unless (or tip
+                  (and selected (benedict-store-tip-sealed selected)
+                       (let ((probe (benedict-session-create :transcript history)))
+                         (and (null (benedict-recovery-unknown-tool-calls probe source))
+                              (null (benedict-recovery-unknown-operations probe source))))))
+        (signal 'benedict-store-choice-required (list tips)))
+      selected)))
 
 (cl-defun benedict-store-resume-session (id &key directory tip model tools system-prompt setup prepare cleanup)
   "Return the live session for ID, or continue its selected history under DIRECTORY.

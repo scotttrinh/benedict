@@ -97,6 +97,12 @@
                       :type 'benedict-store-error)
         (should (equal files (directory-files (benedict-store-file store) nil nil t)))))))
 
+(defun benedict-store-summary-test--frame (record)
+  "Return RECORD framed as a Format 3 unibyte record."
+  (let* ((text (benedict-store--print-record record))
+         (payload (encode-coding-string (substring text 0 -1) 'utf-8-emacs-unix)))
+    (concat (number-to-string (length payload)) "\n" payload "\n")))
+
 (ert-deftest benedict-store-summary-replay-rejects-damaged-headers ()
   "Strict replay rejects malformed summary entries and reconstruction metadata."
   (dolist (damage '(source range suffix notes parent id missing-entry extra-key))
@@ -108,8 +114,8 @@
          store (copy-tree (benedict-store-cursor store)) head (list head) nil nil
          (benedict-entry-create :role 'note :content "summary"))
         (let* ((cursor (benedict-store-cursor store))
-               (file (expand-file-name (format "%s.0" (car cursor)) (benedict-store-file store)))
-               (record (car (benedict-store--read-record file)))
+               (file (expand-file-name (format "%s.page" (car cursor)) (benedict-store-file store)))
+               (record (caar (car (benedict-store--read-page file (car cursor)))))
                (form (plist-get record :entry))
                (meta (plist-get (plist-get form :meta) :benedict-store-compaction)))
           (pcase damage
@@ -124,8 +130,8 @@
             ('extra-key (setq record (append record '(:unexpected t)))))
           (delete-file file)
           (with-file-modes #o600
-            (let ((coding-system-for-write 'utf-8-emacs-unix))
-              (write-region (benedict-store--print-record record) nil file nil 'silent)))
+            (let ((coding-system-for-write 'no-conversion))
+              (write-region (benedict-store-summary-test--frame record) nil file nil 'silent)))
           (should-error (benedict-store-load "damage" :directory directory)
                         :type 'benedict-store-error))))))
 
@@ -143,15 +149,19 @@
             (should-error (benedict-store-append store entry) :type 'benedict-store-error)
           (benedict-store-append store entry)
           (let* ((cursor (benedict-store-cursor store))
-                 (file (expand-file-name (format "%s.%d" (car cursor) (cadr cursor))
+                 (file (expand-file-name (format "%s.page" (car cursor))
                                          (benedict-store-file store)))
-                 (record (car (benedict-store--read-record file)))
+                 (records (car (benedict-store--read-page file (car cursor))))
+                 (header (caar records))
+                 (record (car (nth (cadr cursor) records)))
                  (form (plist-get record :entry)))
             (plist-put form :meta '(:benedict-store-compaction (:source-head "x")))
             (delete-file file)
             (with-file-modes #o600
-              (let ((coding-system-for-write 'utf-8-emacs-unix))
-                (write-region (benedict-store--print-record record) nil file nil 'silent)))
+              (let ((coding-system-for-write 'no-conversion))
+                (write-region (concat (benedict-store-summary-test--frame header)
+                                      (benedict-store-summary-test--frame record))
+                              nil file nil 'silent)))
             (should-error (benedict-store-load "reserved" :directory directory)
                           :type 'benedict-store-error)))))))
 
