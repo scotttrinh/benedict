@@ -78,7 +78,7 @@
   (let* ((start-id (concat "start-" suffix))
          (wait-id (concat "wait-" suffix))
          (script (benedict-installed-coding--script
-                  model `(((:tool-call process-start (:cwd ,root :argv (,executable)) :id ,start-id))
+                  model `(((:tool-call process-start (:cwd ,root :argv (,executable) :yield_ms 0) :id ,start-id))
                           ((:text "Started fixture test."))))))
     (with-current-buffer buffer (benedict-chat-send "Run the fixture test"))
     (benedict-installed-artifacts--drain)

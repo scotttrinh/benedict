@@ -77,7 +77,7 @@
              (ambient (file-name-as-directory (expand-file-name "ambient" base)))
              (benedict-artifacts-directory (expand-file-name "artifacts" base))
              (script (benedict-provider-fake-script
-                      '(((:tool-call process-start (:cwd "." :shell "true"))
+                      '(((:tool-call process-start (:cwd "." :shell "true" :yield_ms 0))
                          (:tool-call eval-elisp (:form "default-directory")))
                         ((:text "done"))
                         ((:tool-call eval-elisp (:form "default-directory")))

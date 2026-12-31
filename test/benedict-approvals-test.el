@@ -9,6 +9,9 @@
 (require 'ert)
 (require 'test-helper)
 (require 'benedict-approvals)
+(require 'benedict-process)
+
+(defconst benedict-approvals-test--process-tool (benedict-tool-get 'process-start))
 
 (defun benedict-approvals-test--session (tool root &optional script)
   "Return a fake SESSION offering TOOL, rooted at ROOT, using SCRIPT."
@@ -343,6 +346,172 @@
             (should (= 0 (hash-table-count
                           (benedict-approvals--state-grants
                            (benedict-session-get session :benedict-approvals)))))))))))
+
+(ert-deftest benedict-approvals-inspects-list-and-vector-argv ()
+  "Review both argv representations without exposing the invocation's strings."
+  (benedict-test-with-clean-registries
+    (benedict-deftool process-start :parameters nil :sync t
+      :handler (lambda (_i) (benedict-tool-result :content "ran")))
+    (benedict-approvals-test--with-root root
+      (dolist (argv (list (list (copy-sequence "printf") (copy-sequence "a b"))
+                          (vector (copy-sequence "printf") (copy-sequence "a b"))))
+        (benedict-test-with-manual-defer
+          (let* ((session (benedict-approvals-test--session
+                           'process-start root
+                           `(((:tool-call process-start (:cwd ,root :argv ,argv))))))
+                 shown respond review)
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request callback) (setq shown request respond callback) nil))
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (setq review (benedict-approvals-inspect session shown))
+            (should (equal (plist-get review :argv) '("printf" "a b")))
+            (aset (car (plist-get review :argv)) 0 ?X)
+            (should (equal (plist-get (benedict-approvals-inspect session shown) :argv)
+                           '("printf" "a b")))
+            (funcall respond (benedict-approval-request-id shown) 'deny)
+            (benedict-test-drain)))))))
+
+(ert-deftest benedict-approvals-inspects-malformed-argv-without-blocking-validation ()
+  "Malformed argv is safe to review and remains the process handler's input."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approvals-test--process-tool)
+    (benedict-approvals-test--with-root root
+      (dolist (argv (list [7] ["echo" 7] 7 "echo" '("echo" . 7)))
+        (benedict-test-with-manual-defer
+          (let* ((session (benedict-approvals-test--session
+                           'process-start root
+                           `(((:tool-call process-start (:cwd ,root :argv ,argv)))
+                             ((:text "done")))))
+                 shown respond)
+            (unwind-protect
+                (progn
+                  (benedict-approvals-attach
+                   session root nil
+                   (lambda (request callback) (setq shown request respond callback) nil))
+                  (benedict-session-submit session "go")
+                  (benedict-test-drain)
+                  (should shown)
+                  (let ((review (benedict-approvals-inspect session shown)))
+                    (should review)
+                    (should-not (plist-get review :unavailable))
+                    (should (equal (plist-get review :argv)
+                                   '("<malformed argv; original input not displayed>"))))
+                  (funcall respond (benedict-approval-request-id shown) 'allow-once)
+                  (benedict-test-drain)
+                  (should (eq (benedict-session-state session) 'idle))
+                  (should (string-match-p "Supply exactly one of nonempty argv or shell"
+                                          (benedict-approvals-test--result session))))
+              (unless (eq (benedict-session-state session) 'idle)
+                (benedict-session-abort session))
+              (benedict-approvals-detach session)
+              (benedict-process-detach session))))))))
+
+(ert-deftest benedict-approvals-default-process-cwd-is-session-project-root ()
+  "Review and dispatch the captured project root when process cwd is omitted."
+  (benedict-test-with-clean-registries
+    (let (received shown respond)
+      (benedict-deftool process-start :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (benedict-tool-arg invocation :cwd))
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let* ((project (expand-file-name "project" root))
+               (session (benedict-approvals-test--session
+                         'process-start root
+                         '(((:tool-call process-start (:argv ["printf" "x"])))
+                           ((:text "done"))))))
+          (make-directory project)
+          (benedict-session-put session :benedict-project-root project)
+          (benedict-approvals-attach
+           session root nil
+           (lambda (request callback) (setq shown request respond callback) nil))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (should shown)
+            (should (equal (benedict-approval-request-target shown) (file-truename project)))
+            (should (equal (plist-get (benedict-approvals-inspect session shown) :cwd)
+                           (file-truename project)))
+            (funcall respond (benedict-approval-request-id shown) 'allow-once)
+            (benedict-test-drain)
+            (should (equal received (file-truename project)))
+            (should (equal (benedict-approvals-test--result session) "ran"))))))))
+
+(ert-deftest benedict-approvals-real-process-reviews-default-cwd-and-vector-argv ()
+  "Approve a vector command with omitted cwd and observe its real result."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approvals-test--process-tool)
+    (benedict-approvals-test--with-root root
+      (benedict-test-with-manual-defer
+        (let* ((session (benedict-approvals-test--session
+                         'process-start root
+                         '(((:tool-call process-start (:argv ["echo" "hi"])))
+                           ((:text "done")))))
+               shown respond)
+          (unwind-protect
+              (progn
+                (benedict-session-put session :benedict-project-root root)
+                (benedict-approvals-attach
+                 session root nil
+                 (lambda (request callback) (setq shown request respond callback) nil))
+                (benedict-session-submit session "go")
+                (benedict-test-drain)
+                (should shown)
+                (let ((review (benedict-approvals-inspect session shown)))
+                  (should (equal (plist-get review :cwd) (file-truename root)))
+                  (should (equal (plist-get review :argv) '("echo" "hi"))))
+                (funcall respond (benedict-approval-request-id shown) 'allow-once)
+                (let ((deadline (+ (float-time) 5)))
+                  (while (and (not (eq (benedict-session-state session) 'idle))
+                              (< (float-time) deadline))
+                    (benedict-test-drain)
+                    (accept-process-output nil 0.02))
+                  (benedict-test-drain))
+                (should (eq (benedict-session-state session) 'idle))
+                (should-not (benedict-session-last-error session))
+                (let ((result (read (benedict-approvals-test--result session))))
+                  (should (eq (plist-get result :status) 'exited))
+                  (should (equal (plist-get result :exit-status) 0))
+                  (should (equal (plist-get result :stdout) "hi\n"))
+                  (should (equal (plist-get result :cwd)
+                                 (file-name-as-directory (file-truename root))))))
+            (unless (eq (benedict-session-state session) 'idle)
+              (benedict-session-abort session))
+            (benedict-approvals-detach session)
+            (benedict-process-detach session)))))))
+
+(ert-deftest benedict-approvals-default-process-cwd-rejects-retargeting ()
+  "Retargeting the captured default cwd while approval waits cannot execute."
+  (benedict-test-with-clean-registries
+    (let (shown respond ran)
+      (benedict-deftool process-start :parameters nil :sync t
+        :handler (lambda (_invocation) (setq ran t) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (let* ((first (expand-file-name "first" root))
+               (second (expand-file-name "second" root))
+               (link (expand-file-name "project" root))
+               (session (benedict-approvals-test--session
+                         'process-start root
+                         '(((:tool-call process-start (:argv ["printf" "x"])))
+                           ((:text "done"))))))
+          (make-directory first)
+          (make-directory second)
+          (make-symbolic-link first link)
+          (benedict-session-put session :benedict-project-root link)
+          (benedict-approvals-attach
+           session root nil
+           (lambda (request callback) (setq shown request respond callback) nil))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (should (equal (plist-get (benedict-approvals-inspect session shown) :cwd)
+                           (file-truename first)))
+            (delete-file link)
+            (make-symbolic-link second link)
+            (funcall respond (benedict-approval-request-id shown) 'allow-once)
+            (benedict-test-drain)
+            (should-not ran)
+            (should (equal (benedict-approvals-test--result session)
+                           "Approved target changed before execution"))))))))
 
 (ert-deftest benedict-approvals-inspection-rejects-temporarily-mutated-argv ()
   "Inspection cannot show changed nested argv even if it is later restored."

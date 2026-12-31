@@ -671,10 +671,10 @@
          (gate (expand-file-name "release-job" root))
          (command (concat "while [ ! -f " (shell-quote-argument gate)
                           " ]; do sleep 0.05; done; "
-                          "printf PRIVATE-COMMAND; head -c 10000 /dev/zero | tr '\\000' x; "
+                          "printf PRIVATE-COMMAND; head -c 40000 /dev/zero | tr '\\000' x; "
                           "printf END-OF-FAILURE; exit 17"))
          (script (benedict-provider-fake-script
-                  `(((:tool-call process-start (:cwd ,root :shell ,command)))
+                  `(((:tool-call process-start (:cwd ,root :shell ,command :yield_ms 0)))
                     ((:text "Started.")))))
          (benedict-installed-artifacts--queue nil)
          (benedict-core-defer-function
@@ -682,7 +682,7 @@
             (setq benedict-installed-artifacts--queue
                   (append benedict-installed-artifacts--queue (list thunk)))))
          (original-make-process (symbol-function 'make-process))
-         (launches 0) inspected)
+         (launches 0))
     (unwind-protect
         (cl-letf (((symbol-function 'make-process)
                    (lambda (&rest args)
@@ -700,7 +700,7 @@
             (goto-char (point-min))
             (should (search-forward "Approve once" nil t))
             (button-activate (button-at (match-beginning 0))))
-          (benedict-installed-artifacts--drain)
+          (benedict-installed-coding--wait session)
           (should (= launches 1))
           (let* ((result (seq-find (lambda (block) (eq (plist-get block :name) 'process-start))
                                    (apply #'append (mapcar #'benedict-entry-tool-results
@@ -725,6 +725,17 @@
                 (benedict-installed-artifacts--drain)
                 (cl-incf steps)))
             (should (eq (benedict-session-state session) 'idle))
+            (let* ((result (seq-find (lambda (block) (eq (plist-get block :name) 'process-wait))
+                                     (apply #'append (mapcar #'benedict-entry-tool-results
+                                                             (benedict-session-path session)))))
+                   (value (car (read-from-string (plist-get result :content))))
+                   (stdout (plist-get value :stdout)))
+              (should (= (plist-get value :exit-status) 17))
+              (should (plist-get value :stdout-truncated))
+              (should (string-suffix-p "END-OF-FAILURE" stdout))
+              (should-not (string-search "PRIVATE-COMMAND" stdout))
+              (should-not (plist-member value :stdout-artifact))
+              (should-not (plist-member value :stderr-artifact)))
             (with-current-buffer buffer
               (should (string-search "exit 17" (buffer-string)))
               (should-not (string-search "END-OF-FAILURE" (buffer-string)))
@@ -733,16 +744,10 @@
               (let ((vui-render-delay nil)) (should (vui-activate (match-beginning 0))))
               (should (string-search ":exit-status 17" (buffer-string)))
               (should (string-search ":stdout-truncated t" (buffer-string)))
-              (goto-char (point-min))
-              (should (search-forward "View full stdout" nil t))
-              (cl-letf (((symbol-function 'pop-to-buffer)
-                         (lambda (target &rest _) (setq inspected target))))
-                (let ((vui-render-delay nil)) (should (vui-activate (match-beginning 0))))))
-            (should (buffer-live-p inspected))
-            (with-current-buffer inspected
-              (should (string-search "END-OF-FAILURE" (buffer-string))))
+              (should (string-search "END-OF-FAILURE" (buffer-string)))
+              (should-not (string-search "View full stdout" (buffer-string)))
+              (should-not (string-search "View full stderr" (buffer-string))))
             (should (= launches 1))))
-      (when (buffer-live-p inspected) (kill-buffer inspected))
       (benedict-store-close-session workspace)
       (when (file-exists-p gate) (delete-file gate)))))
 

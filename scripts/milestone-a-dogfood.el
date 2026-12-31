@@ -163,8 +163,6 @@
                                        :command (plist-get job :command)
                                        :status (plist-get job :status)
                                        :exit-status (plist-get job :exit-status)
-                                       :stdout-artifact (concat alias "-stdout.log")
-                                       :stderr-artifact (concat alias "-stderr.log")
                                        :stdout (milestone-a--bounded
                                                 (plist-get job :stdout))
                                        :stderr (milestone-a--bounded

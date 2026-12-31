@@ -10,6 +10,7 @@
 
 (require 'ert)
 (require 'benedict-process)
+(require 'benedict-artifacts)
 (require 'benedict-session)
 
 (defmacro benedict-process-test-with-storage (&rest body)
@@ -93,12 +94,320 @@
           (should (= (benedict-process-test-read-pid file) pid)))
       (delete-file file))))
 
-(ert-deftest benedict-process-runs-argv-and-retains-bounded-streams ()
-  "Direct argv execution returns bounded output and complete ranged artifacts."
+(ert-deftest benedict-process-start-accepts-vector-and-defaults-cwd ()
+  "Vector argv runs directly and omitted cwd captures `default-directory'."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (default-directory (make-temp-file "benedict-process-default-cwd-" t)))
+      (unwind-protect
+          (let* ((started (benedict-process-start
+                           session :argv ["sh" "-c" "printf '%s' \"$1\"" "sh" "a b"]))
+                 (job-id (plist-get started :job-id)))
+            (should (equal (plist-get started :cwd)
+                           (file-name-as-directory default-directory)))
+            (benedict-process-test-wait-until
+             (lambda () (eq (plist-get (benedict-process-inspect session job-id)
+                                       :status) 'exited)))
+            (should (equal (plist-get (benedict-process-inspect session job-id)
+                                      :stdout) "a b")))
+        (delete-directory default-directory t)))))
+
+(ert-deftest benedict-process-start-keeps-bounded-tails-without-artifacts ()
+  "The most recent characters survive on both streams without disk output."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (benedict-process-max-output-characters 5)
+           (started (benedict-process-start
+                     session :cwd default-directory
+                     :argv '("sh" "-c" "printf 123456789; printf abcdefghj >&2")))
+           (job-id (plist-get started :job-id)))
+      (benedict-process-test-wait-until
+       (lambda () (eq (plist-get (benedict-process-inspect session job-id) :status)
+                      'exited)))
+      (let ((result (benedict-process-inspect session job-id)))
+        (should (equal (plist-get result :stdout) "56789"))
+        (should (equal (plist-get result :stderr) "efghj"))
+        (should (plist-get result :stdout-truncated))
+        (should (plist-get result :stderr-truncated))
+        (should-not (plist-member result :stdout-artifact))
+        (should-not (plist-member result :stderr-artifact))
+        (should-not (directory-files benedict-artifacts-directory nil
+                                     directory-files-no-dot-files-regexp))))))
+
+(ert-deftest benedict-process-start-tool-yields-running-job ()
+  "Yielding a slow tool returns once, while the job continues in the background."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "yield" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "sleep 0.4; printf done"]
+                                         :yield_ms 20)))
+           (calls 0) result)
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation
+                               (lambda (value) (cl-incf calls) (setq result value))))
+      (should-not result)
+      (benedict-process-test-wait-until (lambda () result))
+      (should-not (benedict-tool-result-value-error-p result))
+      (let* ((meta (benedict-tool-result-value-meta result))
+             (id (plist-get meta :job-id))
+             (wait (benedict-invocation-create
+                    :id "wait-yielded" :name 'process-wait
+                    :arguments (list :job_id id)))
+             (wait-calls 0) waited)
+        (should (eq (plist-get meta :status) 'running))
+        (should (stringp id))
+        (let ((benedict-current-session session))
+          (benedict-tool-execute wait
+                                 (lambda (value)
+                                   (cl-incf wait-calls)
+                                   (setq waited value))))
+        (benedict-process-test-wait-until (lambda () waited))
+        (should-not (benedict-tool-result-value-error-p waited))
+        (let ((completed (benedict-tool-result-value-meta waited)))
+          (should (equal (plist-get completed :job-id) id))
+          (should (eq (plist-get completed :status) 'exited))
+          (should (= (plist-get completed :exit-status) 0))
+          (should (equal (plist-get completed :stdout) "done")))
+        (should (= wait-calls 1))
+        (should (= calls 1))))))
+
+(ert-deftest benedict-process-start-tool-completes-before-yield ()
+  "A short command completes the tool before its yield timer and only once."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "fast" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "printf done"]
+                                         :yield_ms 150)))
+           (calls 0) result)
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation
+                               (lambda (value) (cl-incf calls) (setq result value))))
+      (should-not result)
+      (benedict-process-test-wait-until (lambda () result))
+      (should-not (benedict-tool-result-value-error-p result))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :status) 'exited))
+      (should (equal (plist-get (benedict-tool-result-value-meta result) :stdout) "done"))
+      (let ((limit (+ (float-time) 0.2)))
+        (while (< (float-time) limit) (accept-process-output nil 0.02)))
+      (should (= calls 1)))))
+
+(ert-deftest benedict-process-start-tail-is-character-bounded-across-chunks ()
+  "Tail limits count characters and remain correct across separate writes."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (benedict-process-max-output-characters 4)
+           (started (benedict-process-start
+                     session :argv '("sh" "-c" "printf 'αβγ'; sleep 0.1; printf 'δεζ'")))
+           (id (plist-get started :job-id)))
+      (benedict-process-test-wait-until
+       (lambda () (equal (plist-get (benedict-process-inspect session id) :stdout)
+                         "αβγ")))
+      (benedict-process-test-wait-until
+       (lambda () (eq (plist-get (benedict-process-inspect session id) :status)
+                      'exited)))
+      (let ((result (benedict-process-inspect session id)))
+        (should (equal (plist-get result :stdout) "γδεζ"))
+        (should (plist-get result :stdout-truncated))))))
+
+(ert-deftest benedict-process-start-tool-default-yield-waits-for-fast-job ()
+  "Omitting yield_ms allows a fast job to complete before the default deadline."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "default-yield" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "printf done"])))
+           result)
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation (lambda (value) (setq result value))))
+      (benedict-process-test-wait-until (lambda () result))
+      (should-not (benedict-tool-result-value-error-p result))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :status) 'exited))
+      (should (equal (plist-get (benedict-tool-result-value-meta result) :stdout) "done")))))
+
+(ert-deftest benedict-process-start-tool-zero-yield-returns-running ()
+  "A zero yield deadline reports a live job without waiting for its exit."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "zero-yield" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "sleep 1"] :yield_ms 0)))
+           (calls 0) result)
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation
+                               (lambda (value) (cl-incf calls) (setq result value))))
+      (benedict-process-test-wait-until (lambda () result))
+      (should-not (benedict-tool-result-value-error-p result))
+      (should (eq (plist-get (benedict-tool-result-value-meta result) :status) 'running))
+      (should (= calls 1)))))
+
+(ert-deftest benedict-process-inspection-strings-are-independent ()
+  "Mutating input and returned strings cannot alter later job inspections."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (argv (vector (copy-sequence "sh") (copy-sequence "-c")
+                         (copy-sequence "printf stdout; printf stderr >&2")))
+           (started (benedict-process-start session :argv argv))
+           (id (plist-get started :job-id)))
+      (aset (car (plist-get started :command)) 0 ?X)
+      (aset (aref argv 1) 1 ?x)
+      (benedict-process-test-wait-until
+       (lambda () (eq (plist-get (benedict-process-inspect session id) :status)
+                      'exited)))
+      (let ((result (benedict-process-inspect session id)))
+        (should (equal (plist-get result :command)
+                       '("sh" "-c" "printf stdout; printf stderr >&2")))
+        (should (equal (plist-get result :stdout) "stdout"))
+        (should (equal (plist-get result :stderr) "stderr"))
+        (aset (plist-get result :stdout) 0 ?X)
+        (aset (plist-get result :stderr) 0 ?X)
+        (aset (nth 2 (plist-get result :command)) 0 ?X))
+      (let ((again (benedict-process-inspect session id)))
+        (should (equal (plist-get again :stdout) "stdout"))
+        (should (equal (plist-get again :stderr) "stderr"))
+        (should (equal (plist-get again :command)
+                       '("sh" "-c" "printf stdout; printf stderr >&2")))))))
+
+(ert-deftest benedict-process-start-rejects-invalid-vectors ()
+  "Empty or non-string argv vectors and mixed execution modes are invalid."
+  (benedict-process-test-with-storage
+    (let ((session (benedict-session-create)))
+      (dolist (argv '([] ["sh" 7] [7]))
+        (should-error (benedict-process-start session :argv argv)
+                      :type 'benedict-process-error))
+      (should-error (benedict-process-start session :argv ["sh"] :shell "true")
+                    :type 'benedict-process-error)
+      (should (= (hash-table-count benedict-process--jobs) 0)))))
+
+(ert-deftest benedict-process-start-does-not-leak-stderr-buffers ()
+  "Stderr pipe buffers introduced during repeated jobs do not survive completion."
+  (benedict-process-test-with-storage
+    (let ((session (benedict-session-create))
+          (before (buffer-list))
+          (original (symbol-function 'make-pipe-process))
+          buffers)
+      (cl-letf (((symbol-function 'make-pipe-process)
+                 (lambda (&rest args)
+                   (let ((pipe (apply original args)))
+                     (push (process-buffer pipe) buffers)
+                     pipe))))
+        (dotimes (_ 3)
+          (let* ((started (benedict-process-start
+                           session :argv '("sh" "-c" "printf err >&2")))
+                 (id (plist-get started :job-id)))
+            (benedict-process-test-wait-until
+             (lambda () (eq (plist-get (benedict-process-inspect session id) :status)
+                            'exited)))
+            (should (equal (plist-get (benedict-process-inspect session id) :stderr)
+                           "err")))))
+      (should (= (length buffers) 3))
+      (dolist (buffer buffers)
+        (should (or (null buffer) (memq buffer before) (not (buffer-live-p buffer))))))))
+
+(ert-deftest benedict-process-start-tool-detach-invalidates-yield ()
+  "Detachment before yield suppresses both timer and completion delivery."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "detached" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "sleep 1"]
+                                         :yield_ms 80)))
+           (calls 0))
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation (lambda (_) (cl-incf calls))))
+      (should (= calls 0))
+      (benedict-process-detach session)
+      (let ((limit (+ (float-time) 0.2)))
+        (while (< (float-time) limit) (accept-process-output nil 0.02)))
+      (should (= calls 0)))))
+
+(ert-deftest benedict-process-start-tool-cancel-delivers-pending-yield ()
+  "Explicit cancellation retires the deadline and promptly delivers once."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "cancel-pending-yield" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "sleep 30"]
+                                         :yield_ms 500)))
+           (calls 0) result job timer)
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation
+                               (lambda (value) (cl-incf calls) (setq result value))))
+      (benedict-process--map-session session (lambda (value) (setq job value)))
+      (should job)
+      (should (= calls 0))
+      (should (= (length (benedict-process-job-yield-timers job)) 1))
+      (setq timer (caar (benedict-process-job-yield-timers job)))
+      (should (timerp timer))
+      (should (memq timer timer-list))
+      ;; Simulate delayed stderr EOF so cancellation cannot depend on finalization.
+      (cl-letf (((symbol-function 'benedict-process--finalize) #'ignore))
+        (benedict-process-cancel session (benedict-process-job-id job))
+        (should-not (benedict-process-job-yield-timers job))
+        (should-not (memq timer timer-list))
+        (let ((limit (+ (float-time) 0.2)))
+          (while (and (not result) (< (float-time) limit))
+            (accept-process-output nil 0.02)))
+        (should result))
+      (should-not (benedict-tool-result-value-error-p result))
+      (should (memq (plist-get (benedict-tool-result-value-meta result) :status)
+                    '(running cancelled)))
+      (should (= calls 1))
+      (benedict-process--finalize job)
+      (let ((limit (+ (float-time) 0.6)))
+        (while (< (float-time) limit) (accept-process-output nil 0.02)))
+      (should (= calls 1)))))
+
+(ert-deftest benedict-process-start-tool-rejects-invalid-yields-before-spawn ()
+  "Negative and non-integer yield deadlines fail before starting a process."
+  (benedict-process-test-with-storage
+    (let ((session (benedict-session-create))
+          (before (process-list))
+          (spawns 0))
+      (cl-letf (((symbol-function 'make-process)
+                 (lambda (&rest _) (cl-incf spawns) (error "unexpected spawn"))))
+        (dolist (yield '(-1 -0.5 1.5 "10" t []))
+          (let ((invocation (benedict-invocation-create
+                             :id "invalid-yield" :name 'process-start
+                             :arguments (list :argv ["sh" "-c" "exit 0"]
+                                              :yield_ms yield)))
+                (calls 0) result)
+            (let ((benedict-current-session session))
+              (benedict-tool-execute invocation
+                                     (lambda (value) (cl-incf calls) (setq result value))))
+            (should (= calls 1))
+            (should (benedict-tool-result-value-error-p result))
+            (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
+                        'benedict-process-error)))))
+      (should (= spawns 0))
+      (should (equal (process-list) before))
+      (should (= (hash-table-count benedict-process--jobs) 0)))))
+
+(ert-deftest benedict-process-start-tool-abort-invalidates-yield ()
+  "Abort invalidates a pending yield even if the session later runs again."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (invocation (benedict-invocation-create
+                        :id "aborted" :name 'process-start
+                        :arguments (list :argv ["sh" "-c" "sleep 1"]
+                                         :yield_ms 80)))
+           (calls 0))
+      (let ((benedict-current-session session))
+        (benedict-tool-execute invocation (lambda (_) (cl-incf calls))))
+      (should (= calls 0))
+      (benedict-hook-run session 'benedict-state-change-functions 'tool-wait 'stopping)
+      (benedict-hook-run session 'benedict-state-change-functions 'idle 'provider-wait)
+      (let ((limit (+ (float-time) 0.2)))
+        (while (< (float-time) limit) (accept-process-output nil 0.02)))
+      (should (= calls 0)))))
+
+(ert-deftest benedict-process-runs-argv-and-retains-short-streams ()
+  "Direct argv execution returns complete short stdout and stderr."
   (benedict-process-test-with-storage
     (let* ((session (benedict-session-create))
            (cwd (make-temp-file "benedict-process-cwd-" t))
-           (benedict-process-inline-bytes 5)
+           (benedict-process-max-output-characters 20)
            (started (benedict-process-start
                      session :cwd cwd
                      :argv '("sh" "-c" "printf 123456789; printf abcdefghj >&2")))
@@ -109,25 +418,14 @@
             (should (equal (plist-get started :cwd) (file-name-as-directory cwd)))
             (benedict-process-test-wait-until
              (lambda () (not (eq (plist-get (benedict-process-inspect session job-id)
-                                             :status)
-                                  'running))))
-            (let* ((result (benedict-process-inspect session job-id))
-                   (stdout (benedict-artifacts-read
-                            session (plist-get result :stdout-artifact)))
-                   (stderr (benedict-artifacts-read
-                            session (plist-get result :stderr-artifact))))
+                                             :status) 'running))))
+            (let ((result (benedict-process-inspect session job-id)))
               (should (eq (plist-get result :status) 'exited))
               (should (= (plist-get result :exit-status) 0))
-              (should (equal (plist-get result :stdout) "12345"))
-              (should (plist-get result :stdout-truncated))
-              (should (equal (plist-get stdout :content) "123456789"))
-              (should (equal (plist-get stderr :content) "abcdefghj"))
-              (should (equal (plist-get
-                              (benedict-artifacts-read
-                               session (plist-get result :stdout-artifact)
-                               :start 2 :length 3)
-                              :content)
-                             "345"))))
+              (should (equal (plist-get result :stdout) "123456789"))
+              (should (equal (plist-get result :stderr) "abcdefghj"))
+              (should-not (plist-get result :stdout-truncated))
+              (should-not (plist-get result :stderr-truncated))))
         (delete-directory cwd t)))))
 
 (ert-deftest benedict-process-shell-mode-is-explicit-and-wait-is-asynchronous ()
@@ -321,7 +619,8 @@
   "Terminal publication includes all high-volume stderr and remains stable."
   (benedict-process-test-with-storage
     (let* ((session (benedict-session-create))
-           (expected (make-string 20000 ?x))
+           (benedict-process-max-output-characters 1000)
+           (expected (make-string 1000 ?x))
            (result (benedict-process-start
                     session :cwd default-directory
                     :shell "i=0; while [ $i -lt 20000 ]; do printf x >&2; i=$((i+1)); done"))
@@ -330,15 +629,36 @@
        (lambda () (not (eq (plist-get (benedict-process-inspect session job-id)
                                       :status)
                            'running))))
-      (let* ((terminal (benedict-process-inspect session job-id))
-             (artifact (plist-get terminal :stderr-artifact))
-             (full (plist-get (benedict-artifacts-read session artifact) :content)))
+      (let ((terminal (benedict-process-inspect session job-id)))
         (should (plist-get terminal :handles-closed))
         (should (plist-get terminal :stderr-truncated))
-        (should (equal full expected))
+        (should (equal (plist-get terminal :stderr) expected))
         (accept-process-output nil 0.1)
-        (should (equal (plist-get (benedict-artifacts-read session artifact) :content)
-                       full))))))
+        (should (equal (plist-get (benedict-process-inspect session job-id) :stderr)
+                       expected))))))
+
+(ert-deftest benedict-process-detach-completed-job-does-not-signal-old-group ()
+  "A finished job without pending escalation must not signal its old group."
+  (benedict-process-test-with-storage
+    (let* ((session (benedict-session-create))
+           (started (benedict-process-start session :argv '("sh" "-c" "exit 0")))
+           (id (plist-get started :job-id))
+           (job (benedict-process--get session id))
+           signals)
+      (benedict-process-test-wait-until
+       (lambda () (eq (plist-get (benedict-process-inspect session id) :status)
+                      'exited)))
+      (should (benedict-process-job-completed job))
+      (should-not (benedict-process-job-kill-timer job))
+      ;; Exercise the group branch even when this platform cannot verify one.
+      (unless (benedict-process-job-process-group job)
+        (setf (benedict-process-job-process-group job) 99999999))
+      (cl-letf (((symbol-function 'signal-process)
+                 (lambda (&rest args) (push args signals))))
+        (benedict-process-detach session))
+      (should-not signals)
+      (should-error (benedict-process-inspect session id)
+                    :type 'benedict-process-unknown))))
 
 (ert-deftest benedict-process-detach-forces-validated-group-cleanup ()
   "Detach synchronously escalates a verified group before forgetting its job."
@@ -415,7 +735,7 @@
       (should (eq (plist-get waited :status) 'cancelled))
       (should (plist-get waited :handles-closed)))))
 
-(ert-deftest benedict-process-wait-tool-reports-missing-artifact ()
+(ert-deftest benedict-process-wait-tool-reports-inspection-failure ()
   "The asynchronous wait tool completes with a structured inspection error."
   (benedict-process-test-with-storage
     (let* ((session (benedict-session-create))
@@ -424,16 +744,17 @@
            (job-id (plist-get started :job-id))
            (invocation
             (benedict-invocation-create
-             :id "wait-missing" :name 'process-wait
+             :id "wait-error" :name 'process-wait
              :arguments (list :job_id job-id)))
            result)
       (let ((benedict-current-session session))
         (benedict-tool-execute invocation (lambda (value) (setq result value))))
-      (benedict-artifacts-delete session (plist-get started :stdout-artifact))
-      (benedict-process-test-wait-until (lambda () result))
+      (cl-letf (((symbol-function 'benedict-process-inspect)
+                 (lambda (&rest _) (signal 'benedict-process-error '("injected")))))
+        (benedict-process-test-wait-until (lambda () result)))
       (should (benedict-tool-result-value-error-p result))
       (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
-                  'benedict-artifacts-missing)))))
+                  'benedict-process-error)))))
 
 (ert-deftest benedict-process-waiters-are-failure-isolated ()
   "A throwing waiter cannot suppress a later waiter for the same terminal job."
@@ -471,87 +792,46 @@
                     (null (directory-files owner-directory nil
                                            directory-files-no-dot-files-regexp))))))))
 
-(ert-deftest benedict-process-second-artifact-failure-rolls-back-setup ()
-  "Failure creating stderr removes stdout and first-start lifecycle hooks."
+(ert-deftest benedict-process-pipe-failure-rolls-back-setup ()
+  "Failure creating stderr leaves no job, endpoints, or new lifecycle hooks."
   (benedict-process-test-with-storage
-    (let* ((session (benedict-session-create :id "failed-second-artifact"))
-           (original (symbol-function 'benedict-artifacts-create))
-           (calls 0))
-      (cl-letf (((symbol-function 'benedict-artifacts-create)
-                 (lambda (owner artifact-id)
-                   (cl-incf calls)
-                   (if (= calls 2)
-                       (signal 'benedict-artifacts-error '("injected stderr failure"))
-                     (funcall original owner artifact-id)))))
+    (let ((session (benedict-session-create))
+          (before (process-list))
+          called)
+      (cl-letf (((symbol-function 'make-pipe-process)
+                 (lambda (&rest _) (setq called t) (error "injected pipe failure"))))
         (should-error
          (benedict-process-start session :cwd default-directory
                                  :argv '("sh" "-c" "exit 0"))
          :type 'benedict-process-error))
-      (should (= calls 2))
+      (should called)
       (should (= (hash-table-count benedict-process--jobs) 0))
-      (should-not (memq #'benedict-process--on-run-end
-                        (benedict-session-local-hook-functions
-                         session 'benedict-run-end-functions)))
-      (should-not (memq #'benedict-process--on-state-change
-                        (benedict-session-local-hook-functions
-                         session 'benedict-state-change-functions)))
-      (let ((owner-directory
-             (expand-file-name (benedict-session-id session)
-                               (benedict-artifacts--root))))
-        (should (or (not (file-directory-p owner-directory))
-                    (null (directory-files owner-directory nil
-                                           directory-files-no-dot-files-regexp))))))))
-
-(ert-deftest benedict-process-post-create-artifact-signals-roll-back-files ()
-  "An artifact creator that writes then signals leaves no staged setup behind."
-  (benedict-process-test-with-storage
-    (dolist (fail-at '(1 2))
-      (let* ((session (benedict-session-create
-                       :id (format "post-create-failure-%d" fail-at)))
-             (original (symbol-function 'benedict-artifacts-create))
-             (calls 0))
-        (cl-letf (((symbol-function 'benedict-artifacts-create)
-                   (lambda (owner artifact-id)
-                     (cl-incf calls)
-                     (prog1 (funcall original owner artifact-id)
-                       (when (= calls fail-at)
-                         (signal 'benedict-artifacts-error
-                                 '("injected post-create failure")))))))
-          (should-error
-           (benedict-process-start session :cwd default-directory
-                                   :argv '("sh" "-c" "exit 0"))
-           :type 'benedict-process-error))
-        (should (= calls fail-at))
-        (should (= (hash-table-count benedict-process--jobs) 0))
-        (should-not (benedict-session-local-hook-functions
-                     session 'benedict-run-end-functions))
-        (should-not (benedict-session-local-hook-functions
-                     session 'benedict-state-change-functions))
-        (let ((owner-directory
-               (expand-file-name (benedict-session-id session)
-                                 (benedict-artifacts--root))))
-          (should (or (not (file-directory-p owner-directory))
-                      (null (directory-files owner-directory nil
-                                             directory-files-no-dot-files-regexp)))))))))
-
-(ert-deftest benedict-process-start-collision-preserves-existing-artifact ()
-  "Rollback never removes an artifact that existed before the start attempt."
-  (benedict-process-test-with-storage
-    (let* ((session (benedict-session-create :id "artifact-collision"))
-           (artifact "job-fixed-stdout.log"))
-      (benedict-artifacts-create session artifact)
-      (benedict-artifacts-append session artifact "owned-before-start")
-      (cl-letf (((symbol-function 'benedict-process--next-id)
-                 (lambda (_session) "job-fixed")))
-        (should-error
-         (benedict-process-start session :cwd default-directory
-                                 :argv '("sh" "-c" "exit 0"))
-         :type 'benedict-process-error))
-      (should (equal (plist-get (benedict-artifacts-read session artifact) :content)
-                     "owned-before-start"))
-      (should (= (hash-table-count benedict-process--jobs) 0))
+      (should (equal (process-list) before))
       (should-not (benedict-session-local-hook-functions
-                   session 'benedict-run-end-functions)))))
+                   session 'benedict-run-end-functions))
+      (should-not (benedict-session-local-hook-functions
+                   session 'benedict-state-change-functions)))))
+
+(ert-deftest benedict-process-spawn-failure-preserves-existing-hooks ()
+  "Failed startup closes the pipe but preserves previously attached hooks."
+  (benedict-process-test-with-storage
+    (let ((session (benedict-session-create))
+          (before (process-list)))
+      (benedict-process-attach session)
+      (cl-letf (((symbol-function 'make-process)
+                 (lambda (&rest _) (error "injected spawn failure"))))
+        (should-error
+         (benedict-process-start session :cwd default-directory
+                                 :argv '("sh" "-c" "exit 0"))
+         :type 'benedict-process-error))
+      (should (= (hash-table-count benedict-process--jobs) 0))
+      (should (equal (process-list) before))
+      (should (memq #'benedict-process--on-run-end
+                    (benedict-session-local-hook-functions
+                     session 'benedict-run-end-functions)))
+      (should (memq #'benedict-process--on-state-change
+                    (benedict-session-local-hook-functions
+                     session 'benedict-state-change-functions))))))
 
 (ert-deftest benedict-process-post-spawn-failure-kills-validated-tree ()
   "Rollback kills a resistant spawned tree before dropping handles and state."
@@ -641,8 +921,7 @@
            (session (benedict-session-create :id id))
            (result (benedict-process-start session :cwd default-directory
                                            :argv '("sh" "-c" "sleep 30")))
-           (job-id (plist-get result :job-id))
-           (artifact-id (plist-get result :stdout-artifact)))
+           (job-id (plist-get result :job-id)))
       (benedict-process-attach session)
       (benedict-hook-run session 'benedict-state-change-functions
                          'tool-wait 'stopping)
@@ -651,10 +930,7 @@
                       'cancelled)))
       (let ((resumed (benedict-session-create :id id)))
         (should-error (benedict-process-inspect resumed job-id)
-                      :type 'benedict-process-unknown)
-        (should (equal (plist-get (benedict-artifacts-read resumed artifact-id)
-                                  :artifact-id)
-                       artifact-id))))))
+                      :type 'benedict-process-unknown)))))
 
 (provide 'benedict-process-test)
 ;;; benedict-process-test.el ends here

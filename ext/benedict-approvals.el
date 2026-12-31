@@ -76,7 +76,11 @@
 (defun benedict-approvals--canonical-invocation (invocation)
   "Return (INVOCATION RAW-PATH PATH-KEY) with its target canonicalized."
   (if-let ((key (benedict-approvals--path-key invocation)))
-      (let* ((raw (benedict-tool-arg invocation key))
+      (let* ((raw (or (benedict-tool-arg invocation key)
+                      (and (eq key :cwd)
+                           (or (benedict-session-get benedict-current-session
+                                                     :benedict-project-root)
+                               default-directory))))
              (canonical (benedict-approvals--canonical raw))
              (arguments (copy-sequence (benedict-invocation-arguments invocation))))
         (list (benedict-invocation-with invocation
@@ -176,14 +180,27 @@
        (benedict-approvals--run-current-p
         session (plist-get pending :run) (plist-get pending :generation))))
 
+(defun benedict-approvals--review-argv (argv)
+  "Return copied ARGV strings, or a placeholder for an unrepresentable value."
+  (let ((copied (condition-case nil
+                    (when (and (or (vectorp argv) (proper-list-p argv))
+                               (seq-every-p #'stringp argv))
+                      (cons t (mapcar #'copy-sequence argv)))
+                  (error nil))))
+    (if copied
+        (cdr copied)
+      (list (copy-sequence "<malformed argv; original input not displayed>")))))
+
 (defun benedict-approvals-inspect (session request)
   "Return a private review of SESSION's pending REQUEST, or nil if inactive.
 REQUEST is the request object supplied to the trusted local presenter, or its id.
 The returned plist can contain complete commands, forms, and file contents; do
 not put it in records, diagnostics, or the conversation.  `:grant-scope' gives
-category, base category, and target.  Process reviews contain `:cwd', `:argv',
-and `:shell'; eval reviews contain `:form' and `:authority'.  File reviews
-contain a complete `:diff', zero-based character `:offset', and exact `:removed'
+category, base category, and target.  Process reviews contain `:cwd', `:argv'
+as a list of copied strings, and `:shell'.  An argv that is not a list or vector
+of strings is represented by a labelled placeholder, not its original value;
+the invocation is unchanged.  Eval reviews contain `:form' and `:authority'.
+File reviews contain a complete `:diff', zero-based character `:offset', and exact `:removed'
 and `:inserted' strings, or `:unavailable' if the checked edit cannot run.
 The diff uses quoted Emacs Lisp strings, where `\\n' marks a newline.  Return
 nil if the invocation no longer matches its pending fingerprint.  The review
@@ -207,7 +224,7 @@ itself does not authorize execution."
                       (pcase name
                         ('process-start
                          (list :cwd (copy-sequence (benedict-tool-arg invocation :cwd))
-                               :argv (mapcar #'copy-sequence (benedict-tool-arg invocation :argv))
+                               :argv (benedict-approvals--review-argv (benedict-tool-arg invocation :argv))
                                :shell (when-let ((shell (benedict-tool-arg invocation :shell)))
                                         (copy-sequence shell))))
                         ('eval-elisp
