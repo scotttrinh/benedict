@@ -20,8 +20,39 @@
                                       :max-characters 5)))
       (should (eq (plist-get result :source) 'disk))
       (should (stringp (plist-get result :identity)))
-      (should (equal (plist-get result :content) "two\nt"))
-      (should (plist-get result :truncated)))))
+      (should (equal (plist-get result :content) "two"))
+      (should (= (plist-get result :start-line) 2))
+      (should (= (plist-get result :end-line) 2))
+      (should (eq (plist-get result :truncated) t))
+      (should (= (plist-get result :next-start-line) 3))
+      (should-not (plist-member result :line-truncated)))))
+
+(ert-deftest benedict-files-read-paginates-on-line-boundaries ()
+  (benedict-files-test--with-file "alpha\nbeta\ngamma\ndelta"
+    (let* ((first (benedict-files-read path :start-line 1 :max-characters 10))
+           (second (benedict-files-read path
+                                        :start-line (plist-get first :next-start-line)
+                                        :max-characters 11)))
+      (should (equal (plist-get first :content) "alpha\nbeta"))
+      (should (= (plist-get first :end-line) 2))
+      (should (eq (plist-get first :truncated) t))
+      (should (= (plist-get first :next-start-line) 3))
+      (should (equal (plist-get second :content) "gamma\ndelta"))
+      (should (= (plist-get second :start-line) 3))
+      (should (= (plist-get second :end-line) 4))
+      (should-not (plist-get second :truncated))
+      (should-not (plist-member second :next-start-line)))))
+
+(ert-deftest benedict-files-read-slices-single-oversized-line ()
+  (benedict-files-test--with-file "abcdefghij\ntail"
+    (let ((result (benedict-files-read path :start-line 1 :end-line 2
+                                      :max-characters 4)))
+      (should (equal (plist-get result :content) "abcd"))
+      (should (= (plist-get result :start-line) 1))
+      (should (= (plist-get result :end-line) 1))
+      (should (eq (plist-get result :truncated) t))
+      (should (eq (plist-get result :line-truncated) t))
+      (should (= (plist-get result :next-start-line) 2)))))
 
 (ert-deftest benedict-files-read-reports-unsaved-buffer-text ()
   (benedict-files-test--with-file "disk"
@@ -680,6 +711,66 @@
           (should (equal (plist-get (benedict-tool-result-value-meta result) :path)
                          (file-truename directory)))
           (should (= (plist-get (benedict-tool-result-value-meta result) :count) 1)))
+      (delete-directory directory t))))
+
+(ert-deftest benedict-files-search-tool-emits-compact-grouped-content ()
+  (let* ((directory (make-temp-file "benedict-search-compact-" t))
+         (disk-file (expand-file-name "disk.txt" directory))
+         (dirty-file (expand-file-name "dirty.txt" directory))
+         (tool (benedict-tool-get 'search))
+         dirty-buffer result)
+    (unwind-protect
+        (progn
+          (with-temp-file disk-file
+            (insert "hit-one\nhit-two\nhit-three\n  hit-indented\nhit-long-abcdef\n"))
+          (with-temp-file dirty-file (insert "old\n"))
+          (setq dirty-buffer (find-file-noselect dirty-file))
+          (with-current-buffer dirty-buffer
+            (erase-buffer) (insert "hit-dirty\n"))
+          (funcall (benedict-tool-handler tool)
+                   (benedict-invocation-create
+                    :id "compact" :name 'search :tool tool
+                    :arguments (list :path directory :pattern "hit"
+                                     :max_match_characters 10))
+                   (lambda (value) (setq result value)))
+          (should-not (benedict-tool-result-value-error-p result))
+          (let* ((meta (benedict-tool-result-value-meta result))
+                 (content (benedict-tool-result-value-content result))
+                 (compact (car (read-from-string content)))
+                 (files (plist-get compact :files))
+                 (disk-entry (seq-find (lambda (e)
+                                         (equal (plist-get e :path) (file-truename disk-file)))
+                                       files))
+                 (dirty-entry (seq-find (lambda (e)
+                                          (equal (plist-get e :path) (file-truename dirty-file)))
+                                        files)))
+            ;; Raw :meta retains flat :matches for Elisp callers.
+            (should (= (length (plist-get meta :matches)) 6))
+            ;; Compact content is grouped and substantially smaller.
+            (should (< (length content) (length (prin1-to-string meta))))
+            (should-not (plist-member compact :matches))
+            (should-not (plist-member compact :files-skipped-large))
+            (should (eq (plist-get compact :truncated) t))
+            (should (memq 'match-characters (plist-get compact :truncation-reasons)))
+            ;; Default disk/unmodified fields are omitted.
+            (should disk-entry)
+            (should-not (plist-member disk-entry :source))
+            (should-not (plist-member disk-entry :buffer-modified))
+            (let* ((disk-matches (plist-get disk-entry :matches))
+                   (first (nth 0 disk-matches))
+                   (indented (nth 3 disk-matches))
+                   (long (nth 4 disk-matches)))
+              (should (= (length disk-matches) 5))
+              (should-not (plist-member first :column))
+              (should-not (plist-member first :text-truncated))
+              (should-not (plist-member first :path))
+              (should (= (plist-get indented :column) 2))
+              (should (eq (plist-get long :text-truncated) t)))
+            ;; Non-default buffer source and modified flag are preserved.
+            (should dirty-entry)
+            (should (eq (plist-get dirty-entry :source) 'buffer))
+            (should (eq (plist-get dirty-entry :buffer-modified) t))))
+      (when (buffer-live-p dirty-buffer) (kill-buffer dirty-buffer))
       (delete-directory directory t))))
 
 (provide 'benedict-files-test)

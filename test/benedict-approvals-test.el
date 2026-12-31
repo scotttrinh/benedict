@@ -510,7 +510,7 @@
           (let ((result (read (benedict-approvals-test--result session))))
             (should (equal (plist-get result :path) (file-truename root)))
             (should (= (plist-get result :count) 1))
-            (should (equal (plist-get (car (plist-get result :matches)) :path)
+            (should (equal (plist-get (car (plist-get result :files)) :path)
                            (file-truename file)))))))))
 
 (ert-deftest benedict-approvals-default-search-path-rejects-retargeting ()

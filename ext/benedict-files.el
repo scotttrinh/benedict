@@ -176,10 +176,20 @@ a missing or non-regular file."
 (cl-defun benedict-files-read (path &key start-line end-line
                                     (max-characters benedict-files-max-read-characters))
   "Read an inclusive line range from absolute PATH and return a plist.
-The result distinguishes source-text identity from exact disk-identity.
-START-LINE defaults to one, END-LINE defaults to the end, and MAX-CHARACTERS
-bounds returned text.  Signal benedict-files-error for an invalid range, path,
-or missing file."
+The result distinguishes `:identity' (source text SHA-256) from
+`:disk-identity' (exact disk-byte SHA-256).  START-LINE defaults to one,
+END-LINE defaults to the end of the file, and MAX-CHARACTERS bounds returned
+text.
+
+When the selected range exceeds MAX-CHARACTERS, truncate on a line boundary
+whenever at least one full line fits, so `:end-line' reports the actual last
+line included in `:content' rather than the requested END-LINE.  If even the
+first line exceeds MAX-CHARACTERS, slice that single line to MAX-CHARACTERS and
+include `:line-truncated' t.  Whenever `:truncated' is non-nil, include
+`:next-start-line' set to `(1+ :end-line)' as the continuation cursor (when
+`:line-truncated' is t, the remainder of that line is skipped).
+
+Signal `benedict-files-error' for an invalid range, path, or missing file."
   (setq path (benedict-files--path path) start-line (or start-line 1))
   (unless (and (integerp start-line) (> start-line 0)
                (or (null end-line) (and (integerp end-line) (>= end-line start-line)))
@@ -188,14 +198,47 @@ or missing file."
   (pcase-let* ((`(,text ,source ,modified ,text-id ,disk-id ,_size)
                  (benedict-files--source path))
                (lines (split-string text "\n" nil))
-               (total (length lines)) (finish (min total (or end-line total)))
-               (selected (if (> start-line total) ""
-                           (string-join (cl-subseq lines (1- start-line) finish) "\n")))
-               (truncated (> (length selected) max-characters)))
-    (list :path path :source source :buffer-modified modified :identity text-id
-          :disk-identity disk-id :start-line start-line :end-line finish
-          :total-lines total :truncated truncated
-          :content (if truncated (substring selected 0 max-characters) selected))))
+               (total (length lines))
+               (finish (min total (or end-line total)))
+               (selected-lines (if (> start-line total) nil
+                                 (cl-subseq lines (1- start-line) finish)))
+               (truncated nil)
+               (line-truncated nil)
+               (actual-end finish)
+               (content ""))
+    (if (null selected-lines)
+        (setq content "")
+      (let* ((first (car selected-lines))
+             (first-len (length first)))
+        (if (> first-len max-characters)
+            (setq content (substring first 0 max-characters)
+                  actual-end start-line
+                  truncated t
+                  line-truncated t)
+          (let ((kept (list first))
+                (used first-len)
+                (count 1)
+                (rest (cdr selected-lines)))
+            (while rest
+              (let* ((line (car rest))
+                     (needed (+ 1 (length line))))
+                (if (> (+ used needed) max-characters)
+                    (setq truncated t
+                          rest nil)
+                  (push line kept)
+                  (cl-incf used needed)
+                  (cl-incf count)
+                  (setq rest (cdr rest)))))
+            (setq content (string-join (nreverse kept) "\n")
+                  actual-end (+ start-line count -1))))))
+    (append (list :path path :source source :buffer-modified modified :identity text-id
+                  :disk-identity disk-id :start-line start-line :end-line actual-end
+                  :total-lines total :truncated truncated)
+            (when line-truncated
+              (list :line-truncated t))
+            (when truncated
+              (list :next-start-line (1+ actual-end)))
+            (list :content content))))
 
 (defun benedict-files--assert-writable (path expected)
   "Guard canonical PATH using expected disk-byte identity EXPECTED.
@@ -655,22 +698,78 @@ Signal `benedict-files-error' for invalid input, failed search, or missing PATH.
             :output-characters output-size :truncated (and reasons t)
             :truncation-reasons (nreverse reasons)))))
 
-(defun benedict-files--tool-result (thunk)
-  "Call THUNK and return structured metadata, converting every signal."
+(defun benedict-files--compact-search-result (result)
+  "Return search RESULT as a compact plist grouped by file for tool output.
+Group matches under `:files', where each entry carries `:path', optional
+`:source' (when not `disk'), optional `:buffer-modified' (when non-nil), and
+`:matches' of compact match plists.  Each match plist carries `:line',
+optional `:column' (when greater than zero), `:text', and optional
+`:text-truncated' (when non-nil).  Top-level `:files-skipped-large' is included
+only when greater than zero; `:truncated' and `:truncation-reasons' are
+included only when truncated."
+  (let ((by-file (make-hash-table :test #'equal))
+        (order nil))
+    (dolist (match (plist-get result :matches))
+      (let* ((file (plist-get match :path))
+             (source (plist-get match :source))
+             (modified (plist-get match :buffer-modified))
+             (column (plist-get match :column))
+             (text-truncated (plist-get match :text-truncated))
+             (item (append (list :line (plist-get match :line))
+                           (when (and (integerp column) (> column 0))
+                             (list :column column))
+                           (list :text (plist-get match :text))
+                           (when text-truncated
+                             (list :text-truncated t))))
+             (entry (gethash file by-file)))
+        (if entry
+            (push item (nth 3 entry))
+          (push file order)
+          (puthash file (list file source modified (list item)) by-file))))
+    (let ((files (mapcar (lambda (file)
+                           (pcase-let ((`(,path ,source ,modified ,rev-matches)
+                                        (gethash file by-file)))
+                             (append (list :path path)
+                                     (when (and source (not (eq source 'disk)))
+                                       (list :source source))
+                                     (when modified
+                                       (list :buffer-modified t))
+                                     (list :matches (nreverse rev-matches)))))
+                         (nreverse order)))
+          (skipped (or (plist-get result :files-skipped-large) 0))
+          (truncated (plist-get result :truncated)))
+      (append (list :path (plist-get result :path)
+                    :pattern (plist-get result :pattern)
+                    :count (plist-get result :count)
+                    :files-visited (plist-get result :files-visited))
+              (when (> skipped 0)
+                (list :files-skipped-large skipped))
+              (when truncated
+                (list :truncated t
+                      :truncation-reasons (plist-get result :truncation-reasons)))
+              (list :files files)))))
+
+(defun benedict-files--tool-result (thunk &optional formatter)
+  "Call THUNK and return structured metadata, converting every signal.
+When FORMATTER is non-nil, call it with the returned value to produce the
+serialized `:content' string; `:meta' always retains the raw value."
   (condition-case error
-      (let ((value (funcall thunk)))
-        (benedict-tool-result :content (prin1-to-string value) :meta value))
+      (let* ((value (funcall thunk))
+             (content (prin1-to-string (if formatter (funcall formatter value) value))))
+        (benedict-tool-result :content content :meta value))
     (error (benedict-tool-result-error (error-message-string error)
                                        (list :condition (car error))))))
 
-(defun benedict-files--access-result (thunk)
-  "Call THUNK and register its successful structured access with the session."
+(defun benedict-files--access-result (thunk &optional formatter)
+  "Call THUNK and register its successful structured access with the session.
+Pass optional FORMATTER through to `benedict-files--tool-result'."
   (benedict-files--tool-result
    (lambda ()
      (let ((result (funcall thunk)))
        (benedict-project-record-access benedict-current-session
                                        (plist-get result :path))
-       result))))
+       result))
+   formatter))
 
 (defun benedict-files--mutation-result (path thunk)
   "Check PATH's request instructions, then call THUNK with its canonical target."
@@ -703,9 +802,9 @@ Signal `benedict-files-error' for invalid input, failed search, or missing PATH.
   :parameters '((path :type string :required t) (old_text :type string :required t) (new_text :type string :required t) (expected_identity :type string :required t))
   :sync t :handler (lambda (i) (benedict-files--mutation-result (benedict-tool-arg i :path) (lambda (path) (benedict-files-edit path (benedict-tool-arg i :old_text) (benedict-tool-arg i :new_text) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool search :label "Search files"
-  :description "Fully bounded search with ripgrep regexp syntax, or Emacs regexp syntax when ripgrep is unavailable. Path is optional and defaults to the project root. Reports truncation and unsaved-buffer matches; new unsaved files are omitted when ignore status cannot be verified."
+  :description "Fully bounded search with ripgrep regexp syntax, or Emacs regexp syntax when ripgrep is unavailable. Path is optional and defaults to the project root. Emits matches grouped by file, reports truncation, and includes unsaved-buffer matches; new unsaved files are omitted when ignore status cannot be verified."
   :parameters '((path :type string) (pattern :type string :required t) (max_results :type integer) (max_file_size :type integer) (max_files :type integer) (max_match_characters :type integer) (max_output_characters :type integer))
-  :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-search (benedict-tool-arg i :path) (benedict-tool-arg i :pattern) :max-results (or (benedict-tool-arg i :max_results) benedict-files-max-search-results) :max-file-size (or (benedict-tool-arg i :max_file_size) benedict-files-max-search-file-size) :max-files (or (benedict-tool-arg i :max_files) benedict-files-max-search-files) :max-match-characters (or (benedict-tool-arg i :max_match_characters) benedict-files-max-search-match-characters) :max-output-characters (or (benedict-tool-arg i :max_output_characters) benedict-files-max-search-output-characters))))))
+  :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-search (benedict-tool-arg i :path) (benedict-tool-arg i :pattern) :max-results (or (benedict-tool-arg i :max_results) benedict-files-max-search-results) :max-file-size (or (benedict-tool-arg i :max_file_size) benedict-files-max-search-file-size) :max-files (or (benedict-tool-arg i :max_files) benedict-files-max-search-files) :max-match-characters (or (benedict-tool-arg i :max_match_characters) benedict-files-max-search-match-characters) :max-output-characters (or (benedict-tool-arg i :max_output_characters) benedict-files-max-search-output-characters))) #'benedict-files--compact-search-result)))
 
 (provide 'benedict-files)
 ;;; benedict-files.el ends here

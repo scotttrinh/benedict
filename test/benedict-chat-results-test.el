@@ -223,6 +223,31 @@
             (should (string-search "Search truncated" (buffer-string)))))
       (when (buffer-live-p opened) (kill-buffer opened)))))
 
+(ert-deftest benedict-chat-results-compact-search-format ()
+  "Search viewer renders the compact grouped `:files' format."
+  (let* ((session (benedict-test-session nil)) opened
+         (result '(:path "/tmp" :pattern "needle" :count 2 :files-visited 1
+                   :truncated t :truncation-reasons (match-characters)
+                   :files ((:path "/tmp/a" :source buffer :buffer-modified t
+                            :matches ((:line 3 :text "needle")
+                                      (:line 9 :column 4 :text "long..."
+                                       :text-truncated t)))))))
+    (benedict-chat-results-test--append session 'search result)
+    (unwind-protect
+        (benedict-chat-results-test--chat session
+          (should (string-search "2 matches (truncated)" (buffer-string)))
+          (benedict-chat-results-test--click "search —")
+          (cl-letf (((symbol-function 'pop-to-buffer)
+                     (lambda (target &rest _) (setq opened target))))
+            (benedict-chat-results-test--click "View search results"))
+          (with-current-buffer opened
+            (should (eq major-mode 'grep-mode))
+            (should buffer-read-only)
+            (should (string-search "/tmp/a:3:0: needle" (buffer-string)))
+            (should (string-search "/tmp/a:9:4: long... [truncated]" (buffer-string)))
+            (should (string-search "Search truncated" (buffer-string)))))
+      (when (buffer-live-p opened) (kill-buffer opened)))))
+
 (ert-deftest benedict-chat-results-refresh-and-reuse-distinct-jobs ()
   "A scheduled refresh reads current output and a second job reuses the viewer."
   (let* ((session (benedict-test-session nil))

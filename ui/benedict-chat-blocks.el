@@ -217,6 +217,33 @@ structure; anything else is printed rather than dropped."
                  (cl-every #'stringp (plist-get data :instruction-paths)))
         data))))
 
+(defun benedict-chat--search-result-p (data)
+  "Return non-nil when DATA is a valid compact or legacy search result plist."
+  (and (stringp (plist-get data :pattern))
+       (integerp (plist-get data :count))
+       (cond
+        ((plist-member data :files)
+         (let ((files (plist-get data :files)))
+           (and (proper-list-p files)
+                (cl-every (lambda (entry)
+                            (and (proper-list-p entry)
+                                 (stringp (plist-get entry :path))
+                                 (proper-list-p (plist-get entry :matches))
+                                 (cl-every (lambda (match)
+                                             (and (proper-list-p match)
+                                                  (integerp (plist-get match :line))
+                                                  (stringp (plist-get match :text))))
+                                           (plist-get entry :matches))))
+                          files))))
+        ((plist-member data :matches)
+         (let ((matches (plist-get data :matches)))
+           (and (proper-list-p matches)
+                (cl-every (lambda (match)
+                            (and (proper-list-p match)
+                                 (stringp (plist-get match :path))
+                                 (stringp (plist-get match :text))))
+                          matches)))))))
+
 (defun benedict-chat--file-result (name text)
   "Return NAME's validated serialized file result from TEXT, or nil."
   (let ((data (benedict-chat--result-plist text)))
@@ -226,14 +253,7 @@ structure; anything else is printed rather than dropped."
                                   (integerp (plist-get data :start-line))
                                   (integerp (plist-get data :end-line))))
                  ((or 'edit-file 'write-file) (stringp (plist-get data :diff)))
-                 ('search (and (stringp (plist-get data :pattern))
-                               (integerp (plist-get data :count))
-                               (proper-list-p (plist-get data :matches))
-                               (cl-every (lambda (match)
-                                           (and (proper-list-p match)
-                                                (stringp (plist-get match :path))
-                                                (stringp (plist-get match :text))))
-                                         (plist-get data :matches))))))
+                 ('search (benedict-chat--search-result-p data))))
       data)))
 
 (defun benedict-chat--process-result (name text)
@@ -287,16 +307,33 @@ structure; anything else is printed rather than dropped."
     path))
 
 (defun benedict-chat--search-snapshot (result)
-  "Format the captured matches and truncation information in RESULT."
-  (concat
-   (mapconcat (lambda (match)
-                (format "%s:%s:%s: %s%s"
-                        (plist-get match :path) (plist-get match :line)
-                        (plist-get match :column) (or (plist-get match :text) "")
-                        (if (plist-get match :text-truncated) " [truncated]" "")))
-              (plist-get result :matches) "\n")
-   (if (plist-get result :truncated)
-       (format "\n[Search truncated: %s]" (plist-get result :truncation-reasons)) "")))
+  "Format the captured matches and truncation information in RESULT.
+Supports both the compact grouped `:files' format and the legacy flat
+`:matches' format."
+  (let ((lines
+         (if (plist-member result :files)
+             (cl-loop for entry in (plist-get result :files)
+                      for path = (plist-get entry :path)
+                      nconc (mapcar (lambda (match)
+                                      (format "%s:%s:%s: %s%s"
+                                              path
+                                              (plist-get match :line)
+                                              (or (plist-get match :column) 0)
+                                              (or (plist-get match :text) "")
+                                              (if (plist-get match :text-truncated) " [truncated]" "")))
+                                    (plist-get entry :matches)))
+           (mapcar (lambda (match)
+                     (format "%s:%s:%s: %s%s"
+                             (plist-get match :path)
+                             (plist-get match :line)
+                             (or (plist-get match :column) 0)
+                             (or (plist-get match :text) "")
+                             (if (plist-get match :text-truncated) " [truncated]" "")))
+                   (plist-get result :matches)))))
+    (concat
+     (string-join lines "\n")
+     (if (plist-get result :truncated)
+         (format "\n[Search truncated: %s]" (plist-get result :truncation-reasons)) ""))))
 
 (defvar benedict-chat--live-output-buffer nil
   "The single buffer owned by the process output viewer.")
@@ -452,7 +489,7 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
             (plist-get data :content))
            ((and data (memq name '(write-file edit-file)) (stringp (plist-get data :diff)))
             (plist-get data :diff))
-           ((and data (eq name 'search) (proper-list-p (plist-get data :matches)))
+           ((and data (eq name 'search))
             (benedict-chat--search-snapshot data))
            ((and (or file-tool process-tool) (not error-p) (string-prefix-p "(:" text))
             "Unrecognized structured result.")
@@ -483,7 +520,7 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
                      (vui-button "View diff"
                        :on-click (lambda () (benedict-chat--snapshot
                                              "diff" (plist-get data :diff) #'diff-mode)))))
-     (when (and data (eq name 'search) (proper-list-p (plist-get data :matches)))
+     (when (and data (eq name 'search))
        (vui-fragment (vui-newline)
                      (vui-button "View search results"
                        :on-click (lambda () (require 'grep)
