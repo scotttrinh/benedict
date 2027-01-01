@@ -99,7 +99,9 @@ Anything else is provider configuration, not auth.")
 (cl-defstruct (benedict-auth-method
                (:constructor benedict-auth-method-create)
                (:copier nil))
-  "Where to look for a provider's API key."
+  "Where to look for a provider's credential."
+  (kind 'api-key
+        :documentation "Credential kind, defaulting to `api-key'; no other kind is supported.")
   (name nil
         :documentation "Human-readable name of the credential, for a login prompt.
 Shown to a person: \"Vercel AI Gateway API key\", not a variable name.")
@@ -121,7 +123,7 @@ puts in its `:auth' slot:
     :auth (benedict-auth-env-api-key
            :name \"Vercel AI Gateway API key\"
            :env \\='(\"AI_GATEWAY_API_KEY\")))"
-  (benedict-auth-method-create :name name :env env))
+  (benedict-auth-method-create :kind 'api-key :name name :env env))
 
 ;;;; Credentials on disk
 
@@ -386,7 +388,8 @@ names a provider that is not registered, which is a programming error."
          (method (benedict-provider-auth provider)))
     (cond
      ((null method) (funcall callback nil nil))
-     ((not (benedict-auth-method-p method))
+     ((not (and (benedict-auth-method-p method)
+                (eq (benedict-auth-method-kind method) 'api-key)))
       (funcall callback nil
                (benedict-auth--error
                 'unsupported

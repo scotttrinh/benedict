@@ -157,7 +157,9 @@ Its output is meant for a user, a frontend, or a model."
 (ert-deftest benedict-auth-consults-the-environment-only-when-nothing-is-stored ()
   (benedict-auth-test--with-file
     (benedict-auth-test--with-provider
-        (benedict-auth-env-api-key :name "Test key" :env '("BENEDICT_TEST_KEY"))
+        (benedict-auth-method-create :kind 'api-key :name "Test key" :env '("BENEDICT_TEST_KEY"))
+      (should (eq (benedict-auth-method-kind (benedict-provider-auth
+                                             (benedict-provider-get 'benedict-test-auth-provider))) 'api-key))
       (benedict-auth-test--with-environment '("BENEDICT_TEST_KEY=sk-env")
         (should (equal (benedict-auth-test--resolve 'benedict-test-auth-provider)
                        '((:api-key "sk-env") nil)))
