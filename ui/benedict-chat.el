@@ -635,6 +635,14 @@ return values are ignored.  The redraw at the end shows the compacted context."
     (benedict-chat--refresh-header session))
   nil)
 
+(defun benedict-chat-on-queue-change (session)
+  "Redraw SESSION's header when its queued messages change.  Return nil.
+For `benedict-queue-change-functions', called with (SESSION); return values
+are ignored."
+  (benedict-chat--in-buffer session
+    (benedict-chat--refresh-header session))
+  nil)
+
 (defun benedict-chat--invocation-summary (invocation)
   "Return a compact summary of INVOCATION without private arguments."
   (let* ((name (benedict-invocation-name invocation))
@@ -721,6 +729,7 @@ no attached buffer."
   (add-hook 'benedict-state-change-functions #'benedict-chat-on-state-change)
   (add-hook 'benedict-retry-pending-change-functions #'benedict-chat-on-retry-pending-change)
   (add-hook 'benedict-compact-state-change-functions #'benedict-chat-on-compact-state-change)
+  (add-hook 'benedict-queue-change-functions #'benedict-chat-on-queue-change)
   (add-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (add-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
   (add-hook 'post-command-hook #'benedict-chat--notice-closed-sessions)
@@ -736,6 +745,7 @@ Does not detach any session or kill any buffer."
   (remove-hook 'benedict-state-change-functions #'benedict-chat-on-state-change)
   (remove-hook 'benedict-retry-pending-change-functions #'benedict-chat-on-retry-pending-change)
   (remove-hook 'benedict-compact-state-change-functions #'benedict-chat-on-compact-state-change)
+  (remove-hook 'benedict-queue-change-functions #'benedict-chat-on-queue-change)
   (remove-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (remove-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
   (remove-hook 'post-command-hook #'benedict-chat--notice-closed-sessions)

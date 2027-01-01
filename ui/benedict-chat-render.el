@@ -285,10 +285,10 @@ INTERNAL-NOTES non-nil mentions in the tooltip that such notes are shown."
 
 (defun benedict-chat--queue-summary (session)
   "Describe how many messages SESSION has queued, or return nil for none."
-  (let ((steer (length (benedict-session-steer-queue session)))
-        (follow-up (length (benedict-session-follow-up-queue session))))
-    (when (> (+ steer follow-up) 0)
-      (format "Queued: %d steer, %d follow-up" steer follow-up))))
+  (let ((count (benedict-session-queue-count session)))
+    (when (> (plist-get count :total) 0)
+      (format "Queued: %d steer, %d follow-up"
+              (plist-get count :steer) (plist-get count :follow-up)))))
 
 (defconst benedict-chat--effort-levels
   '((none 0 "–") (minimal 1 "◔") (low 2 "◔") (medium 3 "◑")
@@ -398,8 +398,8 @@ are shown."
                     'benedict-chat-badge-approval 'benedict-chat-goto-approval))
                  (when queue
                    (benedict-chat--header-segment
-                    (format "⇥ %d" (+ (length (benedict-session-steer-queue session))
-                                      (length (benedict-session-follow-up-queue session))))
+                    (format "⇥ %d" (plist-get (benedict-session-queue-count session)
+                                              :total))
                     queue 'benedict-chat-badge-queue 'benedict-chat-show-queue))
                  (when model
                    (benedict-chat--header-segment

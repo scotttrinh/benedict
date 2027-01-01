@@ -380,7 +380,8 @@ no-op because that run is already ending.  Cancellation and finalization are
 still arranged if a state observer or cancellation callback exits nonlocally;
 quits and throws propagate after cleanup is arranged.  When DISCARD-QUEUED is
 non-nil, discard steering and follow-ups and invalidate deferred idle restarts,
-even when SESSION is idle or abort exits nonlocally."
+even when SESSION is idle or abort exits nonlocally.  Discarding anything
+runs `benedict-queue-change-functions'."
   (unwind-protect
       (unless (or (and (eq (benedict-session-state session) 'idle)
                        (null (benedict-session-run session)))
@@ -420,9 +421,9 @@ even when SESSION is idle or abort exits nonlocally."
                   (benedict-core--fail-run session transition-error)
                 (benedict-core--defer session))))))
     (when discard-queued
-      (setf (benedict-session-steer-queue session) nil
-            (benedict-session-follow-up-queue session) nil)
-      (cl-incf (benedict-session-terminal-epoch session))))
+      (let ((discarded (benedict-session--queue-clear session)))
+        (cl-incf (benedict-session-terminal-epoch session))
+        (when discarded (benedict-session--notify-queue-change session)))))
   (benedict-session-state session))
 
 (defun benedict-core--start-run (session)
@@ -1085,19 +1086,15 @@ is `benedict-queue-drain-mode'."
 
 (defun benedict-core--drain-queue (session which)
   "Drain SESSION's `steer' or `follow-up' queue, as WHICH names.
-Return non-nil when at least one message was taken."
-  (let ((queue (if (eq which 'steer)
-                   (benedict-session-steer-queue session)
-                 (benedict-session-follow-up-queue session))))
-    (when queue
-      (let* ((taken (if (eq benedict-queue-drain-mode 'all) queue (list (car queue))))
-             (left (nthcdr (length taken) queue)))
-        (if (eq which 'steer)
-            (setf (benedict-session-steer-queue session) left)
-          (setf (benedict-session-follow-up-queue session) left))
+Return non-nil when at least one message was taken, having run
+`benedict-queue-change-functions' once the taken content is appended."
+  (when-let* ((taken (benedict-session--queue-take
+                      session which (eq benedict-queue-drain-mode 'all))))
+    (unwind-protect
         (dolist (content taken)
           (benedict-core--emit-user-entry session content))
-        t))))
+      (benedict-session--notify-queue-change session))
+    t))
 
 ;;;; Draining an abort
 

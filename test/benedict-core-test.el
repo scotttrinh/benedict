@@ -1421,6 +1421,142 @@ running image saying so, from inside the call that did it."
           (should (integerp duration-ms))
           (should (>= duration-ms 0)))))))
 
+;;;; Queue identities and notifications
+
+(defun benedict-core-test--queue-ids (session)
+  "Return the ids of SESSION's queued items, in order."
+  (mapcar (lambda (item) (plist-get item :id)) (benedict-session-queue-list session)))
+
+(defun benedict-core-test--watch-queue (session)
+  "Record SESSION's queue ids at each change notification into a returned cell."
+  (let ((cell (list nil)))
+    (benedict-session-add-hook
+     session 'benedict-queue-change-functions
+     (lambda (current)
+       (setcar cell (append (car cell) (list (benedict-core-test--queue-ids current))))))
+    cell))
+
+(ert-deftest benedict-core-drain-announces-and-keeps-remaining-ids ()
+  "Each boundary drain announces once and leaves later items' ids alone."
+  (dolist (mode '(one-at-a-time all))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let ((benedict-queue-drain-mode mode)
+              (session (benedict-test-session nil :exhausted-action 'stop)))
+          (benedict-session-submit session "go")
+          (benedict-session-submit session "a")
+          (benedict-session-steer session "b")
+          (benedict-session-follow-up session "c")
+          (benedict-session-follow-up session "d")
+          (pcase-let ((`(,_ ,b ,c ,d) (benedict-core-test--queue-ids session))
+                      (seen (benedict-core-test--watch-queue session)))
+            (benedict-test-drain)
+            (should (equal (car seen)
+                           (if (eq mode 'all)
+                               (list (list c d) nil)
+                             (list (list b c d) (list c d) (list d) nil))))
+            (should (equal (mapcar #'benedict-entry-text
+                                   (seq-filter (lambda (e) (eq (benedict-entry-role e) 'user))
+                                               (benedict-session-path session)))
+                           '("go" "a" "b" "c" "d")))))))))
+
+(ert-deftest benedict-core-idle-restart-drain-announces ()
+  "Input queued as a run ends is announced when the idle restart drains it."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session nil :exhausted-action 'stop))
+            (queued nil))
+        (benedict-session-add-hook
+         session 'benedict-run-end-functions
+         (lambda (current)
+           (unless queued
+             (setq queued t)
+             (benedict-session-submit current "late"))))
+        (let ((seen (benedict-core-test--watch-queue session)))
+          (benedict-session-submit session "go")
+          (benedict-test-drain)
+          (should (= 2 (length (car seen))))
+          (should (= 1 (length (caar seen))))
+          (should-not (cadr (car seen))))))))
+
+(ert-deftest benedict-core-abort-discard-announces-cleared-queue ()
+  "Discarding queued input announces once, and only when something was queued."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session '(((:text "ok"))))))
+        (benedict-session-submit session "go")
+        (benedict-session-steer session "a")
+        (benedict-session-follow-up session "b")
+        (let ((ids (benedict-core-test--queue-ids session))
+              (seen (benedict-core-test--watch-queue session)))
+          (benedict-session-abort session)
+          (benedict-test-drain)
+          (should (equal ids (benedict-core-test--queue-ids session)))
+          (should-not (car seen))
+          (benedict-session-abort session t)
+          (benedict-session-abort session t)
+          (should (equal (car seen) '(nil)))
+          (should (equal (benedict-session-queue-apply
+                          session `((:op update :id ,(car ids) :content "x")))
+                         (list :applied 0 :skipped-drained (list (car ids)))))
+          (benedict-session-steer session "a")
+          (should-not (member (car (benedict-core-test--queue-ids session)) ids)))))))
+
+(ert-deftest benedict-core-abort-discard-mid-run-announces ()
+  "Aborting a live run with discard clears and announces the queue."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session '(((:text "ok"))))))
+        (benedict-session-submit session "go")
+        (benedict-session-steer session "a")
+        (let ((seen (benedict-core-test--watch-queue session)))
+          (benedict-session-abort session t)
+          (should (equal (car seen) '(nil)))
+          (benedict-test-drain)
+          (should (equal (car seen) '(nil))))))))
+
+(ert-deftest benedict-core-edits-reconcile-with-concurrent-drain ()
+  "Edits made against an older snapshot skip drained items and apply the rest."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session nil :exhausted-action 'stop)))
+        (dolist (text '("a" "b" "c" "d")) (benedict-session-steer session text))
+        (pcase-let ((`(,a ,b ,c ,d) (benedict-core-test--queue-ids session)))
+          (benedict-session-submit session "go")
+          (should (benedict-test-run-until
+                   (lambda () (= 2 (length (benedict-core-test--queue-ids session))))))
+          (should (equal (benedict-session-queue-apply
+                          session
+                          `((:op update :id ,a :content "A")
+                            (:op drop :id ,b)
+                            (:op join :ids (,a ,b) :content "ab")
+                            (:op join :ids (,b ,c ,d) :content "bcd" :kind follow-up)))
+                         (list :applied 1 :skipped-drained (list a b))))
+          (should (equal (benedict-session-queue-list session)
+                         `((:id ,c :kind follow-up :content "bcd"))))
+          (benedict-test-drain)
+          (should (equal (mapcar #'benedict-entry-text
+                                 (seq-filter (lambda (e) (eq (benedict-entry-role e) 'user))
+                                             (benedict-session-path session)))
+                         '("go" "a" "b" "bcd"))))))))
+
+(ert-deftest benedict-core-failing-queue-observer-does-not-fail-run ()
+  "A queue observer that signals during a drain does not stop the run."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session '(((:text "1")) ((:text "2"))))))
+        (benedict-session-steer session "next")
+        (benedict-session-add-hook session 'benedict-queue-change-functions
+                                   (lambda (_) (error "Observer failed")))
+        (let ((seen (benedict-core-test--watch-queue session)))
+          (cl-letf (((symbol-function 'display-warning) #'ignore))
+            (benedict-session-submit session "go")
+            (benedict-test-drain))
+          (should (equal (car seen) '(nil)))
+          (should-not (benedict-session-stop-reason session))
+          (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
+                         '("go" "1" "next" "2"))))))))
+
 (provide 'benedict-core-test)
 
 ;;; benedict-core-test.el ends here

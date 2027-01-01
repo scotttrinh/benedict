@@ -414,6 +414,68 @@ then the same for the header line."
         (benedict-chat-header-test--click badge))
       (should (equal "Queued: 2 steer, 1 follow-up" echoed)))))
 
+(defun benedict-chat-header-test--queue-badge ()
+  "Return the queue badge's text and tooltip, or nil when hidden."
+  (when-let* ((badge (benedict-chat-header-test--find "\\`Queued:")))
+    (list (substring-no-properties badge) (benedict-chat-header-test--help badge))))
+
+(ert-deftest benedict-chat-header-queue-badge-follows-queue-changes ()
+  "Enqueueing, editing, joining, dropping, and discarding redraw the badge."
+  (benedict-chat-header-test--with-chat (benedict-test-session nil)
+    (with-temp-buffer (benedict-session-steer session "a"))
+    (should (equal '("⇥ 1" "Queued: 1 steer, 0 follow-up")
+                   (benedict-chat-header-test--queue-badge)))
+    (benedict-session-follow-up session "b")
+    (benedict-session-follow-up session "c")
+    (should (equal '("⇥ 3" "Queued: 1 steer, 2 follow-up")
+                   (benedict-chat-header-test--queue-badge)))
+    (pcase-let ((`(,a ,b ,c) (mapcar (lambda (item) (plist-get item :id))
+                                     (benedict-session-queue-list session))))
+      (benedict-session-queue-apply
+       session `((:op update :id ,a :content "a" :kind follow-up)))
+      (should (equal '("⇥ 3" "Queued: 0 steer, 3 follow-up")
+                     (benedict-chat-header-test--queue-badge)))
+      (benedict-session-queue-apply session `((:op join :ids (,b ,c) :content "bc")))
+      (should (equal '("⇥ 2" "Queued: 0 steer, 2 follow-up")
+                     (benedict-chat-header-test--queue-badge)))
+      (benedict-session-queue-apply session `((:op drop :id ,a)))
+      (should (equal '("⇥ 1" "Queued: 0 steer, 1 follow-up")
+                     (benedict-chat-header-test--queue-badge))))
+    (benedict-session-abort session t)
+    (should-not (benedict-chat-header-test--queue-badge))))
+
+(ert-deftest benedict-chat-header-queue-badge-follows-drain ()
+  "The drain notification itself redraws the badge."
+  (benedict-chat-header-test--with-chat
+      (benedict-test-session '(((:text "1")) ((:text "2")) ((:text "3"))))
+    (benedict-chat-send "go")
+    (benedict-session-steer session "a")
+    (benedict-session-steer session "b")
+    (should (equal '("⇥ 2" "Queued: 2 steer, 0 follow-up")
+                   (benedict-chat-header-test--queue-badge)))
+    ;; Leave only the queue handler, so no other hook can redraw the badge.
+    (benedict-chat-uninstall)
+    (add-hook 'benedict-queue-change-functions #'benedict-chat-on-queue-change)
+    (let (seen)
+      (benedict-session-add-hook
+       session 'benedict-queue-change-functions
+       (lambda (_)
+         (push (with-current-buffer buffer (car (benedict-chat-header-test--queue-badge)))
+               seen)))
+      (benedict-test-drain)
+      (should (equal '("⇥ 1" nil) (reverse seen))))))
+
+(ert-deftest benedict-chat-header-uninstall-stops-following-queue ()
+  "The queue handler is subscribed once and removed on uninstall."
+  (benedict-chat-header-test--with-chat (benedict-test-session nil)
+    (benedict-chat-install)
+    (should (equal '(benedict-chat-on-queue-change) benedict-queue-change-functions))
+    (should-not (benedict-chat-on-queue-change (benedict-session-create)))
+    (benedict-chat-uninstall)
+    (should-not benedict-queue-change-functions)
+    (benedict-session-steer session "a")
+    (should-not (benedict-chat-header-test--queue-badge))))
+
 ;;;; Model and effort
 
 (ert-deftest benedict-chat-header-model-segment ()

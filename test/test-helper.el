@@ -274,6 +274,7 @@ so that concurrent sessions in one test do not pollute each other."
     benedict-tool-start-functions
     benedict-tool-end-functions
     benedict-state-change-functions
+    benedict-queue-change-functions
     benedict-continue-predicate-functions
     benedict-context-filter-functions
     benedict-request-filter-functions

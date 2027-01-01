@@ -581,6 +581,246 @@ tool that must reach one session only stays out of it."
         (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
                        '("first" "1" "interrupting" "2")))))))
 
+;;;; Queue inspection and editing
+
+(defun benedict-session-test--queued (&rest items)
+  "Return a session holding ITEMS, each a (KIND CONTENT) pair."
+  (let ((session (benedict-session-create)))
+    (pcase-dolist (`(,kind ,content) items)
+      (if (eq kind 'steer)
+          (benedict-session-steer session content)
+        (benedict-session-follow-up session content)))
+    session))
+
+(defun benedict-session-test--ids (session)
+  "Return the ids of SESSION's queued items, in order."
+  (mapcar (lambda (item) (plist-get item :id)) (benedict-session-queue-list session)))
+
+(defun benedict-session-test--queue (session)
+  "Return SESSION's queued items as (KIND CONTENT) pairs."
+  (mapcar (lambda (item) (list (plist-get item :kind) (plist-get item :content)))
+          (benedict-session-queue-list session)))
+
+(ert-deftest benedict-session-queue-list-and-count ()
+  "Queued items are listed steer first, in FIFO order, and counted by kind."
+  (let ((session (benedict-session-create)))
+    (should-not (benedict-session-queue-list session))
+    (should (equal (benedict-session-queue-count session)
+                   '(:steer 0 :follow-up 0 :total 0)))
+    (should (equal "f1" (benedict-session-follow-up session "f1")))
+    (should (equal "s1" (benedict-session-steer session "s1")))
+    (benedict-session-follow-up session "f2")
+    (benedict-session-steer session "s1")
+    (should (benedict-session-queued-p session))
+    (should (equal (benedict-session-test--queue session)
+                   '((steer "s1") (steer "s1") (follow-up "f1") (follow-up "f2"))))
+    (should (equal (benedict-session-queue-count session)
+                   '(:steer 2 :follow-up 2 :total 4)))
+    (let ((items (benedict-session-queue-list session))
+          (ids (benedict-session-test--ids session)))
+      (dolist (item items)
+        (should (equal (cl-loop for (key _) on item by #'cddr collect key)
+                       '(:id :kind :content)))
+        (should (plist-get item :id)))
+      (should (= 4 (length (delete-dups (copy-sequence ids)))))
+      (plist-put (car items) :content "tampered")
+      (plist-put (car items) :id "tampered")
+      (setcar items nil)
+      (should (equal ids (benedict-session-test--ids session)))
+      (should (equal (car (benedict-session-test--queue session)) '(steer "s1"))))))
+
+(ert-deftest benedict-session-queue-ids-survive-enqueue-and-drain ()
+  "An item keeps its id as others arrive and drain, and ids are never reused."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session nil :exhausted-action 'stop))
+            (same "same"))
+        (benedict-session-steer session same)
+        (benedict-session-steer session same)
+        (benedict-session-follow-up session same)
+        (pcase-let ((`(,a ,b ,c) (benedict-session-test--ids session)))
+          (benedict-session-follow-up session "later")
+          (let ((d (nth 3 (benedict-session-test--ids session))))
+            (should (equal (list a b c d) (benedict-session-test--ids session)))
+            (benedict-session-submit session "go")
+            (dolist (left (list (list b c d) (list c d) (list d) nil))
+              (should (benedict-test-run-until
+                       (lambda () (= (length left)
+                                     (length (benedict-session-queue-list session))))))
+              (should (equal left (benedict-session-test--ids session))))
+            (benedict-test-drain)
+            (benedict-session-steer session same)
+            (should-not (member (car (benedict-session-test--ids session))
+                                (list a b c d)))))))))
+
+(ert-deftest benedict-session-queue-lists-directly-assigned-content ()
+  "Content written straight into a queue slot is still listed with an id."
+  (let ((session (benedict-session-create)))
+    (setf (benedict-session-follow-up-queue session) '("later"))
+    (benedict-session-follow-up session "last")
+    (should (equal (benedict-session-test--queue session)
+                   '((follow-up "later") (follow-up "last"))))
+    (should (equal (benedict-session-test--ids session)
+                   (benedict-session-test--ids session)))
+    (should (cl-every #'identity (benedict-session-test--ids session)))))
+
+(ert-deftest benedict-session-queue-direct-pop-keeps-survivor-id ()
+  "Popping a queue slot directly retires that item's id, even for shared content."
+  (dolist (kind '(steer follow-up))
+    (let ((same (copy-sequence "same")))
+      (let ((session (benedict-session-test--queued (list kind same) (list kind same))))
+        (pcase-let ((`(,first ,second) (benedict-session-test--ids session)))
+          (if (eq kind 'steer)
+              (pop (benedict-session-steer-queue session))
+            (pop (benedict-session-follow-up-queue session)))
+          (should (equal (benedict-session-test--ids session) (list second)))
+          (should (equal (benedict-session-queue-apply
+                          session `((:op drop :id ,first)))
+                         (list :applied 0 :skipped-drained (list first))))
+          (should (equal (benedict-session-test--ids session) (list second))))))))
+
+(ert-deftest benedict-session-queue-direct-pop-after-edit-keeps-survivor-id ()
+  "Ids stay with their own items after an edit rebuilds the queues."
+  (let ((same (copy-sequence "same")))
+    (let ((session (benedict-session-test--queued
+                    (list 'steer same) (list 'steer same) '(steer "other"))))
+      (pcase-let ((`(,_ ,second ,third) (benedict-session-test--ids session)))
+        (benedict-session-queue-apply session `((:op drop :id ,third)))
+        (pop (benedict-session-steer-queue session))
+        (should (equal (benedict-session-test--ids session) (list second)))))))
+
+(ert-deftest benedict-session-queue-apply-updates-moves-and-drops ()
+  "Edits replace content in place, move items between kinds, and drop them."
+  (let ((session (benedict-session-test--queued
+                  '(steer "a") '(steer "b") '(steer "c") '(follow-up "d"))))
+    (pcase-let ((`(,a ,b ,c ,d) (benedict-session-test--ids session)))
+      (should (equal (benedict-session-queue-apply
+                      session
+                      `((:op update :id ,b :content "B")
+                        (:op update :id ,a :content "A" :kind follow-up)
+                        (:op update :id ,d :content "D" :kind follow-up)
+                        (:op drop :id ,c)))
+                     '(:applied 4 :skipped-drained nil)))
+      (should (equal (benedict-session-test--queue session)
+                     '((steer "B") (follow-up "D") (follow-up "A"))))
+      (should (equal (benedict-session-test--ids session) (list b d a)))
+      (should (equal (benedict-session-steer-queue session) '("B")))
+      (should (equal (benedict-session-follow-up-queue session) '("D" "A")))
+      (benedict-session-queue-apply
+       session `((:op update :id ,a :content "A" :kind steer)))
+      (should (equal (benedict-session-test--ids session) (list b a d))))))
+
+(ert-deftest benedict-session-queue-apply-joins ()
+  "A join keeps the first survivor's id and place unless a kind moves it."
+  (let ((session (benedict-session-test--queued
+                  '(steer "a") '(steer "b") '(steer "c") '(steer "d")
+                  '(follow-up "e") '(follow-up "f"))))
+    (pcase-let ((`(,a ,b ,c ,d ,e ,f) (benedict-session-test--ids session)))
+      (should (equal (benedict-session-queue-apply
+                      session `((:op join :ids (,b ,c) :content "bc")))
+                     '(:applied 1 :skipped-drained nil)))
+      (should (equal (benedict-session-test--ids session) (list a b d e f)))
+      (should (equal (benedict-session-queue-apply
+                      session `((:op join :ids ("gone" ,d ,e) :content "de")))
+                     '(:applied 1 :skipped-drained ("gone"))))
+      (should (equal (benedict-session-test--queue session)
+                     '((steer "a") (steer "bc") (steer "de") (follow-up "f"))))
+      (should (equal (benedict-session-test--ids session) (list a b d f)))
+      (benedict-session-queue-apply
+       session `((:op join :ids (,a ,b) :content "abc" :kind follow-up)))
+      (should (equal (benedict-session-test--queue session)
+                     '((steer "de") (follow-up "f") (follow-up "abc"))))
+      (should (equal (benedict-session-test--ids session) (list d f a))))))
+
+(ert-deftest benedict-session-queue-apply-skips-missing-items ()
+  "Edits naming items no longer queued report them and insert nothing."
+  (let ((session (benedict-session-test--queued '(steer "a"))))
+    (let ((a (car (benedict-session-test--ids session))))
+      (should (equal (benedict-session-queue-apply
+                      session
+                      `((:op drop :id ,a)
+                        (:op update :id ,a :content "again" :kind follow-up)
+                        (:op drop :id "x")
+                        (:op join :ids ("y" "z") :content "yz" :kind steer)))
+                     (list :applied 1 :skipped-drained (list a "x" "y" "z"))))
+      (should-not (benedict-session-queued-p session))
+      (should-not (benedict-session-queue-list session)))))
+
+(ert-deftest benedict-session-queue-apply-rejects-invalid-edits ()
+  "An unknown op or kind signals and leaves the whole batch unapplied."
+  (let* ((session (benedict-session-test--queued '(steer "a")))
+         (a (car (benedict-session-test--ids session))))
+    (dolist (bad `((:op explode :id ,a)
+                   (:id ,a :content "x")
+                   (:op update :id ,a :content "x" :kind later)
+                   (:op update :id "gone" :content "x" :kind later)
+                   (:op join :ids (,a) :content "x" :kind later)
+                   (:op update :content "missing")
+                   (:op drop)
+                   (:op drop :id nil)
+                   (:op drop :id "")
+                   (:op update :id 7 :content "x")
+                   (:op join :content "x")
+                   (:op join :ids nil :content "x")
+                   (:op join :ids ,a :content "x")
+                   (:op join :ids (,a . "x") :content "x")
+                   (:op join :ids (,a "") :content "x")
+                   (:op join :ids (,a nil) :content "x")))
+      (should-error (benedict-session-queue-apply
+                     session (list (list :op 'drop :id a) bad))
+                    :type 'wrong-type-argument)
+      (should (equal (benedict-session-test--queue session) '((steer "a")))))))
+
+(ert-deftest benedict-session-queue-change-hook ()
+  "Observers hear once per enqueue and once per batch that changed the queue."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)) seen)
+      (add-hook 'benedict-queue-change-functions
+                (lambda (current)
+                  (push (if (and (eq current session)
+                                 (eq benedict-current-session session))
+                            (benedict-session-test--queue current)
+                          'wrong-session)
+                        seen)
+                  'ignored))
+      (should (equal "a" (benedict-session-steer session "a")))
+      (benedict-session-follow-up session "b")
+      (benedict-session-follow-up session "c")
+      (should (equal (reverse seen)
+                     '(((steer "a"))
+                       ((steer "a") (follow-up "b"))
+                       ((steer "a") (follow-up "b") (follow-up "c")))))
+      (pcase-let ((`(,a ,b ,c) (benedict-session-test--ids session)))
+        (dolist (edits `(((:op update :id ,a :content "A"))
+                         ((:op update :id ,a :content "A" :kind follow-up))
+                         ((:op join :ids (,b ,c) :content "bc"))
+                         ((:op update :id ,b :content "BC") (:op drop :id ,a))))
+          (setq seen nil)
+          (benedict-session-queue-apply session edits)
+          (should (equal seen (list (benedict-session-test--queue session)))))
+        (setq seen nil)
+        (benedict-session-queue-apply session nil)
+        (benedict-session-queue-apply
+         session `((:op drop :id ,a) (:op update :id ,b :content "BC")))
+        (should-not seen)))))
+
+(ert-deftest benedict-session-queue-change-hook-isolates-errors ()
+  "A failing observer stops neither later observers nor the caller."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)) (heard 0) warnings)
+      (add-hook 'benedict-queue-change-functions
+                (lambda (_) (error "Observer failed")))
+      (benedict-session-add-hook session 'benedict-queue-change-functions
+                                 (lambda (_) (cl-incf heard)))
+      (cl-letf (((symbol-function 'display-warning)
+                 (lambda (_type message &rest _) (push message warnings))))
+        (should (equal "a" (benedict-session-steer session "a")))
+        (should (equal (benedict-session-queue-apply
+                        session `((:op drop :id ,(car (benedict-session-test--ids session)))))
+                       '(:applied 1 :skipped-drained nil))))
+      (should (= heard 2))
+      (should (= (length warnings) 2)))))
+
 ;;;; Properties
 
 (ert-deftest benedict-session-terminal-hook-remains-last ()
