@@ -24,6 +24,21 @@
       package-check-signature nil)
 (package-initialize)
 
+(defun benedict-installed-artifacts--header-text ()
+  "Return this buffer's header text with its properties."
+  ;; `format-mode-line' returns an empty string in batch Emacs.
+  (if noninteractive
+      (mapconcat (lambda (part) (if (stringp part) part " ")) header-line-format "")
+    (format-mode-line header-line-format nil (selected-window) (current-buffer))))
+
+(defun benedict-installed-artifacts--header-help ()
+  "Return every tooltip in this buffer's header line."
+  (let ((text (benedict-installed-artifacts--header-text)) (pos 0) help)
+    (while (< pos (length text))
+      (when-let* ((tip (get-text-property pos 'help-echo text))) (push tip help))
+      (setq pos (next-single-property-change pos 'help-echo text (length text))))
+    (string-join (nreverse help) "\n")))
+
 (defun benedict-installed-artifacts--path (feature)
   "Assert that FEATURE was located and loaded from the local package directory."
   (let ((library-file (locate-library (symbol-name feature)))
@@ -270,7 +285,7 @@
         (should (string-search "This is **installed-bold**."
                                (buffer-substring-no-properties marker (point-max))))
         (should (string-search "assistant" (buffer-string)))
-        (should (string-search "idle" header-line-format))
+        (should (string-prefix-p "Idle" (benedict-installed-artifacts--header-help)))
         (should (equal prompt (buffer-substring-no-properties
                                marker (+ marker (length prompt))))))
       (set-marker marker nil))))
@@ -419,8 +434,8 @@
   "Cancelled timers for retry scenarios.")
 
 (defun benedict-installed-artifacts--retry-header (buffer)
-  "Return BUFFER's displayed header text."
-  (with-current-buffer buffer header-line-format))
+  "Return the tooltips of BUFFER's header line."
+  (with-current-buffer buffer (benedict-installed-artifacts--header-help)))
 
 (defun benedict-installed-artifacts--retry-failure (session buffer status)
   "Submit through BUFFER and deliver STATUS to SESSION."
@@ -443,7 +458,7 @@
          (buffer (benedict-chat-buffer-for-session session)))
     (benedict-installed-artifacts--retry-failure session buffer 429)
     (should (benedict-retry-pending-p session))
-    (should (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+    (should (string-search "Retry pending" (benedict-installed-artifacts--retry-header buffer)))
     (should (= (length benedict-installed-artifacts--timers) 1))
     (should (= (plist-get (car benedict-installed-artifacts--timers) :delay) 7))
     (funcall (plist-get (car benedict-installed-artifacts--timers) :callback))
@@ -465,7 +480,7 @@
       (should (string-search "gateway failure" (buffer-string)))
       (should (string-search "retry succeeded" (buffer-string))))
     (should-not (benedict-retry-pending-p session))
-    (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))))
+    (should-not (string-search "Retry pending" (benedict-installed-artifacts--retry-header buffer)))))
 
 (defun benedict-installed-artifacts--retry-unauthorized (workspace)
   "Check WORKSPACE does not retry an authentication failure."
@@ -474,7 +489,7 @@
     (benedict-installed-artifacts--retry-failure session buffer 401)
     (should-not (benedict-retry-pending-p session))
     (should-not benedict-installed-artifacts--timers)
-    (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+    (should-not (string-search "Retry pending" (benedict-installed-artifacts--retry-header buffer)))
     (should (= (length benedict-installed-artifacts--calls) 1))))
 
 (defun benedict-installed-artifacts--retry-abort (workspace)
@@ -488,8 +503,8 @@
       (with-current-buffer buffer (call-interactively #'benedict-chat-abort))
       (should-not (benedict-retry-pending-p session))
       (should (memq timer benedict-installed-artifacts--cancelled))
-      (should (string-search "retry pending" pending-header))
-      (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+      (should (string-search "Retry pending" pending-header))
+      (should-not (string-search "Retry pending" (benedict-installed-artifacts--retry-header buffer)))
       (funcall (plist-get timer :callback))
       (benedict-installed-artifacts--drain)
       (should (= (length benedict-installed-artifacts--calls) 1)))))
@@ -504,7 +519,7 @@
       (benedict-store-close-session workspace)
       (should-not (benedict-retry-pending-p session))
       (should (memq timer benedict-installed-artifacts--cancelled))
-      (should-not (string-search "retry pending" (benedict-installed-artifacts--retry-header buffer)))
+      (should-not (string-search "Retry pending" (benedict-installed-artifacts--retry-header buffer)))
       (funcall (plist-get timer :callback))
       (benedict-installed-artifacts--drain)
       (should (= (length benedict-installed-artifacts--calls) 1)))))
@@ -690,12 +705,12 @@
                      (apply original-make-process args))))
           (setcar (cdr (memq :script (benedict-model-meta model))) script)
           (with-current-buffer buffer
-            (should (string-search root header-line-format))
-            (should (string-search (benedict-model-id model) header-line-format))
+            (should (string-search root (benedict-installed-artifacts--header-help)))
+            (should (string-search (benedict-model-id model) (benedict-installed-artifacts--header-text)))
             (benedict-chat-send "Run the command"))
           (benedict-installed-artifacts--drain)
           (with-current-buffer buffer
-            (should (string-search "awaiting approval" header-line-format))
+            (should (string-search "⚠ 1" (benedict-installed-artifacts--header-text)))
             (should-not (string-search "PRIVATE-COMMAND" (buffer-string)))
             (goto-char (point-min))
             (should (search-forward "Approve once" nil t))
@@ -715,8 +730,8 @@
             (with-current-buffer buffer (benedict-chat-send "Wait for the job"))
             (benedict-installed-artifacts--drain)
             (with-current-buffer buffer
-              (should (string-search "running process-wait" header-line-format))
-              (should (string-search job header-line-format))
+              (should (string-search (concat "Running process-wait " job)
+                                     (benedict-installed-artifacts--header-help)))
               (should-not (string-search "PRIVATE-COMMAND" (buffer-string))))
             (with-temp-file gate (insert "go"))
             (let ((steps 0))
@@ -828,7 +843,7 @@
         (while (and queue (< steps 200)) (funcall (pop queue)) (cl-incf steps))
         (should-not queue))
       (with-current-buffer buffer
-        (should (string-match-p "tool turn limit.*submit new user input" header-line-format)))
+        (should (string-match-p "Stopped: tool turn limit.*submit new user input" (benedict-installed-artifacts--header-help))))
       (benedict-store-close-session workspace)
       (setq workspace (benedict-distro-resume-session id :model model :configure #'benedict-installed-artifacts--budget-configure))
       (setq session workspace)
@@ -893,7 +908,7 @@
                               (plist-get request :entries))))
       (with-current-buffer buffer
         (should-not (string-match-p "Context estimate:" (buffer-string)))
-        (should (string-match-p "20 in / 4 out" header-line-format)))
+        (should (string-match-p "Last turn: 20 input, 0 cache read, 4 output" (benedict-installed-artifacts--header-help))))
       (let ((benedict-budget-soft-ratio 0.000001))
         (dolist (input '("third" "fourth"))
           (with-current-buffer buffer (benedict-chat-send input))

@@ -416,6 +416,43 @@ hooks."
          (set 'benedict-retry-http--installed
               benedict-test--retry-http-installed)))))
 
+;;;; Chat header line
+
+(defun benedict-test--flatten-header (construct)
+  "Return the text CONSTRUCT renders, for batch Emacs."
+  (cond
+   ((stringp construct) (replace-regexp-in-string "%%" "%" construct t t))
+   ((eq (car-safe (car-safe (cdr-safe construct))) 'benedict-chat--header-right-align)
+    " ")
+   ((and (consp construct) (stringp (car construct)))
+    (apply #'concat (mapcar #'benedict-test--flatten-header construct)))
+   ((null construct) "")
+   (t (error "Unsupported header construct: %S" construct))))
+
+(defun benedict-test-header (&optional construct)
+  "Return the propertized text of CONSTRUCT, defaulting to this buffer's header.
+`format-mode-line' always returns an empty string in batch Emacs, so the
+construct is flattened by hand there."
+  (let ((construct (or construct header-line-format)))
+    (if noninteractive
+        (benedict-test--flatten-header construct)
+      (format-mode-line construct nil (selected-window) (current-buffer)))))
+
+(defun benedict-test-header-segments (&optional construct)
+  "Return each segment of CONSTRUCT that has a `help-echo', in order."
+  (let ((text (benedict-test-header construct)) (pos 0) segments)
+    (while (< pos (length text))
+      (let ((end (next-single-property-change pos 'help-echo text (length text))))
+        (when (get-text-property pos 'help-echo text)
+          (push (substring text pos end) segments))
+        (setq pos end)))
+    (nreverse segments)))
+
+(defun benedict-test-header-help (&optional construct)
+  "Return every tooltip of CONSTRUCT joined into one string."
+  (mapconcat (lambda (segment) (get-text-property 0 'help-echo segment))
+             (benedict-test-header-segments construct) "\n"))
+
 (provide 'test-helper)
 
 ;;; test-helper.el ends here

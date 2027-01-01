@@ -104,6 +104,9 @@ explicitly.  Each value is itself a hash of block index to the
 (defvar-local benedict-chat--approval-prompts nil
   "Hash table of active approval prompt descriptors by request id.")
 
+(defvar-local benedict-chat--header-closed nil
+  "Non-nil when the header line was last drawn for a closed session.")
+
 (defcustom benedict-chat-show-internal-notes nil
   "Non-nil to show internal bookkeeping notes in chat buffers by default.
 `benedict-chat-toggle-internal-notes' overrides this setting in the current
@@ -601,7 +604,8 @@ Intended for `benedict-head-change-functions', whose calling convention is
 only for moves no other hook reports -- in practice a fork -- where the
 whole rendered path has changed."
   (benedict-chat--in-buffer session
-    (benedict-chat--rebuild session))
+    (benedict-chat--rebuild session)
+    (benedict-chat--refresh-header session))
   nil)
 
 (defun benedict-chat-on-state-change (session _old _new)
@@ -619,6 +623,14 @@ is (SESSION OLD NEW) and whose return value is ignored."
   "Redraw SESSION's header when its automatic retry changes.  Return nil.
 For `benedict-retry-pending-change-functions', called with (SESSION PENDING);
 return values are ignored."
+  (benedict-chat--in-buffer session
+    (benedict-chat--refresh-header session))
+  nil)
+
+(defun benedict-chat-on-compact-state-change (session _active)
+  "Redraw SESSION's header when compaction starts or ends.  Return nil.
+For `benedict-compact-state-change-functions', called with (SESSION ACTIVE-P);
+return values are ignored.  The redraw at the end shows the compacted context."
   (benedict-chat--in-buffer session
     (benedict-chat--refresh-header session))
   nil)
@@ -656,18 +668,39 @@ Intended for `benedict-tool-end-functions', whose calling convention is
     (benedict-chat--refresh-header session))
   nil)
 
+(defun benedict-chat--pending-approvals ()
+  "Return the start markers of this buffer's active approval prompts, in order."
+  (let (markers)
+    (when benedict-chat--approval-prompts
+      (maphash (lambda (_id prompt)
+                 (let ((start (plist-get prompt :start)))
+                   (when (and (plist-get prompt :active) (marker-buffer start))
+                     (push start markers))))
+               benedict-chat--approval-prompts))
+    (sort markers #'<)))
+
 (defun benedict-chat--refresh-header (session)
   "Recompute the header line for SESSION in the current buffer."
+  (setq benedict-chat--header-closed (and (benedict-store-session-closed-p session) t))
   (setq header-line-format
-        (concat (benedict-chat-header-line session)
-                (when benedict-chat-show-internal-notes "  (internal notes shown)")
-                (when (benedict-retry-pending-p session) "  (retry pending)")
-                (cond ((and benedict-chat--approval-prompts
-                            (> (hash-table-count benedict-chat--approval-prompts) 0))
-                       "  awaiting approval")
-                      (benedict-chat--active-tool
-                       (format "  running %s" benedict-chat--active-tool)))))
+        (benedict-chat-header-line
+         session
+         :active-tool benedict-chat--active-tool
+         :approvals (length (benedict-chat--pending-approvals))
+         :internal-notes benedict-chat-show-internal-notes))
   (force-mode-line-update))
+
+(defun benedict-chat--notice-closed-sessions ()
+  "Redraw the header of every chat whose session was closed since it was drawn."
+  ;; The store announces no closure, and any command may close a session.
+  (maphash (lambda (session buffer)
+             (when (and (buffer-live-p buffer)
+                        (not (eq (and (benedict-store-session-closed-p session) t)
+                                 (buffer-local-value 'benedict-chat--header-closed buffer)))
+                        (eq session (buffer-local-value 'benedict-chat--session buffer)))
+               (with-current-buffer buffer
+                 (ignore-errors (benedict-chat--refresh-header session)))))
+           benedict-chat--buffers))
 
 ;;;; Installation
 
@@ -687,8 +720,10 @@ no attached buffer."
   (add-hook 'benedict-head-change-functions #'benedict-chat-on-head-change)
   (add-hook 'benedict-state-change-functions #'benedict-chat-on-state-change)
   (add-hook 'benedict-retry-pending-change-functions #'benedict-chat-on-retry-pending-change)
+  (add-hook 'benedict-compact-state-change-functions #'benedict-chat-on-compact-state-change)
   (add-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (add-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
+  (add-hook 'post-command-hook #'benedict-chat--notice-closed-sessions)
   t)
 
 (defun benedict-chat-uninstall ()
@@ -700,8 +735,10 @@ Does not detach any session or kill any buffer."
   (remove-hook 'benedict-head-change-functions #'benedict-chat-on-head-change)
   (remove-hook 'benedict-state-change-functions #'benedict-chat-on-state-change)
   (remove-hook 'benedict-retry-pending-change-functions #'benedict-chat-on-retry-pending-change)
+  (remove-hook 'benedict-compact-state-change-functions #'benedict-chat-on-compact-state-change)
   (remove-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (remove-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
+  (remove-hook 'post-command-hook #'benedict-chat--notice-closed-sessions)
   t)
 
 ;;;; Commands
@@ -1001,7 +1038,9 @@ for a closed stored session."
     (when (benedict-store-session-closed-p session)
       (user-error "Session is closed"))
     (unless (string-empty-p (string-trim text))
-      (benedict-session-submit session text))))
+      (prog1 (benedict-session-submit session text)
+        (when (benedict-session-queued-p session)
+          (benedict-chat--refresh-header session))))))
 
 ;;;###autoload
 (defun benedict-chat-new-project-session (directory model &optional configure)
@@ -1351,8 +1390,54 @@ Interactively, offer only controls declared by the current model.  FAMILY is
           (key (if (eq family 'reasoning) :reasoning-controls :output-controls))
           (values (benedict-model-compat-get model key)))
      (list family (intern (completing-read "Value: " values nil t)))))
-  (benedict-models-set-control (benedict-chat--session-or-error) family value)
+  (let ((session (benedict-chat--session-or-error)))
+    (benedict-models-set-control session family value)
+    (benedict-chat--refresh-header session))
   (message "Benedict %s control set to %s" family value))
+
+(defun benedict-chat-set-reasoning-effort (level)
+  "Set this chat session's reasoning effort to LEVEL and redraw the header.
+Interactively, offer the levels the current model declares.  Signal
+`user-error' interactively when it declares none, `benedict-session-error'
+outside a chat buffer, and `benedict-models-control-unsupported' for an
+unsupported LEVEL."
+  (interactive
+   (let* ((session (benedict-chat--session-or-error))
+          (model (benedict-session-model session))
+          (levels (and model (benedict-model-compat-get model :reasoning-controls)))
+          (current (plist-get (benedict-models-controls session) :reasoning)))
+     (unless levels (user-error "This model declares no reasoning controls"))
+     (list (intern (completing-read "Reasoning effort: "
+                                    (mapcar #'symbol-name levels) nil t nil nil
+                                    (and current (symbol-name current)))))))
+  (benedict-chat-set-model-control 'reasoning level))
+
+(defun benedict-chat-open-project ()
+  "Visit this chat session's project root in Dired.
+Signal `user-error' when the session has no root or the directory is missing,
+and `benedict-session-error' outside a chat buffer."
+  (interactive)
+  (let ((root (benedict-session-get (benedict-chat--session-or-error)
+                                    :benedict-project-root)))
+    (unless (and (stringp root) (file-directory-p root))
+      (user-error "Project directory is unavailable"))
+    (dired root)))
+
+(defun benedict-chat-goto-approval ()
+  "Move point to the first pending approval prompt in this chat buffer.
+Signal `user-error' when none is pending and `benedict-session-error' outside
+a chat buffer."
+  (interactive)
+  (benedict-chat--session-or-error)
+  (goto-char (or (car (benedict-chat--pending-approvals))
+                 (user-error "No approval is pending"))))
+
+(defun benedict-chat-show-queue ()
+  "Echo how many steer and follow-up messages this chat session has queued.
+Signal `benedict-session-error' outside a chat buffer."
+  (interactive)
+  (message "%s" (or (benedict-chat--queue-summary (benedict-chat--session-or-error))
+                    "No queued messages")))
 
 (defun benedict-chat--cycle-sibling (step)
   "Move head to the sibling STEP positions from the entry at head.

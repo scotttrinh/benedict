@@ -67,9 +67,54 @@
   "Face for the branch affordance, as in \"2/3\"."
   :group 'benedict-chat)
 
-(defface benedict-chat-status
-  '((t :inherit mode-line-emphasis))
-  "Face for the status line."
+(defface benedict-chat-status-idle
+  '((t :inherit shadow))
+  "Face for the header status glyph of an idle session."
+  :group 'benedict-chat)
+
+(defface benedict-chat-status-working
+  '((t :inherit success))
+  "Face for the header status glyph while a session works."
+  :group 'benedict-chat)
+
+(defface benedict-chat-status-exceptional
+  '((t :inherit error))
+  "Face for the header status glyph of a closed or stopped session."
+  :group 'benedict-chat)
+
+(defface benedict-chat-badge-approval
+  '((t :inherit warning))
+  "Face for the header badge counting pending approvals."
+  :group 'benedict-chat)
+
+(defface benedict-chat-badge-queue
+  '((t :inherit font-lock-type-face))
+  "Face for the header badge counting queued messages."
+  :group 'benedict-chat)
+
+(defface benedict-chat-effort
+  '((t :inherit font-lock-function-name-face))
+  "Face for the header reasoning effort indicator."
+  :group 'benedict-chat)
+
+(defface benedict-chat-effort-max
+  '((t :inherit font-lock-keyword-face))
+  "Face for the header reasoning effort indicator at `max'."
+  :group 'benedict-chat)
+
+(defface benedict-chat-context-ok
+  '((t :inherit success))
+  "Face for the header context ring below the soft threshold."
+  :group 'benedict-chat)
+
+(defface benedict-chat-context-warn
+  '((t :inherit warning))
+  "Face for the header context ring at or above the soft threshold."
+  :group 'benedict-chat)
+
+(defface benedict-chat-context-high
+  '((t :inherit error))
+  "Face for the header context ring at or above 90% of the window."
   :group 'benedict-chat)
 
 ;;;; Markdown

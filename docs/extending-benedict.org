@@ -21,7 +21,8 @@ protocol-specific framing; they cannot guarantee a request fits.  Routine estima
 are not added to the transcript or model context.  Any caller can inspect the most
 recent prepared estimate, including a blocked one, with
 =benedict-budget-session-estimate=; =benedict-session-last-error= exposes the stop.
-Chat's header separately shows actual provider-reported usage when available.  A
+Chat's header ring shows =benedict-budget-context-stats=, which prefers
+provider-reported usage and otherwise estimates.  A
 local budget stop is not automatically retried.  Use =M-x benedict-chat-compact=,
 start a fresh session or choose a larger model when the context limit is reached.
 

@@ -183,8 +183,8 @@ installing the distro does not register the gateway.
    `coding`.
 2. In the chat, press `C-c C-s` and enter a request, such as asking the agent
    to investigate a failing test, propose a fix, and run the test. While a run
-   is active, another submission queues steering. The header shows the project,
-   model and activity.
+   is active, another submission queues steering. The header shows status,
+   project, title, model and context use; hover for details or click to act.
 3. For a proposed edit or process, activate **Review details** to inspect the
    diff or the working directory and exact command. Choose **Approve once**,
    **Grant for session**, or **Deny**. Review the displayed category, base
@@ -213,8 +213,9 @@ It does not include `eval-elisp`. The finite tool-turn budget defaults to 20;
 after that stop, submit new user input with `C-c C-s` to continue. A retry
 alone does not reset it. Context estimates are available via
 `benedict-budget-session-estimate` and are not exact provider token counts;
-chat warns at the threshold instead of displaying routine estimates. Its header
-shows provider-reported usage separately when available. Use `C-c C-k` for manual
+chat adds a warning to the transcript at the threshold. The header's context
+ring uses provider-reported usage when available and an estimate otherwise;
+hover over it for the breakdown. Use `C-c C-k` for manual
 compaction, or start a fresh session or choose a
 larger model (`C-c C-m`) if the hard context budget is exhausted.
 

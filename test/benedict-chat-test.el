@@ -641,7 +641,9 @@ style the rest of the message as code until its partner turned up."
       (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-entry-update))
                               benedict-entry-update-functions)))
       (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-retry-pending-change))
-                              benedict-retry-pending-change-functions))))))
+                              benedict-retry-pending-change-functions)))
+      (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-compact-state-change))
+                              benedict-compact-state-change-functions))))))
 
 (ert-deftest benedict-chat-shows-provider-approval-tool-and-stop ()
   "Show each stage of a dispatch without disclosing private arguments."
@@ -669,31 +671,36 @@ style the rest of the message as code until its partner turned up."
                     (progn
                       (setq buffer (benedict-chat-for-session session))
                       (with-current-buffer buffer
-                        (should (string-search root header-line-format))
-                        (should (string-search model-id header-line-format)))
+                        (should (string-search (file-name-nondirectory root)
+                                               (benedict-test-header)))
+                        (should (string-search root (benedict-test-header-help)))
+                        (should (string-search model-id (benedict-test-header))))
                       (benedict-session-submit session "go")
                       (should (benedict-test-run-until
                                (lambda () (eq (benedict-session-state session)
                                               'provider-wait))))
                       (with-current-buffer buffer
-                        (should (string-search "provider" header-line-format)))
+                        (should (string-search "Waiting for provider" (benedict-test-header-help))))
                       (benedict-test-drain)
                       (with-current-buffer buffer
-                        (should (string-search "approval" (downcase header-line-format)))
-                        (should-not (string-search "PRIVATE-COMMAND" header-line-format))
+                        (should (string-search "⚠ 1" (benedict-test-header)))
+                        (should (string-search "approval" (benedict-test-header-help)))
+                        (should-not (string-search "PRIVATE-COMMAND" (concat (benedict-test-header)
+                                                                 (benedict-test-header-help))))
                         (goto-char (point-min))
                         (should (search-forward "Approve once" nil t))
                         (button-activate (button-at (match-beginning 0))))
                       (benedict-test-drain)
                       (should done)
                       (with-current-buffer buffer
-                        (should (string-search "running process-wait" header-line-format))
-                        (should (string-search "job-123" header-line-format))
-                        (should-not (string-search "PRIVATE-COMMAND" header-line-format)))
+                        (should (string-search "Running process-wait job-123"
+                                               (benedict-test-header-help)))
+                        (should-not (string-search "PRIVATE-COMMAND" (concat (benedict-test-header)
+                                                                 (benedict-test-header-help)))))
                       (benedict-session-abort session)
                       (benedict-test-drain)
                       (with-current-buffer buffer
-                        (should (string-search "stopped: aborted" header-line-format))))
+                        (should (string-search "Stopped: aborted" (benedict-test-header-help)))))
                   (when (buffer-live-p buffer) (kill-buffer buffer))))))
         (delete-directory root t)))))
 
@@ -806,11 +813,11 @@ style the rest of the message as code until its partner turned up."
   (benedict-test-with-clean-registries
     (benedict-chat-test--with-buffer (benedict-test-session nil)
       (with-current-buffer buffer
-        (let ((expected header-line-format) initial)
+        (let ((expected (benedict-test-header)) initial)
           (setq header-line-format "stale")
           (benedict-chat-set-title "  Planning ")
           (should (equal "Planning" (benedict-session-title session)))
-          (should (equal expected header-line-format))
+          (should (string-search "Planning" (benedict-test-header)))
           (cl-letf (((symbol-function 'read-string)
                      (lambda (_prompt &optional input &rest _)
                        (setq initial input)
@@ -819,7 +826,8 @@ style the rest of the message as code until its partner turned up."
           (should (equal "Planning" initial))
           (should (equal "Review" (benedict-session-title session)))
           (benedict-chat-set-title "")
-          (should-not (benedict-session-title session)))))))
+          (should-not (benedict-session-title session))
+          (should (equal expected (benedict-test-header))))))))
 
 (defconst benedict-chat-test--tools (benedict-tool-list)
   "Tool objects loaded by the distro before registry isolation.")
@@ -881,7 +889,10 @@ ROOT is its project and STORE its non-default store directory."
       (should (eq buffer (benedict-chat-buffer-for-session reopened)))
       (should (eq buffer (benedict-chat-for-session reopened)))
       (should-not (benedict-chat-buffer-for-session session))
-      (should (equal (benedict-chat-header-line reopened) header-line-format))
+      (should (equal (benedict-test-header (benedict-chat-header-line reopened))
+                     (benedict-test-header)))
+      (should (equal (benedict-test-header-help (benedict-chat-header-line reopened))
+                     (benedict-test-header-help)))
       (should (string-search "reply before" (buffer-string)))
       (should-not (string-search "STALE" (buffer-string)))
       (benedict-chat-send "question after")
