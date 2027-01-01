@@ -295,49 +295,63 @@ benedict-files-stale for disagreement, or benedict-files-error for a bad target.
                                 marker)))
           (substring bounded 0 (min limit (length bounded)))))))))
 
+(defun benedict-files--apply-edit (text old-text new-text path)
+  "Replace unique literal OLD-TEXT in TEXT with NEW-TEXT for PATH.
+Signal `benedict-files-ambiguous' unless exactly one anchor occurs, including
+overlaps, distinguishing a missing anchor from multiple occurrences."
+  (let* ((first (string-search old-text text))
+         (second (and first (string-search old-text text (1+ first)))))
+    (unless (and first (null second))
+      (signal 'benedict-files-ambiguous
+              (list (if first "Edit anchor occurs more than once"
+                      "Edit anchor was not found")
+                    path)))
+    (concat (substring text 0 first) new-text
+            (substring text (+ first (length old-text))))))
+
 (defun benedict-files-review (invocation)
   "Return a complete private review of structured file INVOCATION.
 The plist includes `:target', zero-based character `:offset', exact `:removed'
 and `:inserted' strings, and `:diff'.  The diff uses quoted Emacs Lisp strings;
 its `\\n' escapes mark newlines, including a final newline when present.
-The disk identity and all visiting buffers are checked against the operation's
-expected version.  Signal `benedict-files-error', `benedict-files-stale',
+The disk identity and all visiting buffers are checked before edit anchors.
+Signal `benedict-files-error', `benedict-files-stale',
 `benedict-files-dirty-buffer', or `benedict-files-ambiguous' if it cannot run.
 The returned plist contains private file content and is for local review only."
   (let* ((name (benedict-tool-id (benedict-invocation-tool invocation)))
          (path (benedict-files--path (benedict-tool-arg invocation :path)))
          (expected (benedict-tool-arg invocation :expected_identity))
-         (snapshot (benedict-files--disk-text path))
-         (old (or (car snapshot) ""))
-         (bytes (nth 2 snapshot))
-         (new (pcase name
-                ('write-file (benedict-tool-arg invocation :content))
-                ('edit-file
-                 (let* ((anchor (benedict-tool-arg invocation :old_text))
-                        (replacement (benedict-tool-arg invocation :new_text)))
-                   (unless (and snapshot (stringp anchor) (not (string-empty-p anchor))
-                                (stringp replacement))
-                     (signal 'benedict-files-error (list "Invalid edit")))
-                   (let* ((first (string-search anchor old))
-                          (second (and first (string-search anchor old (1+ first)))))
-                     (unless (and first (null second))
-                       (signal 'benedict-files-ambiguous (list "Edit anchor is not unique")))
-                     (concat (substring old 0 first) replacement
-                             (substring old (+ first (length anchor)))))))
-                (_ (signal 'benedict-files-error (list "Not a file mutation"))))))
-    (unless (stringp new) (signal 'benedict-files-error (list "Invalid content")))
+         (content (and (eq name 'write-file) (benedict-tool-arg invocation :content)))
+         (anchor (and (eq name 'edit-file) (benedict-tool-arg invocation :old_text)))
+         (replacement (and (eq name 'edit-file) (benedict-tool-arg invocation :new_text))))
+    (pcase name
+      ('write-file
+       (unless (stringp content) (signal 'benedict-files-error (list "Invalid content"))))
+      ('edit-file
+       (unless (and (stringp anchor) (not (string-empty-p anchor)) (stringp replacement))
+         (signal 'benedict-files-error (list "Invalid edit"))))
+      (_ (signal 'benedict-files-error (list "Not a file mutation"))))
+    (benedict-files--validate-diff-limit)
     (benedict-files--assert-writable path expected)
-    (unless (equal expected (if bytes (benedict-files--identity bytes) "missing"))
-      (signal 'benedict-files-stale (list "File changed during review")))
-    (benedict-files--validate-encoding new (or (nth 1 snapshot) 'utf-8-unix) path)
-    (pcase-let* ((`(,offset ,removed ,inserted) (benedict-files--change old new))
-                 (removed (substring-no-properties removed))
-                 (inserted (substring-no-properties inserted))
-                 (print-length nil) (print-level nil)
-                 (print-escape-newlines t) (print-escape-control-characters t)
-                 (diff (format "Strings use Emacs Lisp escapes; \\n marks newline.\n--- %S\n+++ %S\n@@ character %d @@\n- %S\n+ %S\n"
-                               path path offset removed inserted)))
-      (list :target path :offset offset :removed removed :inserted inserted :diff diff))))
+    (let* ((snapshot (benedict-files--disk-text path))
+           (old (or (car snapshot) ""))
+           (bytes (nth 2 snapshot)))
+      (unless (equal expected (if bytes (benedict-files--identity bytes) "missing"))
+        (signal 'benedict-files-stale (list "File changed during review")))
+      (let ((new (if (eq name 'write-file)
+                     content
+                   (unless snapshot
+                     (signal 'benedict-files-error (list "File does not exist" path)))
+                   (benedict-files--apply-edit old anchor replacement path))))
+        (benedict-files--validate-encoding new (or (nth 1 snapshot) 'utf-8-unix) path)
+        (pcase-let* ((`(,offset ,removed ,inserted) (benedict-files--change old new))
+                     (removed (substring-no-properties removed))
+                     (inserted (substring-no-properties inserted))
+                     (print-length nil) (print-level nil)
+                     (print-escape-newlines t) (print-escape-control-characters t)
+                     (diff (format "Strings use Emacs Lisp escapes; \\n marks newline.\n--- %S\n+++ %S\n@@ character %d @@\n- %S\n+ %S\n"
+                                   path path offset removed inserted)))
+          (list :target path :offset offset :removed removed :inserted inserted :diff diff))))))
 
 (defun benedict-files--validate-diff-limit ()
   "Signal `benedict-files-error' when the configured diff budget is unusable."
@@ -436,16 +450,8 @@ benedict-files-dirty-buffer for unsaved text."
   (pcase-let ((`(,text ,coding ,bytes)
                (or (benedict-files--disk-text path)
                    (signal 'benedict-files-error (list "File does not exist" path)))))
-    (let* ((first (string-search old-text text))
-           (second (and first (string-search old-text text (1+ first)))))
-      (unless (and first (null second))
-        (signal 'benedict-files-ambiguous
-                (list (if first "Edit anchor occurs more than once"
-                        "Edit anchor was not found") path)))
-      (benedict-files--write
-       path (concat (substring text 0 first) new-text
-                    (substring text (+ first (length old-text))))
-       text bytes coding expected-disk-identity))))
+    (let ((new (benedict-files--apply-edit text old-text new-text path)))
+      (benedict-files--write path new text bytes coding expected-disk-identity))))
 
 (defun benedict-files--search-files (path limit)
   "Return (FILES TRUNCATED) beneath PATH, stopping actual traversal at LIMIT.

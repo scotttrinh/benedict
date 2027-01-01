@@ -176,6 +176,13 @@ Return t when SESSION had a buffer."
     (setf (plist-get prompt :review-buffer) nil)
     (when (buffer-live-p buffer) (kill-buffer buffer))))
 
+(defun benedict-chat--unavailable-review-message (review)
+  "Return the display message for an unavailable file REVIEW."
+  (if-let* ((reason (plist-get review :reason)))
+      (format "The checked edit is unavailable: %s\n"
+              (substring-no-properties reason))
+    "The checked edit is unavailable or stale.\n"))
+
 (defun benedict-chat--open-approval-review (session prompt)
   "Display SESSION's current private review for active PROMPT."
   (unless (plist-get prompt :active)
@@ -200,7 +207,7 @@ Return t when SESSION had a buffer."
                         (substring-no-properties (plist-get review :target))))
         (cond
          ((plist-get review :unavailable)
-          (insert "The checked edit is unavailable or stale.\n"))
+          (insert (benedict-chat--unavailable-review-message review)))
          ((plist-member review :diff)
           (insert "Diff:\n" (substring-no-properties (plist-get review :diff)) "\n"))
          ((plist-member review :cwd)
@@ -251,7 +258,7 @@ Return t when SESSION had a buffer."
                       (plist-get scope :category) (plist-get scope :base-category)
                       (substring-no-properties (plist-get scope :target))))
       (when (plist-get review :unavailable)
-        (insert "The checked edit is unavailable or stale.\n"))
+        (insert (benedict-chat--unavailable-review-message review)))
       (insert-text-button "Review details" 'follow-link t
                           'action (lambda (_button)
                                     (benedict-chat--open-approval-review session prompt)))

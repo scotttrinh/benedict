@@ -385,5 +385,288 @@
                 (should (eq (benedict-session-state session) 'idle)))
             (when (buffer-live-p buffer) (kill-buffer buffer))))))))
 
+(defun benedict-approval-review-test--last-tool-result (session)
+  "Return the content string of SESSION's latest tool-result entry."
+  (let ((entry (seq-find #'benedict-entry-tool-result-p
+                         (reverse (benedict-session-path session)))))
+    (should entry)
+    (plist-get (car (benedict-entry-content entry)) :content)))
+
+(ert-deftest benedict-approval-review-preflight-blocks-invalid-inside-root-edits ()
+  "Invalid inside-root edits fail preflight without prompting, recording, or writing."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--edit-tool)
+    (dolist (case '(missing ambiguous stale dirty))
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-preflight-" t))
+               (path (expand-file-name "file" root))
+               (initial "dup dup\nPRIVATE-FILE-BODY\n")
+               (good-id (secure-hash 'sha256 initial))
+               (old-text (pcase case ('ambiguous "dup") (_ "not-present")))
+               (expected (if (eq case 'stale) "stale-id" good-id))
+               (session (benedict-test-session
+                         `(((:tool-call edit-file (:path ,path :old_text ,old-text
+                                                   :new_text "new"
+                                                   :expected_identity ,expected)))
+                           ((:text "done")))
+                         :tools '(edit-file)))
+               (prompts 0)
+               visited)
+          (unwind-protect
+              (progn
+                (with-temp-file path (insert initial))
+                (when (eq case 'dirty)
+                  (setq visited (find-file-noselect path))
+                  (with-current-buffer visited (goto-char (point-max)) (insert "unsaved")))
+                (benedict-approvals-attach
+                 session root nil
+                 (lambda (_request _respond) (cl-incf prompts) nil))
+                (benedict-session-submit session "go")
+                (benedict-test-drain)
+                (should (= prompts 0))
+                (should-not (benedict-approvals-records session))
+                (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                               initial))
+                (let ((result (benedict-approval-review-test--last-tool-result session)))
+                  (should-not (string-match-p "PRIVATE-FILE-BODY" result))
+                  (pcase case
+                    ('missing (should (string-match-p "was not found" result)))
+                    ('ambiguous (should (string-match-p "occurs more than once" result)))
+                    ('stale (should (string-match-p "stale" result)))
+                    ('dirty (should (string-match-p "unsaved visiting buffer" result))))))
+            (when (buffer-live-p visited)
+              (with-current-buffer visited (set-buffer-modified-p nil))
+              (kill-buffer visited))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-approval-review-outside-root-not-preflighted-and-deny-does-not-leak ()
+  "Outside-root edits stay prompt-first and deny reveals no file details."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--edit-tool)
+    (benedict-test-with-manual-defer
+      (let* ((root (make-temp-file "benedict-outside-root-" t))
+             (outside (make-temp-file "benedict-outside-target-" t))
+             (path (expand-file-name "secret" outside))
+             (session (benedict-test-session
+                       `(((:tool-call edit-file (:path ,path :old_text "missing"
+                                                 :new_text "new"
+                                                 :expected_identity "bad-id")))
+                         ((:text "done")))
+                       :tools '(edit-file)))
+             (prompts 0)
+             request respond review)
+        (unwind-protect
+            (progn
+              (with-temp-file path (insert "PRIVATE-OUTSIDE\n"))
+              (benedict-approvals-attach
+               session root nil
+               (lambda (shown answer)
+                 (cl-incf prompts)
+                 (setq request shown respond answer
+                       review (benedict-approvals-inspect session shown))
+                 nil))
+              (benedict-session-submit session "go")
+              (benedict-test-drain)
+              (should (= prompts 1))
+              (should (plist-get review :unavailable))
+              (should (stringp (plist-get review :reason)))
+              (should-not (string-match-p "PRIVATE-OUTSIDE" (plist-get review :reason)))
+              (funcall respond (benedict-approval-request-id request) 'deny)
+              (benedict-test-drain)
+              (should (eq (plist-get (car (benedict-approvals-records session)) :decision) 'deny))
+              (should (equal (benedict-approval-review-test--last-tool-result session)
+                             "Approval denied"))
+              (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                             "PRIVATE-OUTSIDE\n")))
+          (delete-directory root t)
+          (delete-directory outside t))))))
+
+(ert-deftest benedict-approval-review-pending-change-and-dirty-buffer-messages ()
+  "Disk change while pending keeps changed wording; dirty buffer reports its reason."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--write-tool)
+    (dolist (case '(bytes dirty))
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-pending-msg-" t))
+               (path (expand-file-name "file" root))
+               (session (benedict-test-session
+                         `(((:tool-call write-file (:path ,path :content "new\n"
+                                                    :expected_identity ,(secure-hash 'sha256 "old\n"))))
+                           ((:text "done")))
+                         :tools '(write-file)))
+               request respond visited)
+          (unwind-protect
+              (progn
+                (with-temp-file path (insert "old\n"))
+                (benedict-approvals-attach
+                 session root nil
+                 (lambda (shown answer)
+                   (setq request shown respond answer)
+                   nil))
+                (benedict-session-submit session "go")
+                (benedict-test-drain)
+                (pcase case
+                  ('bytes (with-temp-file path (insert "changed\n")))
+                  ('dirty (setq visited (find-file-noselect path))
+                          (with-current-buffer visited (goto-char (point-max)) (insert "dirty"))))
+                (funcall respond (benedict-approval-request-id request) 'allow-once)
+                (benedict-test-drain)
+                (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
+                            'deny-file-changed))
+                (let ((result (benedict-approval-review-test--last-tool-result session)))
+                  (if (eq case 'bytes)
+                      (should (equal result "Approved file changed before execution"))
+                    (should (string-match-p "unsaved visiting buffer" result)))))
+            (when (buffer-live-p visited)
+              (with-current-buffer visited (set-buffer-modified-p nil))
+              (kill-buffer visited))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-approval-review-read-policy-gates-preflight ()
+  "When read policy is not allow, inside-root edits are not preflighted."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--edit-tool)
+    (dolist (read-policy '(ask deny))
+      (benedict-test-with-manual-defer
+        (let* ((root (make-temp-file "benedict-read-policy-" t))
+               (path (expand-file-name "file" root))
+               (session (benedict-test-session
+                         `(((:tool-call edit-file (:path ,path :old_text "missing"
+                                                   :new_text "new"
+                                                   :expected_identity "bad-id")))
+                           ((:text "done")))
+                         :tools '(edit-file)))
+               (prompts 0)
+               request respond)
+          (unwind-protect
+              (progn
+                (with-temp-file path (insert "PRIVATE-CONTENT\n"))
+                (benedict-approvals-attach
+                 session root `((read . ,read-policy))
+                 (lambda (shown answer)
+                   (cl-incf prompts)
+                   (setq request shown respond answer)
+                   nil))
+                (benedict-session-submit session "go")
+                (benedict-test-drain)
+                (should (= prompts 1))
+                (funcall respond (benedict-approval-request-id request) 'deny)
+                (benedict-test-drain)
+                (should (eq (plist-get (car (benedict-approvals-records session)) :decision) 'deny))
+                (should (equal (benedict-approval-review-test--last-tool-result session)
+                               "Approval denied")))
+            (delete-directory root t)))))))
+
+(ert-deftest benedict-approval-review-preflight-checks-project-instructions-first ()
+  "Preflight runs project instruction checks before file validation and blocks without prompting."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--edit-tool)
+    (benedict-test-with-manual-defer
+      (let* ((root (make-temp-file "benedict-preflight-proj-" t))
+             (sub (expand-file-name "sub" root))
+             (path (expand-file-name "file" sub))
+             (agents (expand-file-name "AGENTS.md" sub))
+             (session (benedict-test-session
+                       `(((:tool-call edit-file (:path ,path :old_text "missing"
+                                                 :new_text "new"
+                                                 :expected_identity "bad-id")))
+                         ((:text "done")))
+                       :tools '(edit-file)))
+             (prompts 0))
+        (unwind-protect
+            (progn
+              (make-directory sub t)
+              (with-temp-file agents (insert "Nested rule.\n"))
+              (with-temp-file path (insert "original\n"))
+              (benedict-session-put session :benedict-project-root root)
+              (benedict-project-attach-instructions session root)
+              (benedict-approvals-attach
+               session root nil
+               (lambda (_request _respond) (cl-incf prompts) nil))
+              (benedict-session-submit session "go")
+              (benedict-test-drain)
+              (should (= prompts 0))
+              (should-not (benedict-approvals-records session))
+              (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                             "original\n"))
+              (let ((result (benedict-approval-review-test--last-tool-result session)))
+                (should (string-match-p "instructions-changed" result))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-approval-review-hides-unexpected-error-details ()
+  "Non-`benedict-files-error' failures return a generic message without leaking error data."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--edit-tool)
+    (benedict-test-with-manual-defer
+      (let* ((root (make-temp-file "benedict-unexpected-err-" t))
+             (path (expand-file-name "file" root))
+             (session (benedict-test-session
+                       `(((:tool-call edit-file (:path ,path :old_text "old"
+                                                 :new_text "new"
+                                                 :expected_identity ,(secure-hash 'sha256 "old\n"))))
+                         ((:text "done")))
+                       :tools '(edit-file)))
+             (prompts 0))
+        (unwind-protect
+            (progn
+              (with-temp-file path (insert "old\n"))
+              (benedict-approvals-attach
+               session root nil
+               (lambda (_request _respond) (cl-incf prompts) nil))
+              (cl-letf (((symbol-function 'benedict-files-review)
+                         (lambda (_inv) (error "SECRET-INTERNAL-DATA"))))
+                (benedict-session-submit session "go")
+                (benedict-test-drain))
+              (should (= prompts 0))
+              (let ((result (benedict-approval-review-test--last-tool-result session)))
+                (should (equal result "File validation failed"))
+                (should-not (string-match-p "SECRET-INTERNAL-DATA" result))))
+          (delete-directory root t))))))
+
+(ert-deftest benedict-approval-review-preflight-rechecks-abort-and-detach ()
+  "Abort or detach during preflight file check never prompts or leaves tool-wait."
+  (benedict-test-with-clean-registries
+    (benedict-tool-register benedict-approval-review-test--edit-tool)
+    (dolist (event '(abort detach))
+      (dolist (phase '(instructions file))
+        (benedict-test-with-manual-defer
+          (let* ((root (make-temp-file "benedict-preflight-reenter-" t))
+                 (path (expand-file-name "file" root))
+                 (session (benedict-test-session
+                           `(((:tool-call edit-file (:path ,path :old_text "old"
+                                                     :new_text "new"
+                                                     :expected_identity ,(secure-hash 'sha256 "old\n"))))
+                             ((:text "done")))
+                           :tools '(edit-file)))
+                 (prompts 0))
+            (unwind-protect
+                (progn
+                  (with-temp-file path (insert "old\n"))
+                  (benedict-approvals-attach
+                   session root nil
+                   (lambda (_request _respond) (cl-incf prompts) nil))
+                  (let ((mutate (lambda ()
+                                  (if (eq event 'abort)
+                                      (benedict-session-abort session)
+                                    (benedict-approvals-detach session)))))
+                    (cl-letf (((symbol-function 'benedict-project-check-mutation)
+                               (lambda (_s _p)
+                                 (when (eq phase 'instructions) (funcall mutate))
+                                 nil))
+                              ((symbol-function 'benedict-files-review)
+                               (lambda (_inv)
+                                 (when (eq phase 'file) (funcall mutate))
+                                 '(:target "ok"))))
+                      (benedict-session-submit session "go")
+                      (benedict-test-drain)))
+                  (should (= prompts 0))
+                  (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                                 "old\n"))
+                  (should (eq (benedict-session-state session) 'idle))
+                  (when (eq event 'detach)
+                    (should (equal (benedict-approval-review-test--last-tool-result session)
+                                   "Approval state changed before prompt"))))
+              (delete-directory root t))))))))
+
 (provide 'benedict-approval-review-test)
 ;;; benedict-approval-review-test.el ends here

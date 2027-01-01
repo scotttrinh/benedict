@@ -794,5 +794,40 @@
                            (file-truename file)))))
       (delete-directory directory t))))
 
+(ert-deftest benedict-files-review-orders-checks-and-distinguishes-anchors ()
+  "Review checks dirty buffer and staleness before anchors and separates missing from duplicate."
+  (benedict-files-test--with-file "dup dup\nsecret-content\n"
+    (let* ((identity (plist-get (benedict-files-read path) :disk-identity))
+           (make-inv (lambda (old expected)
+                       (benedict-invocation-create
+                        :name 'edit-file
+                        :tool (benedict-tool-get 'edit-file)
+                        :arguments (list :path path :old_text old :new_text "x"
+                                         :expected_identity expected)))))
+      (let ((missing-err (should-error (benedict-files-review (funcall make-inv "absent" identity))
+                                       :type 'benedict-files-ambiguous)))
+        (should (string-match-p "was not found" (error-message-string missing-err)))
+        (should-not (string-match-p "secret-content" (error-message-string missing-err))))
+      (let ((dup-err (should-error (benedict-files-review (funcall make-inv "dup" identity))
+                                   :type 'benedict-files-ambiguous)))
+        (should (string-match-p "occurs more than once" (error-message-string dup-err)))
+        (should-not (string-match-p "secret-content" (error-message-string dup-err))))
+      ;; Stale identity takes precedence over missing anchor.
+      (should-error (benedict-files-review (funcall make-inv "absent" "bad-identity"))
+                    :type 'benedict-files-stale)
+      ;; Dirty buffer takes precedence over both stale identity and missing anchor.
+      (let ((buffer (find-file-noselect path)))
+        (unwind-protect
+            (progn
+              (with-current-buffer buffer (goto-char (point-max)) (insert "dirty"))
+              (should-error (benedict-files-review (funcall make-inv "absent" "bad-identity"))
+                            :type 'benedict-files-dirty-buffer))
+          (with-current-buffer buffer (set-buffer-modified-p nil))
+          (kill-buffer buffer)))
+      ;; Unusable diff budget fails review preflight.
+      (let ((benedict-files-max-diff-characters 1))
+        (should-error (benedict-files-review (funcall make-inv "absent" identity))
+                      :type 'benedict-files-error)))))
+
 (provide 'benedict-files-test)
 ;;; benedict-files-test.el ends here

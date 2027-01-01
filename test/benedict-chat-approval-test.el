@@ -204,12 +204,13 @@
             (delete-directory root t)))))))
 
 (ert-deftest benedict-chat-approval-unavailable-has-no-grant-buttons ()
-  "An already stale file review cannot appear approvable."
+  "An outside-root stale file review is not preflighted and cannot appear approvable."
   (benedict-test-with-clean-registries
     (benedict-tool-register benedict-chat-approval-test--write-tool)
     (benedict-test-with-manual-defer
-      (let* ((root (make-temp-file "benedict-chat-unavailable-" t))
-             (path (expand-file-name "file" root))
+      (let* ((root (make-temp-file "benedict-chat-root-" t))
+             (outside (make-temp-file "benedict-chat-outside-" t))
+             (path (expand-file-name "file" outside))
              (session (benedict-test-session
                        `(((:tool-call write-file (:path ,path :content "new"
                                                   :expected_identity ,(secure-hash 'sha256 "old"))))
@@ -222,15 +223,27 @@
               (setq chat (benedict-chat-for-session session))
               (benedict-session-submit session "go") (benedict-test-drain)
               (with-current-buffer chat
+                (should (string-search "The checked edit is unavailable:" (buffer-string)))
+                (should (string-search "Disk bytes changed" (buffer-string)))
                 (should-not (string-search "Approve once" (buffer-string)))
                 (should-not (string-search "Grant for session" (buffer-string))))
               (setq review (benedict-chat-approval-test--review chat))
-              (with-current-buffer review (should (string-search "unavailable or stale" (buffer-string))))
+              (with-current-buffer review
+                (should (string-search "The checked edit is unavailable:" (buffer-string)))
+                (should (string-search "Disk bytes changed" (buffer-string))))
               (benedict-chat-approval-test--click chat "Deny")
-              (should-not (buffer-live-p review)))
+              (should-not (buffer-live-p review))
+              (benedict-test-drain)
+              (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
+                          'deny))
+              (let ((tool-msg (seq-find #'benedict-entry-tool-result-p
+                                        (benedict-session-path session))))
+                (should (equal (plist-get (car (benedict-entry-content tool-msg)) :content)
+                               "Approval denied"))))
           (when (buffer-live-p chat) (kill-buffer chat))
           (when (buffer-live-p review) (kill-buffer review))
-          (delete-directory root t))))))
+          (delete-directory root t)
+          (delete-directory outside t))))))
 
 (ert-deftest benedict-chat-approval-reopening-a-stale-review-removes-grants ()
   "Reinspection of changed bytes replaces the old preview and decision controls."
@@ -255,12 +268,21 @@
               (setq second (benedict-chat-approval-test--review chat))
               (should-not (buffer-live-p first))
               (with-current-buffer second
-                (should (string-search "unavailable or stale" (buffer-string))))
+                (should (string-search "The checked edit is unavailable:" (buffer-string)))
+                (should (string-search "Disk bytes changed" (buffer-string))))
               (with-current-buffer chat
+                (should (string-search "The checked edit is unavailable:" (buffer-string)))
                 (should-not (string-search "Approve once" (buffer-string)))
                 (should-not (string-search "Grant for session" (buffer-string))))
               (benedict-chat-approval-test--click chat "Deny")
-              (should-not (buffer-live-p second)))
+              (should-not (buffer-live-p second))
+              (benedict-test-drain)
+              (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
+                          'deny-file-changed))
+              (let ((tool-msg (seq-find #'benedict-entry-tool-result-p
+                                        (benedict-session-path session))))
+                (should (equal (plist-get (car (benedict-entry-content tool-msg)) :content)
+                               "Approved file changed before execution"))))
           (when (buffer-live-p chat) (kill-buffer chat))
           (when (buffer-live-p first) (kill-buffer first))
           (when (buffer-live-p second) (kill-buffer second))

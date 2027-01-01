@@ -23,6 +23,7 @@
 (require 'benedict-recovery)
 
 (declare-function benedict-files-review "benedict-files" (invocation))
+(declare-function benedict-project-check-mutation "benedict-project" (session path))
 
 (define-error 'benedict-approvals-error "Benedict approval error" 'benedict-error)
 
@@ -180,12 +181,23 @@ Relative paths resolve against the session project root or STATE root."
      (benedict-session-abort session)
      (signal (car condition) (cdr condition)))))
 
-(defun benedict-approvals--file-valid-p (invocation)
-  "Return non-nil if INVOCATION's structured file version is still writable."
-  (if (and (memq (benedict-approvals--effective-name invocation) '(write-file edit-file))
-           (benedict-tool-arg invocation :expected_identity))
-      (condition-case nil (progn (benedict-files-review invocation) t) (error nil))
-    t))
+(defun benedict-approvals--file-check (invocation)
+  "Validate INVOCATION's structured file version.
+Return nil when valid or when INVOCATION is not a checked `write-file' or
+`edit-file' call carrying `:expected_identity'.  Otherwise return a cons
+`(CONDITION . REASON)' whose REASON contains no file contents."
+  (when (and (memq (benedict-approvals--effective-name invocation) '(write-file edit-file))
+             (benedict-tool-arg invocation :expected_identity))
+    (condition-case err
+        (progn (benedict-files-review invocation) nil)
+      (benedict-files-error (cons (car err) (error-message-string err)))
+      (error (cons (car err) "File validation failed")))))
+
+(defun benedict-approvals--file-block-reason (file-error)
+  "Return a model-safe denial message for FILE-ERROR from file validation."
+  (if (eq (car file-error) 'benedict-files-stale)
+      "Approved file changed before execution"
+    (cdr file-error)))
 
 (defun benedict-approvals--inspect-current-p (session state id pending)
   "Return non-nil if SESSION's PENDING ID in STATE still matches its fingerprint."
@@ -223,7 +235,8 @@ as a list of copied strings, and `:shell'.  An argv that is not a list or vector
 of strings is represented by a labelled placeholder, not its original value;
 the invocation is unchanged.  Eval reviews contain `:form' and `:authority'.
 File reviews contain a complete `:diff', zero-based character `:offset', and exact `:removed'
-and `:inserted' strings, or `:unavailable' if the checked edit cannot run.
+and `:inserted' strings, or `:unavailable' t with a `:reason' string (without
+file contents) if the checked edit cannot run.
 The diff uses quoted Emacs Lisp strings, where `\\n' marks a newline.  Return
 nil if the invocation no longer matches its pending fingerprint.  The review
 itself does not authorize execution."
@@ -254,8 +267,11 @@ itself does not authorize execution."
                                        (copy-sequence form))
                                :authority "Runs with the authority of the current Emacs image"))
                         ((or 'write-file 'edit-file)
-                         (condition-case nil (benedict-files-review invocation)
-                           (error (list :unavailable t))))))))
+                         (condition-case err (benedict-files-review invocation)
+                           (benedict-files-error
+                            (list :unavailable t :reason (error-message-string err)))
+                           (error
+                            (list :unavailable t :reason "File validation failed"))))))))
         (when (benedict-approvals--inspect-current-p session state id pending)
           review)))))
 
@@ -298,7 +314,50 @@ itself does not authorize execution."
           (_
            (let* ((run (benedict-session-run session))
                   (generation (benedict-run-generation run))
-                  (id (format "approval-%s-%d" (benedict-generate-session-id)
+                  (preflight-eligible
+                   (and (eq category 'write)
+                        (eq (benedict-approvals--policy state 'read) 'allow)
+                        (memq (benedict-approvals--effective-name reviewed)
+                              '(write-file edit-file))
+                        (benedict-tool-arg reviewed :expected_identity)
+                        t))
+                  (instruction-block
+                   (when (and preflight-eligible
+                              (fboundp 'benedict-project-check-mutation))
+                     (condition-case err
+                         (when-let ((reconsider
+                                     (benedict-project-check-mutation session target)))
+                           (list :block (prin1-to-string reconsider)))
+                       (error (list :block (error-message-string err))))))
+                  (run-still-current
+                   (or (not preflight-eligible)
+                       (benedict-approvals--run-current-p session run generation)))
+                  (state-still-current
+                   (or (not preflight-eligible)
+                       (eq state (benedict-session-get session benedict-approvals--property))))
+                  (preflight-error
+                   (when (and preflight-eligible
+                              run-still-current
+                              state-still-current
+                              (null instruction-block))
+                     (prog1 (benedict-approvals--file-check reviewed)
+                       (setq run-still-current
+                             (benedict-approvals--run-current-p session run generation)
+                             state-still-current
+                             (eq state (benedict-session-get session benedict-approvals--property)))))))
+             (cond
+              ((not run-still-current) nil)
+              ((not state-still-current)
+               (funcall next (benedict-tool-blocked
+                              reviewed "Approval state changed before prompt")))
+              (instruction-block
+               (funcall next (benedict-tool-blocked
+                              reviewed (plist-get instruction-block :block))))
+              (preflight-error
+               (funcall next (benedict-tool-blocked
+                              reviewed (cdr preflight-error))))
+              (t
+               (let* ((id (format "approval-%s-%d" (benedict-generate-session-id)
                               (cl-incf (benedict-approvals--state-next-id state))))
                   (request (benedict-approval-request--create
                             :id id :session-id (benedict-session-id session)
@@ -330,7 +389,9 @@ itself does not authorize execution."
                                (equal fingerprint
                                       (benedict-approvals--fingerprint
                                        reviewed category target)))
-                              (file-valid (benedict-approvals--file-valid-p reviewed))
+                              (decision-allows (memq decision '(allow-once allow-session)))
+                              (file-error (and (or preflight-eligible decision-allows)
+                                               (benedict-approvals--file-check reviewed)))
                               (valid
                                (and active
                                     (gethash id
@@ -344,17 +405,17 @@ itself does not authorize execution."
                              (setq active nil)
                              (remhash id (benedict-approvals--state-pending state))
                              (let* ((approved
-                                     (and target-matches fingerprint-matches file-valid
+                                     (and target-matches fingerprint-matches (null file-error)
                                           (not (and (eq decision 'allow-session)
                                                     (memq (benedict-approvals--effective-name reviewed)
                                                           '(write-file edit-file))
                                                     (not (benedict-tool-arg reviewed :expected_identity))))
-                                          (memq decision '(allow-once allow-session))))
+                                          decision-allows))
                                     (outcome
                                      (cond ((not target-matches) 'deny-target-changed)
                                            ((not fingerprint-matches)
                                             'deny-invocation-changed)
-                                           ((not file-valid) 'deny-file-changed)
+                                           (file-error 'deny-file-changed)
                                            (approved decision)
                                            (t 'deny))))
                                (condition-case condition
@@ -376,8 +437,8 @@ itself does not authorize execution."
                                          fingerprint-matches
                                          (equal fingerprint (benedict-approvals--fingerprint
                                                              reviewed category target))
-                                         file-valid (benedict-approvals--file-valid-p reviewed))
-                                   (unless (and target-matches fingerprint-matches file-valid)
+                                         file-error (benedict-approvals--file-check reviewed))
+                                   (unless (and target-matches fingerprint-matches (null file-error))
                                      (setq approved nil
                                            outcome (cond ((not target-matches) 'deny-target-changed)
                                                          ((not fingerprint-matches) 'deny-invocation-changed)
@@ -411,8 +472,8 @@ itself does not authorize execution."
                                          "Approved target changed before execution")
                                         ((not fingerprint-matches)
                                          "Approved invocation changed before execution")
-                                        ((not file-valid)
-                                         "Approved file changed before execution")
+                                        (file-error
+                                         (benedict-approvals--file-block-reason file-error))
                                         (t "Approval denied")))))))))))))))
              (benedict-recovery-record-if-enabled
               session 'approval id 'pending
@@ -430,7 +491,7 @@ itself does not authorize execution."
                        (setf (plist-get pending :cancel) cancel)
                      (when (functionp cancel)
                        (funcall cancel))))
-               (funcall respond id 'deny)))))))))))
+               (funcall respond id 'deny))))))))))))))
 
 (defun benedict-approvals--cancel-pending (session state)
   "Invalidate and remove every pending prompt in STATE for SESSION."
@@ -465,7 +526,7 @@ itself does not authorize execution."
                    (invocation-ok (equal fingerprint
                                          (benedict-approvals--fingerprint
                                           invocation category target)))
-                   (file-ok (benedict-approvals--file-valid-p invocation)))
+                   (file-ok (null (benedict-approvals--file-check invocation))))
         (setf (benedict-approvals--state-execution-check state) nil)
         (when (and (eq state (benedict-session-get session benedict-approvals--property))
                    (benedict-approvals--run-current-p session run generation))
