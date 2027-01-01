@@ -18,7 +18,7 @@
 (defconst benedict-recipes-repo "scotttrinh/benedict"
   "GitHub repository slug used in generated Straight recipes.")
 
-(defconst benedict-recipes-branch "first-release"
+(defconst benedict-recipes-branch "main"
   "Git branch used in generated Straight recipes.")
 
 (defconst benedict-recipes-vui-repo "d12frosted/vui.el"
