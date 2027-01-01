@@ -238,6 +238,42 @@ The continuation fixture reports 468 input with 256 cached."
    :provider 'vercel-ai-gateway
    :api 'openai-responses))
 
+(defun benedict-api-openai-responses-test--stream-json (controls)
+  "Return the actual JSON sent by a stream with CONTROLS, without network access."
+  (benedict-test-with-clean-registries
+    (let (body)
+      (cl-letf (((symbol-function 'benedict-auth-resolve)
+                 (lambda (_provider callback) (funcall callback '(:api-key "test") nil)))
+                ((symbol-function 'benedict-http-stream)
+                 (lambda (_url &rest keys)
+                   (setq body (plist-get keys :body))
+                   #'ignore)))
+        (benedict-api-stream (benedict-api-openai-responses-test--model)
+                             (list :entries nil :model-controls controls) #'ignore))
+      (should body)
+      (json-parse-string body :object-type 'plist :null-object nil :false-object nil))))
+
+(ert-deftest benedict-api-openai-responses-stream-omits-default-reasoning ()
+  "An unset or provider-default effort sends no reasoning key."
+  (dolist (controls '(nil (:reasoning provider-default :output low)
+                      (:reasoning "provider-default" :output low)))
+    (ert-info ((format "Controls %S" controls))
+      (let ((json (benedict-api-openai-responses-test--stream-json controls)))
+        (should-not (plist-member json :reasoning))
+        (when controls
+          (should (equal (plist-get json :text) '(:verbosity "low"))))))))
+
+(ert-deftest benedict-api-openai-responses-stream-serializes-reasoning-levels ()
+  "Each explicit reasoning level reaches the request as an effort string."
+  (dolist (level '(none minimal low medium high xhigh max))
+    (dolist (value (list level (symbol-name level)))
+      (ert-info ((format "Reasoning %S" value))
+        (let ((json (benedict-api-openai-responses-test--stream-json
+                     (list :reasoning value :output 'medium))))
+          (should (equal (plist-get json :reasoning)
+                         (list :effort (symbol-name level))))
+          (should (equal (plist-get json :text) '(:verbosity "medium"))))))))
+
 (ert-deftest benedict-api-openai-responses-build-round-trips-through-json ()
   "The build output is valid JSON with the expected top-level keys.
 SPEC-001 6.1: round-trip through `json-serialize', not plist comparison."

@@ -62,6 +62,10 @@
 ;; unavailable.  Pricing is omitted from the fallback; it is a convenience for
 ;; offline use, not a billing source.
 
+(defconst benedict-provider-vercel--reasoning-controls
+  '(provider-default none minimal low medium high xhigh max)
+  "Reasoning effort choices exposed by the gateway.")
+
 (defconst benedict-provider-vercel--fallback-models
   (list
    (benedict-model-create
@@ -73,7 +77,8 @@
     :max-tokens 384000
     :reasoning-p t
     :input-modalities '(text)
-    :cost '(:input 0.13 :output 0.26 :cache-read 0.028))
+    :cost '(:input 0.13 :output 0.26 :cache-read 0.028)
+    :compat (list :reasoning-controls benedict-provider-vercel--reasoning-controls))
    (benedict-model-create
     :id "openai/gpt-5"
     :name "GPT-5"
@@ -84,8 +89,8 @@
     :reasoning-p t
     :input-modalities '(text image)
     :cost '(:input 1.25 :output 10.0 :cache-read 0.125)
-    :compat '(:reasoning-controls (minimal low medium high)
-              :output-controls (low medium high)))
+    :compat (list :reasoning-controls benedict-provider-vercel--reasoning-controls
+                  :output-controls '(low medium high)))
    (benedict-model-create
     :id "anthropic/claude-sonnet-4.5"
     :name "Claude Sonnet 4.5"
@@ -94,7 +99,8 @@
     :context-window 1000000
     :max-tokens 64000
     :reasoning-p t
-    :input-modalities '(text image))
+    :input-modalities '(text image)
+    :compat (list :reasoning-controls benedict-provider-vercel--reasoning-controls))
    (benedict-model-create
     :id "alibaba/qwen3-coder"
     :name "Qwen3 Coder 480B A35B Instruct"
@@ -149,6 +155,16 @@
                                (seq-every-p #'symbolp value)))
                          (_ nil)))))
 
+(defun benedict-provider-vercel--model-compat (id reasoning-p compat)
+  "Return COMPAT with control declarations derived from ID and REASONING-P."
+  (append (cl-loop for (key value) on compat by #'cddr
+                   unless (memq key '(:reasoning-controls :output-controls))
+                   append (list key value))
+          (when reasoning-p
+            (list :reasoning-controls benedict-provider-vercel--reasoning-controls))
+          (when (and (stringp id) (string-prefix-p "openai/gpt-5" id))
+            '(:output-controls (low medium high)))))
+
 (defun benedict-provider-vercel--model-problem (model)
   "Return a fixed reason for rejecting MODEL, or nil if it is usable."
   (cond
@@ -179,6 +195,16 @@
    ((not (benedict-provider-vercel--compat-p (benedict-model-compat model)))
     'invalid-capabilities)
    ((benedict-model-meta model) 'invalid-record)))
+
+(defun benedict-provider-vercel--decode-cached-model (model)
+  "Mutate MODEL's controls after validation, or return its rejection reason."
+  (or (benedict-provider-vercel--model-problem model)
+      (progn
+        (setf (benedict-model-compat model)
+              (benedict-provider-vercel--model-compat
+               (benedict-model-id model) (benedict-model-reasoning-p model)
+               (benedict-model-compat model)))
+        model)))
 
 (defun benedict-provider-vercel--usable-models (rows decode source)
   "Decode ROWS, retaining the first usable model of each id.
@@ -227,7 +253,7 @@ counts by reason and SOURCE without printing any raw row data."
             (when-let* ((models
                          (benedict-provider-vercel--usable-models
                           (plist-get data :models)
-                          (lambda (model) (or (benedict-provider-vercel--model-problem model) model))
+                          #'benedict-provider-vercel--decode-cached-model
                           'cached)))
               (list :fetched (plist-get data :fetched) :models models))
           (benedict-log-warn "Vercel catalog: ignored invalid cache snapshot; refreshing")
@@ -323,20 +349,19 @@ rows, return valid cached models (even when stale), then built-in models."
                                           input))))) 'invalid-modalities)
          ((eq cost 'invalid-pricing) cost)
          (t
-          (let ((model (benedict-model-create
-                        :id id :name (gethash "name" entry)
-                        :provider 'vercel-ai-gateway :api 'openai-responses
-                        :context-window (gethash "context_window" entry)
-                        :max-tokens (gethash "max_tokens" entry)
-                        :reasoning-p (and tags (seq-contains-p tags "reasoning") t)
-                        :input-modalities
-                        (seq-map (lambda (kind)
-                                   (cdr (assoc kind benedict-provider-vercel--modalities)))
-                                 input)
-                        :cost cost
-                        :compat (when (and (stringp id) (string-prefix-p "openai/gpt-5" id))
-                                  '(:reasoning-controls (minimal low medium high)
-                                    :output-controls (low medium high))))))
+          (let* ((reasoning-p (and tags (seq-contains-p tags "reasoning") t))
+                 (model (benedict-model-create
+                         :id id :name (gethash "name" entry)
+                         :provider 'vercel-ai-gateway :api 'openai-responses
+                         :context-window (gethash "context_window" entry)
+                         :max-tokens (gethash "max_tokens" entry)
+                         :reasoning-p reasoning-p
+                         :input-modalities
+                         (seq-map (lambda (kind)
+                                    (cdr (assoc kind benedict-provider-vercel--modalities)))
+                                  input)
+                         :cost cost
+                         :compat (benedict-provider-vercel--model-compat id reasoning-p nil))))
             (or (benedict-provider-vercel--model-problem model) model)))))))))
 
 (defun benedict-provider-vercel--parse-cost (pricing)

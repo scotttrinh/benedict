@@ -91,7 +91,8 @@ REQUEST is the canonical plist the kernel assembles: `:entries' carrying
 canonical entries, `:system-prompt', and `:tools'.  Entries are lowered
 through `benedict-api-lower' — the shared degradation and repair pass — and
 then serialized as typed items in the Responses `input' array.  Tools are
-serialized as flat function definitions."
+serialized as flat function definitions.  A `provider-default' reasoning
+control omits the reasoning field; other controls specify effort."
   (let* ((entries (benedict-api-lower (plist-get request :entries) model))
          (items (apply #'append (mapcar
                                  #'benedict-api-openai-responses--entry-items
@@ -110,11 +111,10 @@ serialized as flat function definitions."
                             (vconcat (mapcar
                                       #'benedict-api-openai-responses--tool-item
                                       tools)))))
-    (when-let ((reasoning (plist-get controls :reasoning)))
-      (setq body (plist-put body :reasoning
-                            (list :effort (if (symbolp reasoning)
-                                              (symbol-name reasoning)
-                                            reasoning)))))
+    (when-let* ((reasoning (plist-get controls :reasoning))
+                (effort (if (symbolp reasoning) (symbol-name reasoning) reasoning)))
+      (unless (equal effort "provider-default")
+        (setq body (plist-put body :reasoning (list :effort effort)))))
     (when-let ((output (plist-get controls :output)))
       (setq body (plist-put body :text
                             (list :verbosity (if (symbolp output)

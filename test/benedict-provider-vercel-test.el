@@ -57,6 +57,41 @@
   "Enumerate the registered Vercel provider, optionally with FORCE."
   (benedict-provider-models (benedict-provider-get 'vercel-ai-gateway) force))
 
+(defun benedict-provider-vercel-test--assert-controls (models)
+  "Check reasoning and output controls advertised by MODELS."
+  (should (seq-some #'benedict-model-reasoning-p models))
+  (should (seq-some (lambda (model) (not (benedict-model-reasoning-p model))) models))
+  (dolist (model models)
+    (ert-info ((benedict-model-id model))
+      (let ((compat (benedict-model-compat model)))
+        (if (benedict-model-reasoning-p model)
+            (should (equal (plist-get compat :reasoning-controls)
+                           '(provider-default none minimal low medium high xhigh max)))
+          (should-not (plist-member compat :reasoning-controls)))
+        (if (string-prefix-p "openai/gpt-5" (benedict-model-id model))
+            (should (equal (plist-get compat :output-controls) '(low medium high)))
+          (should-not (plist-member compat :output-controls)))))))
+
+(ert-deftest benedict-provider-vercel-catalog-advertises-controls-by-capability ()
+  "Parsed models advertise reasoning controls only when tagged for reasoning."
+  (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
+    (benedict-provider-vercel-test--assert-controls (benedict-provider-vercel-test--models t))))
+
+(ert-deftest benedict-provider-vercel-fallback-advertises-controls-by-capability ()
+  "Built-in models advertise controls consistent with their capabilities."
+  (benedict-provider-vercel-test--with-reply '(:error "fixture failure") 1
+    (benedict-provider-vercel-test--assert-controls (benedict-provider-vercel-test--models t))))
+
+(ert-deftest benedict-provider-vercel-nonreasoning-gpt5-keeps-output-controls ()
+  "A GPT-5 without a reasoning tag advertises output but not reasoning controls."
+  (benedict-provider-vercel-test--with-reply
+      '(:status 200 :body "{\"data\":[{\"type\":\"language\",\"id\":\"openai/gpt-5-nonreasoning\"}]}") 1
+    (let* ((model (car (benedict-provider-vercel-test--models t)))
+           (compat (benedict-model-compat model)))
+      (should-not (benedict-model-reasoning-p model))
+      (should-not (plist-member compat :reasoning-controls))
+      (should (equal (plist-get compat :output-controls) '(low medium high))))))
+
 ;;;; Recorded catalog
 
 (ert-deftest benedict-provider-vercel-parses-language-models-from-the-catalog ()
@@ -155,6 +190,38 @@
   "Construct a historical Vercel record named ID, overriding SLOTS."
   (apply #'benedict-model-create :id id
          (append slots '(:provider vercel-ai-gateway :api openai-responses))))
+
+(ert-deftest benedict-provider-vercel-normalizes-legacy-cached-controls ()
+  "Fresh and stale cached models advertise current controls without rewriting the cache."
+  (dolist (stale '(nil t))
+    (ert-info ((format "Stale cache: %S" stale))
+      (benedict-provider-vercel-test--with-reply '(:error "fixture failure") (if stale 1 0)
+        (let* ((models
+                (list (benedict-provider-vercel-test--cached-model
+                       "anthropic/claude-sonnet-4.5" :reasoning-p t
+                       :compat '(:supports-tools t))
+                      (benedict-provider-vercel-test--cached-model
+                       "openai/gpt-5" :reasoning-p t
+                       :compat '(:reasoning-controls (minimal low medium high)
+                                 :output-controls (low medium high) :supports-tools nil))
+                      (benedict-provider-vercel-test--cached-model
+                       "openai/gpt-5-no-reasoning" :reasoning-p nil
+                       :compat '(:reasoning-controls (low high) :supports-tools t))
+                      (benedict-provider-vercel-test--cached-model
+                       "other/plain" :reasoning-p nil
+                       :compat '(:output-controls (low high) :supports-tools t))))
+               (bytes (benedict-provider-vercel-test--seed-cache
+                       (+ (float-time) (if stale -90000 0)) models))
+               (actual (benedict-provider-vercel-test--models)))
+          (should (equal (mapcar #'benedict-model-id actual) (mapcar #'benedict-model-id models)))
+          (benedict-provider-vercel-test--assert-controls actual)
+          (dolist (model actual)
+            (should (plist-member (benedict-model-compat model) :supports-tools)))
+          (should (equal (mapcar (lambda (model)
+                                   (plist-get (benedict-model-compat model) :supports-tools))
+                                 actual)
+                         '(t nil t t)))
+          (should (equal bytes (benedict-provider-vercel-test--cache-bytes))))))))
 
 (ert-deftest benedict-provider-vercel-quarantines-wire-rows-before-resolution ()
   "Bad sibling rows do not prevent direct resolution or enter the cache."
