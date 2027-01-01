@@ -53,6 +53,30 @@
                                 (benedict-skill-body
                                  (benedict-skills-load session "shared" 'user))))))))
 
+(ert-deftest benedict-skills-user-roots-respect-precedence-and-overrides ()
+  "Benedict skills shadow shared ones; explicit settings replace both roots."
+  (benedict-skills-test--with-directories (root home)
+    (let* ((process-environment (copy-sequence process-environment))
+           (config (expand-file-name "config" home))
+           (shared (expand-file-name ".agents/skills" home))
+           (personal (expand-file-name "benedict/skills" config))
+           (session (benedict-session-create)))
+      (setenv "HOME" home)
+      (setenv "XDG_CONFIG_HOME" config)
+      (benedict-skills-test--write-skill shared "helper" "shared" "SHARED")
+      (benedict-skills-test--write-skill shared "extra" "fallback" "EXTRA")
+      (benedict-skills-test--write-skill personal "helper" "personal" "PERSONAL")
+      (should (equal (mapcar #'benedict-skill-description (benedict-skills-discover session))
+                     '("personal" "fallback")))
+      (benedict-skills-test--write-skill (expand-file-name ".agents/skills" root)
+                                         "helper" "project" "PROJECT")
+      (benedict-skills-attach session root nil)
+      (should (equal (benedict-skill-description (benedict-skills-load session "helper"))
+                     "project"))
+      (should (equal (benedict-skill-description (benedict-skills-load session "helper" 'user))
+                     "personal"))
+      (should-not (benedict-skills-list (benedict-skills-test--session nil root))))))
+
 (ert-deftest benedict-skills-reports-malformed-and-refreshes-new-entries ()
   "Malformed definitions stay visible as diagnostics and refresh finds additions."
   (benedict-skills-test--with-directories (root user)
@@ -67,23 +91,6 @@
                               (plist-get (car (benedict-skills-errors session)) :message)))
       (benedict-skills-test--write-skill user "later" "added later" "BODY")
       (should (equal (plist-get (car (benedict-skills-list session)) :name) "later")))))
-
-(ert-deftest benedict-skills-discovery-does-not-read-instruction-bodies ()
-  "Catalog refresh uses only the bounded front-matter reader."
-  (benedict-skills-test--with-directories (root user)
-    (benedict-skills-test--write-skill user "lazy" "discover cheaply"
-                                       (make-string 50000 ?x))
-    (let ((session (benedict-session-create))
-          body-read)
-      (benedict-session-put session :benedict-project-root root)
-      (benedict-session-put session :benedict-skills-user-directory user)
-      (cl-letf (((symbol-function 'benedict-skills--read-snapshot)
-                 (lambda (_file) (setq body-read t) (error "body read"))))
-        (should (equal (plist-get (car (benedict-skills-list session)) :name)
-                       "lazy"))
-        (should-not (benedict-skill-identity
-                     (car (plist-get (benedict-skills--state session) :skills)))))
-      (should-not body-read))))
 
 (ert-deftest benedict-skills-resources-are-relative-and-contained ()
   "Supporting resources resolve inside their selected skill directory only."
@@ -335,39 +342,27 @@
          (lambda (value) (setq routed value)))
         (should (benedict-invocation-blocked-p routed))))))
 
-(ert-deftest benedict-skills-front-matter-read-stops-at-body-boundary ()
-  "Discovery reads exactly through the closing delimiter and honors its limit."
-  (benedict-skills-test--with-directories (root user)
-    (let* ((header "---\ndescription: bounded\n---\n")
-           (directory (expand-file-name "bounded" user))
-           (file (expand-file-name "SKILL.md" directory))
-           (original (symbol-function 'insert-file-contents-literally))
-           ends)
-      (make-directory directory t)
-      (write-region (concat header "BODY-MUST-NOT-BE-READ") nil file nil 'silent)
-      (let ((benedict-skills-front-matter-byte-limit (string-bytes header)))
-        (cl-letf (((symbol-function 'insert-file-contents-literally)
-                   (lambda (filename &optional visit beg end replace)
-                     (when (equal filename (file-truename file)) (push end ends))
-                     (funcall original filename visit beg end replace))))
-          (should (equal (benedict-skills--read-front-matter (file-truename file))
-                         header))))
-      (should (= (apply #'max ends) (string-bytes header))))))
-
-(ert-deftest benedict-skills-front-matter-rejects-unterminated-and-oversized ()
-  "A missing close or a close beyond the hard header bound is malformed."
+(ert-deftest benedict-skills-discovery-bounds-metadata-and-defers-loading ()
+  "Discovery accepts an exact-size header, never searching the body for metadata."
   (benedict-skills-test--with-directories (_root user)
-    (let* ((directory (expand-file-name "broken" user))
-           (file (expand-file-name "SKILL.md" directory)))
-      (make-directory directory t)
-      (write-region "---\ndescription: never closes\n" nil file nil 'silent)
-      (let ((benedict-skills-front-matter-byte-limit 64))
-        (should-error (benedict-skills--read-front-matter file)
-                      :type 'benedict-skills-malformed))
-      (write-region "---\ndescription: header is too large\n---\n" nil file nil 'silent)
-      (let ((benedict-skills-front-matter-byte-limit 20))
-        (should-error (benedict-skills--read-front-matter file)
-                      :type 'benedict-skills-malformed)))))
+    (let* ((session (benedict-session-create))
+           (header "---\r\ndescription: café\r\n---\r\n")
+           (benedict-skills-front-matter-byte-limit (string-bytes header))
+           (file (expand-file-name "lazy/SKILL.md" user))
+           (coding-system-for-write 'utf-8-unix))
+      (benedict-session-put session :benedict-skills-user-directory user)
+      (make-directory (file-name-directory file))
+      (write-region (concat header (make-string 100000 ?x)) nil file nil 'silent)
+      (let ((skill (car (benedict-skills-discover session))))
+        (should (equal (benedict-skill-description skill) "café"))
+        (should-not (benedict-skill-identity skill)))
+      (dolist (bad '("---\ndescription: no close\n"
+                     "---\ndescription: header is too large\n---\n"
+                     "---\n---\ndescription: body\n"))
+        (ert-info (bad)
+          (write-region bad nil file nil 'silent)
+          (should-not (benedict-skills-discover session))
+          (should (benedict-skills-errors session)))))))
 
 (ert-deftest benedict-skills-wire-preserves-prefix-across-direct-selection ()
   "A direct skill selection appends to serialized conversation input."

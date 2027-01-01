@@ -69,6 +69,7 @@
 (straight-use-package
  '(benedict-project :type git :host github :repo "scotttrinh/benedict" :branch "main"
    :files ("ext/benedict-project.el"
+           "ext/benedict-sources.el"
            "ext/benedict-skills.el")))
 
 (straight-use-package

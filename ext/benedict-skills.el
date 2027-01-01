@@ -18,6 +18,7 @@
 (require 'subr-x)
 (require 'benedict-core)
 (require 'benedict-project)
+(require 'benedict-sources)
 (require 'benedict-session)
 (require 'benedict-tool)
 
@@ -30,16 +31,15 @@
 (define-error 'benedict-skills-resource-error
   "Invalid Benedict skill resource" 'benedict-skills-error)
 
-(defcustom benedict-skills-user-directory
-  (expand-file-name "~/.agents/skills/")
-  "Directory containing user Agent Skills.
-
+(defcustom benedict-skills-user-directory nil
+  "Override the default user skill directories with a single directory.
+By default search Benedict's XDG configuration skills/ before ~/.agents/skills/.
 Each immediate child directory is a skill and must contain `SKILL.md'."
-  :type 'directory
+  :type '(choice (const :tag "Default directories" nil) directory)
   :group 'benedict)
 
-(defcustom benedict-skills-front-matter-byte-limit 16384
-  "Maximum bytes read while discovering one skill's YAML front matter."
+(defcustom benedict-skills-front-matter-byte-limit 65536
+  "Maximum YAML header size in bytes, including both delimiter lines."
   :type 'integer
   :group 'benedict)
 
@@ -95,62 +95,34 @@ Signal `benedict-skills-error' when FILE cannot be read."
   (secure-hash 'sha256 (benedict-skills--read-literal-bytes file)))
 
 (defun benedict-skills--read-front-matter (file)
-  "Return FILE's YAML front matter without consuming body bytes.
+  "Return only FILE's decoded YAML header, without its delimiters.
+Read one bounded prefix, including a lookahead byte to distinguish EOF from
+truncation.  Signal `benedict-skills-malformed' for an unreadable, missing,
+unterminated or oversized header."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (let ((limit benedict-skills-front-matter-byte-limit))
+      (condition-case err
+          (insert-file-contents-literally file nil 0 (1+ limit))
+        (file-error
+         (signal 'benedict-skills-malformed (list file (error-message-string err)))))
+      (goto-char (point-min))
+      (unless (looking-at (rx "---" (? "\r") "\n"))
+        (signal 'benedict-skills-malformed (list "SKILL.md has no YAML front matter" file)))
+      (let ((start (match-end 0)))
+        (goto-char start)
+        (unless (and (re-search-forward (rx line-start "---" (or "\r\n" "\n" buffer-end)) nil t)
+                     (<= (1- (point)) limit))
+          (signal 'benedict-skills-malformed
+                  (list (if (> (buffer-size) limit)
+                            "SKILL.md YAML front matter exceeds byte limit"
+                          "SKILL.md has unterminated YAML front matter") file)))
+        (decode-coding-region start (match-beginning 0) 'utf-8 t)))))
 
-Read through the closing delimiter's newline one literal byte at a time and no
-farther.  Signal `benedict-skills-malformed' if the opening delimiter is absent,
-the closing delimiter is unterminated, or the header exceeds
-`benedict-skills-front-matter-byte-limit'."
-  (let (bytes line-bytes
-        (offset 0)
-        opening closed)
-    (condition-case error
-        (while (and (not closed)
-                    (< offset benedict-skills-front-matter-byte-limit))
-          (let ((byte (with-temp-buffer
-                        (set-buffer-multibyte nil)
-                        (insert-file-contents-literally file nil offset (1+ offset))
-                        (buffer-string))))
-            (when (string-empty-p byte)
-              (signal 'benedict-skills-malformed
-                      (list "SKILL.md has unterminated YAML front matter" file)))
-            (push byte bytes)
-            (push byte line-bytes)
-            (setq offset (1+ offset))
-            (when (= (aref byte 0) ?\n)
-              (let ((line (apply #'concat (nreverse line-bytes))))
-                (setq line-bytes nil)
-                (if (not opening)
-                    (if (member line '("---\n" "---\r\n"))
-                        (setq opening t)
-                      (signal 'benedict-skills-malformed
-                              (list "SKILL.md has no YAML front matter" file)))
-                  (when (member line '("---\n" "---\r\n"))
-                    (setq closed t)))))))
-      (file-error
-       (signal 'benedict-skills-malformed
-               (list "Cannot read SKILL.md front matter" file
-                     (error-message-string error)))))
-    (unless closed
-      (signal 'benedict-skills-malformed
-              (list "SKILL.md YAML front matter exceeds byte limit" file
-                    benedict-skills-front-matter-byte-limit)))
-    (decode-coding-string (apply #'concat (nreverse bytes)) 'utf-8)))
-
-(defun benedict-skills--description (text file)
-  "Parse and return Agent Skill description from TEXT in FILE.
-
-Signal `benedict-skills-malformed' when YAML front matter or a nonempty
-description is absent.  Quoted and block YAML values are deliberately rejected
-instead of pretending to implement a general YAML parser."
-  (unless (string-match
-           (rx string-start "---" (* blank) line-end
-               (group (*? anything))
-               line-start "---" (* blank) line-end)
-           text)
-    (signal 'benedict-skills-malformed
-            (list "SKILL.md has no YAML front matter" file)))
-  (let ((front (match-string 1 text)))
+(defun benedict-skills--description (file)
+  "Return FILE's plain or quoted skill description.
+Signal `benedict-skills-malformed' for missing or invalid metadata."
+  (let ((front (benedict-skills--read-front-matter file)))
     (unless (string-match (rx line-start "description:" (* blank)
                               (group (+ nonl)) line-end)
                           front)
@@ -177,11 +149,10 @@ instead of pretending to implement a general YAML parser."
           (let ((file (expand-file-name "SKILL.md" child)))
             (when (file-exists-p file)
               (condition-case error
-                  (let* ((file (file-truename file))
-                         (header (benedict-skills--read-front-matter file)))
+                  (let ((file (file-truename file)))
                     (push (benedict-skill--create
                            :name (file-name-nondirectory (directory-file-name child))
-                           :description (benedict-skills--description header file)
+                           :description (benedict-skills--description file)
                            :source source :directory (file-name-directory file)
                            :file file)
                           skills))
@@ -205,20 +176,20 @@ Within one source, lexically first directories win.
 Malformed entries are omitted and reported by `benedict-skills-errors'."
   (let* ((state (benedict-skills--state session))
          (root (benedict-session-get session :benedict-project-root))
-         (project (and root (benedict-skills--scan-directory
-                             (expand-file-name ".agents/skills/" root) 'project)))
-         (user-directory (or (benedict-session-get session
-                                                   :benedict-skills-user-directory)
-                             benedict-skills-user-directory))
-         (user (benedict-skills--scan-directory user-directory 'user))
+         (roots (benedict-sources--skill-roots
+                 root (or (benedict-session-get session :benedict-skills-user-directory)
+                          benedict-skills-user-directory)))
+         (catalogs (mapcar (lambda (source)
+                             (benedict-skills--scan-directory (cdr source) (car source)))
+                           roots))
          names skills)
-    (setf (plist-get state :all) (append (car project) (car user)))
+    (setf (plist-get state :all) (mapcan #'car catalogs))
     (dolist (skill (plist-get state :all))
       (unless (member (benedict-skill-name skill) names)
         (push (benedict-skill-name skill) names)
         (push skill skills)))
     (setf (plist-get state :skills) (nreverse skills)
-          (plist-get state :errors) (append (cadr project) (cadr user)))
+          (plist-get state :errors) (mapcan #'cadr catalogs))
     (benedict-session-put session benedict-skills--state-key state)
     (copy-sequence (plist-get state :skills))))
 
@@ -715,12 +686,7 @@ Do not mutate either argument.  Signal `benedict-skills-error' if placement is u
     (benedict-project--publish-context session)
     (benedict-skills--refresh session)
     (unless (equal before (benedict-session-head session))
-      (let* ((path (benedict-session-path session))
-             (new (if before
-                      (cdr (seq-drop-while
-                            (lambda (entry) (not (equal (benedict-entry-id entry) before)))
-                            path))
-                    path)))
+      (let ((new (benedict-sources--after (benedict-session-path session) before)))
         (setq request (copy-sequence request))
         (plist-put request :entries
                    (append (plist-get request :entries)
@@ -766,14 +732,12 @@ selection only when its current definition remains at its recorded directory;
 missing or relocated definitions remain inactive historical data.  Return SESSION."
   (unless (benedict-session-get session :benedict-project-root)
     (benedict-session-put session :benedict-project-root root))
-  (let ((benedict-skills-user-directory
-         (or (plist-get settings :user-directory) benedict-skills-user-directory)))
-    (benedict-session-put session :benedict-skills-user-directory
-                          benedict-skills-user-directory)
-    (benedict-skills-discover session)
-    (benedict-skills--refresh session)
-    (dolist (name (plist-get settings :selected))
-      (benedict-skills-load session name)))
+  (benedict-session-put session :benedict-skills-user-directory
+                        (or (plist-get settings :user-directory) benedict-skills-user-directory))
+  (benedict-skills-discover session)
+  (benedict-skills--refresh session)
+  (dolist (name (plist-get settings :selected))
+    (benedict-skills-load session name))
   (benedict-session-add-hook session 'benedict-context-filter-functions
                              #'benedict-skills--filter)
   (benedict-session-add-hook session 'benedict-context-filter-functions

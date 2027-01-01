@@ -81,7 +81,7 @@
      :requires ((emacs "29.1") (benedict "0.1.0")
                 (benedict-recovery "0.1.0")))
     (benedict-project
-     :feature benedict-project :files ("ext/benedict-project.el" "ext/benedict-skills.el")
+     :feature benedict-project :files ("ext/benedict-project.el" "ext/benedict-sources.el" "ext/benedict-skills.el")
      :requires ((emacs "29.1") (benedict "0.1.0")))
     (benedict-files
      :feature benedict-files :files ("ext/benedict-files.el")

@@ -54,7 +54,10 @@
             fi
             args=()
             for file in "$@"; do args+=(-l "$file"); done
-            exec ${emacs}/bin/emacs --batch -q -L test -L packages \
+            test_home=$(mktemp -d)
+            trap 'rm -rf "$test_home"' EXIT
+            export HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config"
+            ${emacs}/bin/emacs --batch -q -L test -L packages \
               -l test/test-helper.el "''${args[@]}" -f ert-run-tests-batch-and-exit
           '');
         };

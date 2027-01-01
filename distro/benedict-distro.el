@@ -23,6 +23,7 @@
 (require 'benedict-recovery)
 (require 'benedict-retry-http)
 (require 'benedict-skills)
+(require 'benedict-sources)
 (require 'benedict-store)
 (require 'benedict-ui)
 (require 'benedict-headless)
@@ -57,10 +58,12 @@ control the entire environment section."
 
 (defun benedict-distro-default-prompt (request)
   "Return default system instructions for prompt context REQUEST.
-Compose `benedict-distro-environment-prompt-function' and
-`benedict-distro-coding-prompt'; neither adds tool schemas."
+Compose environment, coding guidance and the current user AGENTS.md.
+Signal a file error if configured instructions cannot be read."
   (concat (funcall benedict-distro-environment-prompt-function request)
-          "\n\n" benedict-distro-coding-prompt))
+          "\n\n" benedict-distro-coding-prompt
+          (when-let* ((rules (benedict-sources--user-instructions)))
+            (concat "\n\nUser instructions:\n" rules))))
 
 (defcustom benedict-distro-default-system-prompt #'benedict-distro-default-prompt
   "Default distro instructions: nil, a string, or a function of the request.

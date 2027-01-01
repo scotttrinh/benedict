@@ -19,6 +19,7 @@
 (require 'benedict)
 (require 'benedict-message)
 (require 'benedict-session)
+(require 'benedict-sources)
 (require 'benedict-core)
 
 (declare-function benedict-compact-context-history "benedict-compact" (session))
@@ -231,22 +232,7 @@ descendant, so later entries have more specific precedence.  Signal
     (unless (benedict-project--path-in-root-p path root)
       (signal 'benedict-project-error
               (list "Path is outside the captured project root" path root)))
-    (let* ((relative (directory-file-name (file-relative-name directory root)))
-           (parts (unless (member relative '("" "."))
-                    (split-string relative "/" t)))
-           (directories (list root))
-           (cursor root)
-           files)
-      (dolist (part parts)
-        (setq cursor (file-name-as-directory (expand-file-name part cursor)))
-        (setq directories (append directories (list cursor))))
-      (dolist (dir directories files)
-        (let ((candidate (expand-file-name "AGENTS.md" dir)))
-          (when (file-regular-p candidate)
-            (setq candidate (file-truename candidate))
-            (when (benedict-project--path-in-root-p candidate root)
-              (setq files (append files (list (cons (expand-file-name "AGENTS.md" dir)
-                                                    candidate)))))))))))
+    (benedict-sources--project-instructions root directory)))
 
 (defun benedict-project--read-instruction (file)
   "Return a persistence-safe record for FILE's discovery and canonical paths."
@@ -509,9 +495,7 @@ Do not fall back to an earlier scope when the latest event is invalid."
                  (if (file-directory-p canonical) canonical (file-name-directory canonical))))
          (records (mapcar #'benedict-project--read-instruction
                           (benedict-project--instruction-files root target)))
-         (subsequent (and sent (if head (cdr (seq-drop-while
-                                              (lambda (entry) (not (equal (benedict-entry-id entry) head)))
-                                              history)) history)))
+         (subsequent (and sent (benedict-sources--after history head)))
          (seen (if sent (benedict-project--seen-records subsequent root (cdr sent))
                  (benedict-project--seen-records history root)))
          changes removed superseded)
@@ -813,12 +797,7 @@ Signal `benedict-project-error' when PATH is outside the captured root."
           (plist-put request :entries
                      (benedict-project--filter-instructions (plist-get request :entries) session)))
       (unless (equal before (benedict-session-head session))
-        (let* ((path (benedict-session-path session))
-               (new (if before
-                        (cdr (seq-drop-while
-                              (lambda (entry) (not (equal (benedict-entry-id entry) before)))
-                              path))
-                      path)))
+        (let ((new (benedict-sources--after (benedict-session-path session) before)))
           (setq request (copy-sequence request))
           (plist-put request :entries
                      (append (plist-get request :entries)

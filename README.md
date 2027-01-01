@@ -88,8 +88,8 @@ provide their own generated autoloads when activated by `package.el`. The
 [extension guide](docs/extending-benedict.org) describes the public APIs.
 
 For projects without persistence, install only `benedict` and `benedict-project`.
-The project artifact contains both the `benedict-project` and `benedict-skills`
-libraries; there is no separate skills artifact. Instructions and skills work
+The project artifact contains `benedict-project`, `benedict-sources` and
+`benedict-skills`; there is no separate skills artifact. Instructions and skills work
 without a store or writer. When compaction is installed, project context uses its
 validated history reconstruction. `benedict-models` can also be installed with its
 kernel, transport and retry dependencies independently of the distro.
@@ -141,6 +141,14 @@ and `benedict-distro-coding-prompt`. Configure with `coding` (the default),
 `coding-with-eval`, or an ordinary session function such as `(lambda (session) (benedict-distro-coding
 session) ...)`. The functions `benedict-distro-coding` and
 `benedict-distro-coding-with-eval` may also be composed directly.
+
+The default prompt reads `$XDG_CONFIG_HOME/benedict/AGENTS.md` (normally
+`~/.config/benedict/AGENTS.md`) each request. An explicit system prompt replaces
+it. Project `AGENTS.md` files remain scoped to the project and its subdirectories.
+Skills are discovered by name in this order: project `.agents/skills/`,
+`$XDG_CONFIG_HOME/benedict/skills/`, then `~/.agents/skills/`. Set
+`benedict-skills-user-directory` to replace both user directories. Discovery
+parses a bounded metadata prefix; loading the instructions is explicit.
 
 On resume, omitted `:directory` retains the saved branch's exact project root,
 without rediscovering a newly enclosing project; explicit nil detaches, and a

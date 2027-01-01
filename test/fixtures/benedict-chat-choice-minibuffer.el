@@ -142,8 +142,10 @@
   "Run the terminal probe and write its outcome for the parent ERT process."
   (let (failure)
     (condition-case err
-        (progn (benedict-chat-choice-minibuffer--completion-order)
-               (benedict-chat-choice-minibuffer--exercise))
+        (progn
+          (benedict-test-with-store-dir _directory
+            (benedict-chat-choice-minibuffer--completion-order))
+          (benedict-chat-choice-minibuffer--exercise))
       ((error quit) (setq failure err)))
     (with-temp-file (getenv "BENEDICT_CHOICE_RESULT")
       (prin1 (or failure 'passed) (current-buffer)))

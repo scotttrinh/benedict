@@ -69,6 +69,7 @@
 (package! benedict-project
   :recipe (:host github :repo "scotttrinh/benedict" :branch "main"
            :files ("ext/benedict-project.el"
+                   "ext/benedict-sources.el"
                    "ext/benedict-skills.el")))
 
 (package! benedict-files
