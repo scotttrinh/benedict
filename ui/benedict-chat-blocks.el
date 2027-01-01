@@ -244,9 +244,25 @@ structure; anything else is printed rather than dropped."
                                  (stringp (plist-get match :text))))
                           matches)))))))
 
+(defun benedict-chat--parse-read-result (text)
+  "Parse a header+verbatim `read-file' result from TEXT, or return nil.
+The format is a single-line keyword plist header without `:content', followed
+by \"\\n---\\n\" and the raw file content verbatim."
+  (when-let* ((nl (string-search "\n" text))
+              ((<= (+ nl 5) (length text)))
+              ((equal (substring text nl (+ nl 5)) "\n---\n"))
+              (header (benedict-chat--result-plist (substring text 0 nl)))
+              ((not (plist-member header :content))))
+    (append header (list :content (substring text (+ nl 5))))))
+
 (defun benedict-chat--file-result (name text)
-  "Return NAME's validated serialized file result from TEXT, or nil."
-  (let ((data (benedict-chat--result-plist text)))
+  "Return NAME's validated serialized file result from TEXT, or nil.
+For `read-file', accepts both the header+verbatim format and legacy
+single-plist results from saved sessions."
+  (let ((data (if (eq name 'read-file)
+                  (or (benedict-chat--parse-read-result text)
+                      (benedict-chat--result-plist text))
+                (benedict-chat--result-plist text))))
     (when (and data (stringp (plist-get data :path))
                (pcase name
                  ('read-file (and (stringp (plist-get data :content))

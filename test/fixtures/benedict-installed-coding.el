@@ -52,9 +52,15 @@
 
 (defun benedict-installed-coding--value (session id)
   "Read the structured successful tool result ID in SESSION."
-  (let ((result (benedict-installed-coding--result session id)))
+  (let* ((result (benedict-installed-coding--result session id))
+         (content (plist-get result :content)))
     (should-not (plist-get result :error-p))
-    (car (read-from-string (plist-get result :content)))))
+    (if (eq (plist-get result :name) 'read-file)
+        (if-let* ((nl (string-search "\n---\n" content)))
+            (append (car (read-from-string (substring content 0 nl)))
+                    (list :content (substring content (+ nl 5))))
+          (car (read-from-string content)))
+      (car (read-from-string content)))))
 
 (defun benedict-installed-coding--bytes (path)
   "Return exact bytes at PATH."

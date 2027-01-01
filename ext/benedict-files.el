@@ -769,10 +769,14 @@ included only when truncated."
 (defun benedict-files--tool-result (thunk &optional formatter)
   "Call THUNK and return structured metadata, converting every signal.
 When FORMATTER is non-nil, call it with the returned value to produce the
-serialized `:content' string; `:meta' always retains the raw value."
+serialized `:content' string (used directly if it returns a string, otherwise
+encoded with `prin1-to-string'); `:meta' always retains the raw value."
   (condition-case error
       (let* ((value (funcall thunk))
-             (content (prin1-to-string (if formatter (funcall formatter value) value))))
+             (formatted (if formatter (funcall formatter value) value))
+             (content (if (stringp formatted)
+                          formatted
+                        (prin1-to-string formatted))))
         (benedict-tool-result :content content :meta value))
     (error (benedict-tool-result-error (error-message-string error)
                                        (list :condition (car error))))))
@@ -806,10 +810,48 @@ Pass optional FORMATTER through to `benedict-files--tool-result'."
     (error (benedict-tool-result-error (error-message-string error)
                                        (list :condition (car error))))))
 
+(defun benedict-files--json-string-p (string)
+  "Return non-nil if STRING can be serialized by `json-serialize'."
+  (and (stringp string)
+       (condition-case nil
+           (progn (json-serialize (list :s string) :false-object :false) t)
+         (error nil))))
+
+(defun benedict-files--format-read-result (result)
+  "Serialize read RESULT as a single-line metadata header and verbatim content.
+Emit a one-line `prin1' plist of every metadata field except `:content' (with
+newlines and control characters escaped and integers printed in decimal),
+followed by \"\\n---\\n\" and the raw `:content' string without escaping or
+prefixes.  When the formatted string cannot be serialized by `json-serialize'
+\(for example, binary or undecodable raw bytes in `:path' or `:content',
+whether unibyte or multibyte), fall back to `prin1-to-string' of the entire
+RESULT plist so subsequent provider requests remain serializable."
+  (let ((content (or (plist-get result :content) ""))
+        (pairs nil))
+    (cl-loop for (key value) on result by #'cddr
+             unless (eq key :content)
+             do (progn (push key pairs) (push value pairs)))
+    (let* ((print-length nil)
+           (print-level nil)
+           (print-circle nil)
+           (print-quoted t)
+           (print-gensym nil)
+           (print-integers-as-characters nil)
+           (print-escape-newlines t)
+           (print-escape-control-characters t)
+           (print-escape-nonascii nil)
+           (print-escape-multibyte nil)
+           (print-continuous-numbering nil)
+           (formatted (concat (prin1-to-string (nreverse pairs)) "\n---\n" content)))
+      (if (benedict-files--json-string-p formatted)
+          formatted
+        (let ((print-escape-nonascii t) (print-escape-multibyte t))
+          (prin1-to-string result))))))
+
 (benedict-deftool read-file :label "Read file"
-  :description "Read a file or line range (absolute or relative to the project root). Returns source-text and exact disk-byte identities, unsaved-buffer status, and truncation."
+  :description "Read a file or line range (absolute or relative to the project root). Returns a one-line metadata plist header (source-text and exact disk-byte identities, unsaved-buffer status, line range, and truncation), a `---' separator line, and the file content verbatim (no escaping or prefixes)."
   :parameters '((path :type string :required t) (start_line :type integer) (end_line :type integer) (max_characters :type integer))
-  :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-read (benedict-tool-arg i :path) :start-line (benedict-tool-arg i :start_line) :end-line (benedict-tool-arg i :end_line) :max-characters (or (benedict-tool-arg i :max_characters) benedict-files-max-read-characters))))))
+  :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-read (benedict-tool-arg i :path) :start-line (benedict-tool-arg i :start_line) :end-line (benedict-tool-arg i :end_line) :max-characters (or (benedict-tool-arg i :max_characters) benedict-files-max-read-characters))) #'benedict-files--format-read-result)))
 (benedict-deftool write-file :label "Write file"
   :description "Replace a file (absolute or project-root-relative path) preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers. If the identity is stale, read the file again and reconsider the change before retrying."
   :parameters '((path :type string :required t) (content :type string :required t) (expected_identity :type string :required t))

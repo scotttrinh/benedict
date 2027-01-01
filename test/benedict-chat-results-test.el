@@ -407,5 +407,38 @@
       (when (buffer-live-p viewer) (kill-buffer viewer))
       (delete-directory benedict-artifacts-directory t))))
 
+(ert-deftest benedict-chat-results-renders-new-and-legacy-read-results ()
+  "Chat renders both header+verbatim and legacy prin1 read-file results."
+  (let* ((dir (make-temp-file "benedict-read-formats-" t))
+         (new-path (expand-file-name "new.txt" dir))
+         (legacy-path (expand-file-name "legacy.txt" dir))
+         (body "(:path \"/fake\" :start-line 1 :end-line 1)\n---\n\"quoted\" \\slash\n")
+         (session (benedict-test-session nil)))
+    (unwind-protect
+        (progn
+          (with-temp-file new-path (insert body))
+          (with-temp-file legacy-path (insert "legacy body\n"))
+          (let* ((new-meta (benedict-files-read new-path))
+                 (new-text (benedict-files--format-read-result new-meta))
+                 (legacy-meta (benedict-files-read legacy-path))
+                 (legacy-text (prin1-to-string legacy-meta)))
+            (let ((parsed-new (benedict-chat--file-result 'read-file new-text))
+                  (parsed-legacy (benedict-chat--file-result 'read-file legacy-text)))
+              (should (equal (plist-get parsed-new :path) (file-truename new-path)))
+              (should (equal (plist-get parsed-new :content) body))
+              (should (equal (plist-get parsed-legacy :path) (file-truename legacy-path)))
+              (should (equal (plist-get parsed-legacy :content) "legacy body\n")))
+            ;; Multi-line legacy plist containing "\n---\n" still parses as legacy.
+            (let* ((legacy-sep (format "(:path %S :start-line 1 :end-line 1 :content \"a\n---\nb\")"
+                                       legacy-path))
+                   (parsed (benedict-chat--file-result 'read-file legacy-sep)))
+              (should (equal (plist-get parsed :content) "a\n---\nb")))
+            (benedict-chat-results-test--append session 'read-file new-text)
+            (benedict-chat-results-test--append session 'read-file legacy-text)
+            (benedict-chat-results-test--chat session
+              (should (string-search "new.txt lines 1–4" (buffer-string)))
+              (should (string-search "legacy.txt lines 1–2" (buffer-string))))))
+      (delete-directory dir t))))
+
 (provide 'benedict-chat-results-test)
 ;;; benedict-chat-results-test.el ends here

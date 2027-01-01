@@ -829,5 +829,134 @@
         (should-error (benedict-files-review (funcall make-inv "absent" identity))
                       :type 'benedict-files-error)))))
 
+(ert-deftest benedict-files-read-tool-emits-verbatim-content-and-round-trips ()
+  "The read-file tool emits a one-line metadata header, `---', and verbatim content."
+  (let* ((dir (make-temp-file "benedict-files-verbatim-" t))
+         (tool (benedict-tool-get 'read-file))
+         (edit-tool (benedict-tool-get 'edit-file)))
+    (unwind-protect
+        (dolist (case
+                 (list (cons "quotes.el" "(insert \"hello \\\"world\\\"\\n\\\\path\\\\to\\\\file\\n\")\n")
+                       (cons "empty.txt" "")
+                       (cons "newlines.txt" "\nfirst\nlast\n\n")
+                       (cons "spoof.txt" "(:path \"/fake\" :start-line 1 :end-line 1)\n---\nfake")
+                       (cons "plist.txt" "(:path \"/x\" :start-line 1 :end-line 1 :content \"y\")")
+                       (cons "odd\nname.txt" "line with \"quotes\" and \\backslash")))
+          (let* ((path (expand-file-name (car case) dir))
+                 (body (cdr case))
+                 result)
+            (with-temp-file path (insert body))
+            (let ((invocation (benedict-invocation-create
+                               :id "read" :name 'read-file
+                               :arguments (list :path path) :tool tool)))
+              (funcall (benedict-tool-handler tool) invocation (lambda (v) (setq result v))))
+            (should-not (benedict-tool-result-value-error-p result))
+            (let* ((meta (benedict-tool-result-value-meta result))
+                   (text (benedict-tool-result-value-content result))
+                   (nl (string-search "\n" text)))
+              (should nl)
+              (should (equal (substring text nl (+ nl 5)) "\n---\n"))
+              (let ((header (car (read-from-string (substring text 0 nl))))
+                    (raw (substring text (+ nl 5))))
+                (should-not (plist-member header :content))
+                (should (equal raw body))
+                (should (equal (plist-get meta :content) body))
+                (dolist (key '(:path :source :buffer-modified :identity :disk-identity
+                                     :start-line :end-line :total-lines :truncated))
+                  (should (plist-member header key))
+                  (should (equal (plist-get header key) (plist-get meta key))))
+                ;; Verbatim content works directly as edit-file old_text.
+                (when (equal (car case) "quotes.el")
+                  (let (edit-result)
+                    (funcall (benedict-tool-handler edit-tool)
+                             (benedict-invocation-create
+                              :id "edit" :name 'edit-file
+                              :arguments (list :path path :old_text raw :new_text "replaced\n"
+                                               :expected_identity (plist-get header :disk-identity))
+                              :tool edit-tool)
+                             (lambda (v) (setq edit-result v)))
+                    (should-not (benedict-tool-result-value-error-p edit-result))
+                    (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                                   "replaced\n"))))))))
+      (delete-directory dir t))
+    ;; Truncated reads preserve :line-truncated and :next-start-line in the header.
+    (benedict-files-test--with-file "abcdefghij\nklm\n"
+      (let (result)
+        (funcall (benedict-tool-handler tool)
+                 (benedict-invocation-create
+                  :id "trunc" :name 'read-file
+                  :arguments (list :path path :max_characters 5) :tool tool)
+                 (lambda (v) (setq result v)))
+        (let* ((text (benedict-tool-result-value-content result))
+               (nl (string-search "\n" text))
+               (header (car (read-from-string (substring text 0 nl))))
+               (raw (substring text (+ nl 5))))
+          (should (equal raw "abcde"))
+          (should (eq (plist-get header :truncated) t))
+          (should (eq (plist-get header :line-truncated) t))
+          (should (= (plist-get header :next-start-line) 2)))))))
+
+(ert-deftest benedict-files-read-format-json-fallback-and-hostile-printer ()
+  "Binary/raw-byte reads fall back to prin1 for JSON safety, and headers ignore hostile printer vars."
+  (require 'benedict-api-openai-responses)
+  (let* ((dir (make-temp-file "benedict-files-binary-" t))
+         (path (expand-file-name "raw.bin" dir))
+         (raw-bytes (unibyte-string 0 1 255 0 255 128 128 30 27 13))
+         (raw-multibyte (decode-coding-string raw-bytes 'no-conversion))
+         (tool (benedict-tool-get 'read-file)))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region raw-bytes nil path nil 'silent))
+          ;; Real tool read -> openai-responses request JSON serialization succeeds.
+          (let (result)
+            (funcall (benedict-tool-handler tool)
+                     (benedict-invocation-create
+                      :id "bin" :name 'read-file
+                      :arguments (list :path path) :tool tool)
+                     (lambda (v) (setq result v)))
+            (should-not (benedict-tool-result-value-error-p result))
+            (let* ((content (benedict-tool-result-value-content result))
+                   (model (benedict-model-create :id "m" :provider 'p :api 'openai-responses))
+                   (entry (benedict-entry-create
+                           :role 'tool-result
+                           :content (benedict-block-tool-result "bin" 'read-file content)))
+                   (call (benedict-entry-create
+                          :role 'assistant
+                          :content (benedict-block-tool-call "bin" 'read-file nil)))
+                   (body (benedict-api-openai-responses--build
+                          (list :entries (list call entry) :tools nil) model)))
+              (should (string-search "function_call_output" body))
+              ;; Fallback is a readable prin1 plist with :content.
+              (let ((parsed (car (read-from-string content))))
+                (should (plist-member parsed :content))
+                (should (equal (plist-get parsed :disk-identity)
+                               (secure-hash 'sha256 raw-bytes))))))
+          ;; Direct formatter checks for both unibyte and multibyte raw bytes in content and path.
+          (dolist (sample (list (list :path path :start-line 1 :end-line 1 :content raw-bytes)
+                                (list :path path :start-line 1 :end-line 1
+                                      :content (string #x110000))
+                                (list :path path :start-line 1 :end-line 1 :content raw-multibyte)
+                                (list :path raw-bytes :start-line 1 :end-line 1 :content "ok")
+                                (list :path raw-multibyte :start-line 1 :end-line 1 :content "ok")))
+            (let ((formatted (benedict-files--format-read-result sample)))
+              (should (stringp (json-serialize (list :s formatted) :false-object :false)))))
+          ;; Hostile printer settings still emit literal decimal integers in the header.
+          (let* ((print-integers-as-characters t)
+                 (print-length 1)
+                 (print-level 1)
+                 (print-escape-newlines nil)
+                 (formatted (benedict-files--format-read-result
+                             (list :path "/tmp/a\nb" :start-line 65 :end-line 66
+                                   :total-lines 97 :truncated nil :content "ok")))
+                 (nl (string-search "\n" formatted)))
+            (should nl)
+            (let ((header (substring formatted 0 nl)))
+              (should (string-search ":start-line 65" header))
+              (should (string-search ":end-line 66" header))
+              (should (string-search ":total-lines 97" header))
+              (should-not (string-search "?A" header)))))
+      (delete-directory dir t))))
+
 (provide 'benedict-files-test)
 ;;; benedict-files-test.el ends here
