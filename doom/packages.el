@@ -87,6 +87,7 @@
            :files ("ui/benedict-chat-widgets.el"
                    "ui/benedict-chat-blocks.el"
                    "ui/benedict-chat-render.el"
+                   "ui/benedict-chat-compose.el"
                    "ui/benedict-chat.el"
                    "ui/benedict-ui.el")))
 

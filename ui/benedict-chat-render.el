@@ -400,7 +400,8 @@ are shown."
                    (benedict-chat--header-segment
                     (format "⇥ %d" (plist-get (benedict-session-queue-count session)
                                               :total))
-                    queue 'benedict-chat-badge-queue 'benedict-chat-show-queue))
+                    (concat queue " — click to edit queue")
+                    'benedict-chat-badge-queue 'benedict-chat-edit-queue))
                  (when model
                    (benedict-chat--header-segment
                     (benedict-model-id model) (benedict-models-spec model)

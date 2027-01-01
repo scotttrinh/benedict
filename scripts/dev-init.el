@@ -118,7 +118,7 @@ Spends real money.  The credential is resolved by `benedict-auth-resolve'
 from AI_GATEWAY_API_KEY or ~/.config/benedict/auth.json.
 
 In the buffer, \\<benedict-chat-mode-map>
-\\[benedict-chat-send] sends and \\[benedict-chat-abort] aborts,
+\\[benedict-chat-compose] sends and \\[benedict-chat-abort] aborts,
 \\[benedict-chat-next-sibling] and \\[benedict-chat-previous-sibling] walk
 branch siblings, and \\[benedict-chat-revert] redraws from the transcript.
 Sending during a run is not an error -- the kernel queues it as steering."

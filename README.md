@@ -182,8 +182,10 @@ installing the distro does not register the gateway.
    the directory and choose a provider-prefixed model. The default profile is
    `coding`.
 2. In the chat, press `C-c C-s` and enter a request, such as asking the agent
-   to investigate a failing test, propose a fix, and run the test. While a run
-   is active, another submission queues steering. The header shows status,
+   to investigate a failing test, propose a fix, and run the test. Send it with
+   `C-c C-c`, or use `C-u C-c C-s` for a quick minibuffer prompt. While a run
+   is active, another submission queues steering; `C-c C-q` edits queued
+   messages. The header shows status,
    project, title, model and context use; hover for details or click to act.
 3. For a proposed edit or process, activate **Review details** to inspect the
    diff or the working directory and exact command. Choose **Approve once**,

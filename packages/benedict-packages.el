@@ -99,7 +99,8 @@
     (benedict-ui
      :feature benedict-ui
      :files ("ui/benedict-chat-widgets.el" "ui/benedict-chat-blocks.el"
-             "ui/benedict-chat-render.el" "ui/benedict-chat.el"
+             "ui/benedict-chat-render.el" "ui/benedict-chat-compose.el"
+             "ui/benedict-chat.el"
              "ui/benedict-ui.el")
      :requires ((emacs "31.1") (benedict "0.1.0")
                 (benedict-approvals "0.1.0") (benedict-artifacts "0.1.0")

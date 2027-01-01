@@ -78,6 +78,7 @@
 (require 'benedict-chat-widgets)
 (require 'benedict-chat-blocks)
 (require 'benedict-chat-render)
+(require 'benedict-chat-compose)
 
 (declare-function benedict-distro-new-session "benedict-distro")
 (declare-function benedict-distro-resume-session "benedict-distro")
@@ -823,7 +824,8 @@ is unsafe or unavailable, or the line is past the end of the file."
 
 (defvar benedict-chat-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "C-c C-s") #'benedict-chat-send)
+    (define-key map (kbd "C-c C-s") #'benedict-chat-compose)
+    (define-key map (kbd "C-c C-q") #'benedict-chat-edit-queue)
     (define-key map (kbd "C-c C-c") #'benedict-chat-abort)
     (define-key map (kbd "C-c C-r") #'benedict-chat-retry)
     (define-key map (kbd "C-c C-k") #'benedict-chat-compact)
@@ -843,9 +845,11 @@ is unsafe or unavailable, or the line is past the end of the file."
 (define-derived-mode benedict-chat-mode vui-mode "Benedict"
   "Major mode for a Benedict chat transcript.
 
-The buffer is read-only: input goes through \\[benedict-chat-send], which
-reads in the minibuffer.  Sending during a run is not an error -- the
-kernel queues it as steering -- so one binding covers both cases.  Use
+The buffer is read-only: input goes through \\[benedict-chat-compose], which
+opens a compose buffer, or reads in the minibuffer with a prefix argument.
+Sending during a run is not an error -- the kernel queues it as steering --
+so one binding covers both cases.  Use \\[benedict-chat-edit-queue] to edit,
+drop, or join queued messages.  Use
 \\[benedict-chat-open-reference] on a completed assistant path:line to visit
 an existing file under the captured project root.  Use
 \\[benedict-chat-toggle-internal-notes] to show or hide bookkeeping notes."

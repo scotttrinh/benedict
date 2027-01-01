@@ -403,21 +403,27 @@ then the same for the header line."
     (benedict-session-follow-up session "PRIVATE-FOLLOW")
     (benedict-chat-send "PRIVATE-STEER")
     (benedict-chat-send "PRIVATE-STEER-2")
-    (let ((badge (benedict-chat-header-test--find "steer")) echoed)
+    (let ((badge (benedict-chat-header-test--find "steer")))
       (should (equal "⇥ 3" badge))
       (should (eq 'benedict-chat-badge-queue (benedict-chat-header-test--face badge)))
-      (should (equal "Queued: 2 steer, 1 follow-up"
+      (should (equal "Queued: 2 steer, 1 follow-up — click to edit queue"
                      (benedict-chat-header-test--help badge)))
       (should-not (string-search "PRIVATE" (benedict-test-header-help)))
-      (cl-letf (((symbol-function 'message)
-                 (lambda (format &rest args) (setq echoed (apply #'format format args)))))
-        (benedict-chat-header-test--click badge))
-      (should (equal "Queued: 2 steer, 1 follow-up" echoed)))))
+      (should (eq 'benedict-chat-edit-queue (benedict-chat-header-test--binding badge)))
+      (save-window-excursion
+        (benedict-chat-header-test--click badge)
+        (let ((editor (current-buffer)))
+          (unwind-protect
+              (progn (should (eq 'benedict-chat-queue-mode major-mode))
+                     (should (string-search "PRIVATE-FOLLOW" (buffer-string))))
+            (when (eq major-mode 'benedict-chat-queue-mode) (kill-buffer editor))))))))
 
 (defun benedict-chat-header-test--queue-badge ()
-  "Return the queue badge's text and tooltip, or nil when hidden."
+  "Return the queue badge's text and counted tooltip, or nil when hidden."
   (when-let* ((badge (benedict-chat-header-test--find "\\`Queued:")))
-    (list (substring-no-properties badge) (benedict-chat-header-test--help badge))))
+    (list (substring-no-properties badge)
+          (string-remove-suffix " — click to edit queue"
+                                (benedict-chat-header-test--help badge)))))
 
 (ert-deftest benedict-chat-header-queue-badge-follows-queue-changes ()
   "Enqueueing, editing, joining, dropping, and discarding redraw the badge."
