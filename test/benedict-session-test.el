@@ -766,6 +766,160 @@ tool that must reach one session only stays out of it."
           (should (equal "Recovered" (benedict-session-title session)))
           (benedict-store-close-session session))))))
 
+;;;; Usage
+
+(defun benedict-session-test--usage-entry (usage &optional role)
+  "Return an unappended ROLE entry, assistant by default, reporting USAGE."
+  (benedict-test-entry (or role 'assistant) "reply" :usage usage))
+
+(defun benedict-session-test--usage-session (model &rest usages)
+  "Return a bare session on MODEL with one assistant entry per USAGES element."
+  (let ((session (benedict-session-create :model model)))
+    (dolist (usage usages session)
+      (benedict-session-append session (benedict-session-test--usage-entry usage)))))
+
+(defun benedict-session-test--pick (usage &rest keys)
+  "Return the values of KEYS in USAGE, requiring that each key is present."
+  (mapcar (lambda (key)
+            (should (plist-member usage key))
+            (plist-get usage key))
+          keys))
+
+(ert-deftest benedict-session-usage-reports-occupancy-totals-and-cost ()
+  "A bare session reports its latest usage, totals, ratio, and cost."
+  (let* ((model (benedict-model-create
+                 :id "m" :context-window 1000000
+                 :cost '(:input 2 :output 10 :cache-read 0.5 :cache-write 4)))
+         (session (benedict-session-test--usage-session
+                   model
+                   '(:input 100000 :output 20000 :cache-read 300000 :cache-write 40000)
+                   '(:input 200000 :output 100000 :cache-read 150000 :cache-write 50000))))
+    (benedict-session-append session (benedict-test-entry 'assistant "unmeasured"))
+    (benedict-session-append
+     session (benedict-session-test--usage-entry '(:input 7 :output 7) 'user))
+    (let ((usage (benedict-session-usage session)))
+      (should (equal (benedict-session-test--pick
+                      usage :used :window :ratio :input :cache-read :cache-write
+                      :output :extras :total-input :total-output :total-cache-read
+                      :total-cache-write)
+                     '(500000 1000000 0.5 200000 150000 50000 100000 nil
+                       300000 120000 450000 90000)))
+      (should (floatp (plist-get usage :cost)))
+      (should (< (abs (- (plist-get usage :cost) 2.385)) 1e-9)))))
+
+(ert-deftest benedict-session-usage-without-provider-usage ()
+  "Without usable usage, occupancy is nil and totals are zero."
+  (let ((session (benedict-session-create
+                  :model (benedict-model-create :id "m" :context-window 1000
+                                                :cost '(:input 1)))))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session)
+                    :used :window :ratio :input :cache-read :cache-write :output
+                    :extras :total-input :total-output :total-cache-read
+                    :total-cache-write :cost)
+                   '(nil 1000 nil nil nil nil nil nil 0 0 0 0 0.0)))))
+
+(ert-deftest benedict-session-usage-accepts-subsets ()
+  "Omitted token fields count as 0, and a lone total is a fallback."
+  (let ((session (benedict-session-test--usage-session
+                  nil '(:input 30 :output 10) '(:output 0))))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session)
+                    :used :input :cache-read :cache-write :output
+                    :total-input :total-output :total-cache-read :total-cache-write)
+                   '(0 0 0 0 0 30 10 0 0))))
+  (dolist (key '(:total :total-tokens))
+    (let ((session (benedict-session-test--usage-session nil (list key 250))))
+      (should (equal (benedict-session-test--pick
+                      (benedict-session-usage session)
+                      :used :input :cache-read :cache-write :output)
+                     '(250 0 0 0 0)))))
+  (let ((session (benedict-session-test--usage-session
+                  nil '(:input 5 :output 5 :total 99))))
+    (should (= 10 (plist-get (benedict-session-usage session) :used)))))
+
+(ert-deftest benedict-session-usage-preserves-extras ()
+  "Provider-specific keys of the latest usage survive under `:extras'."
+  (let* ((latest (list :input 10 :reasoning 4 :output 6 :tier "flex"))
+         (session (benedict-session-test--usage-session
+                   nil '(:input 1 :stale t) latest))
+         (usage (benedict-session-usage session)))
+    (should (= 16 (plist-get usage :used)))
+    (should (equal (plist-get usage :extras) '(:reasoning 4 :tier "flex")))
+    (plist-put (plist-get usage :extras) :reasoning 0)
+    (should (equal latest '(:input 10 :reasoning 4 :output 6 :tier "flex")))))
+
+(ert-deftest benedict-session-usage-tolerates-malformed-usage ()
+  "Malformed usage is skipped and invalid fields count as absent."
+  (let ((circular (list :input 5)))
+    (setcdr (last circular) circular)
+    (dolist (bad (list nil 42 "usage" 'usage [1 2] (make-hash-table)
+                       '(:input) '(:input 5 :output) '(:input . 5) '(:input 5 . 6)
+                       '((:input . 5)) '(1 2) circular
+                       '(:input nil :output nil) '(:input "5" :output -1)
+                       '(:input 1.5 :cache-read (3)) '(:other 9) '(:total "many")))
+      (let ((session (benedict-session-test--usage-session nil bad)))
+        (should (equal (benedict-session-test--pick
+                        (benedict-session-usage session)
+                        :used :input :extras :total-input :total-output)
+                       '(nil nil nil 0 0)))
+        (let ((session (benedict-session-test--usage-session nil '(:input 8) bad)))
+          (should (equal (benedict-session-test--pick
+                          (benedict-session-usage session) :used :total-input)
+                         '(8 8)))))))
+  (let ((session (benedict-session-test--usage-session
+                  nil '(:input 20 :output "x" :cache-read -4 :cache-write nil))))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session)
+                    :used :input :output :cache-read :cache-write
+                    :total-input :total-output :total-cache-read)
+                   '(20 20 0 0 0 20 0 0)))))
+
+(ert-deftest benedict-session-usage-tolerates-incomplete-models ()
+  "Unknown windows and rates yield nil; partial rates price what they cover."
+  (let* ((session (benedict-session-test--usage-session
+                   nil '(:input 500000 :output 1000000 :cache-read 1000000)))
+         (pick (lambda () (benedict-session-test--pick
+                           (benedict-session-usage session) :used :window :ratio :cost))))
+    (should (equal (funcall pick) '(2500000 nil nil nil)))
+    (dolist (window '(nil 0 -5 "1000" 1000.0))
+      (setf (benedict-session-model session)
+            (benedict-model-create :id "m" :context-window window))
+      (should (equal (funcall pick) '(2500000 nil nil nil))))
+    (dolist (cost '(nil 3 "free" (:input) (:input . 2) (:input nil) (:input "2")
+                    (:input -1) (:input 0.0e+NaN) (:other 5)))
+      (setf (benedict-session-model session) (benedict-model-create :id "m" :cost cost))
+      (should (equal (funcall pick) '(2500000 nil nil nil))))
+    (setf (benedict-session-model session)
+          (benedict-model-create :id "m" :cost '(:input 3 :output nil :cache-read "x")))
+    (should (equal (plist-get (benedict-session-usage session) :cost) 1.5))
+    (setf (benedict-model-cost (benedict-session-model session)) '(:input 0.0))
+    (should (equal (plist-get (benedict-session-usage session) :cost) 0.0))))
+
+(ert-deftest benedict-session-usage-separates-context-from-history ()
+  "Occupancy reads CONTEXT-ENTRIES; totals and cost read HISTORY-ENTRIES."
+  (let* ((model (benedict-model-create :id "m" :context-window 1000000
+                                       :cost '(:input 10)))
+         (session (benedict-session-test--usage-session model '(:input 100000)))
+         (context (list (benedict-session-test--usage-entry '(:input 200000))))
+         (history (list (benedict-session-test--usage-entry '(:input 300000))
+                        (benedict-session-test--usage-entry '(:input 400000)))))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session context history)
+                    :used :ratio :total-input :cost)
+                   '(200000 0.2 700000 7.0)))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session context) :used :total-input)
+                   '(200000 100000)))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session context nil) :used :total-input)
+                   '(200000 100000)))
+    ;; An explicitly empty context, as right after compaction, stays empty.
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session nil history)
+                    :used :ratio :input :total-input)
+                   '(nil nil nil 700000)))))
+
 ;;;; Helpers
 
 (defun benedict-session-test--results (session)

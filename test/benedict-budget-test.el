@@ -759,5 +759,19 @@
                 (should (equal (funcall stats :source :total-input) '(estimate 110900))))
             (benedict-store-close-session session)))))))
 
+(ert-deftest benedict-budget-stats-pass-through-extras ()
+  "Stats carry provider-specific usage keys and skip unusable usage."
+  (let ((session (benedict-session-create)))
+    (benedict-session-append
+     session (benedict-test-entry 'assistant "odd" :usage '(:input "many")))
+    (should (equal (benedict-budget-test--pick (benedict-budget-context-stats session)
+                                               :source :extras)
+                   '(estimate nil)))
+    (benedict-session-append
+     session (benedict-test-entry 'assistant "ok" :usage '(:input 10 :reasoning 3)))
+    (should (equal (benedict-budget-test--pick (benedict-budget-context-stats session)
+                                               :source :used :extras)
+                   '(provider 10 (:reasoning 3))))))
+
 (provide 'benedict-budget-test)
 ;;; benedict-budget-test.el ends here

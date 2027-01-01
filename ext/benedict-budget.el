@@ -158,39 +158,19 @@ Read the selected source history, including compacted turns, after resume or a
 head move.  Signal `benedict-store-error' for invalid stored history."
   (benedict-budget--count-tool-turns (benedict-compact-history-path session)))
 
-(defconst benedict-budget--usage-keys '(:input :output :cache-read :cache-write)
-  "Keys shared by entry usage and model cost rates.")
-
-(defun benedict-budget--usage (entry)
-  "Return the provider usage plist of assistant ENTRY, or nil."
-  (when (eq (benedict-entry-role entry) 'assistant)
-    (let ((usage (benedict-entry-meta-get entry :usage)))
-      (and (consp usage) usage))))
-
-(defun benedict-budget--amount (plist key)
-  "Return the number at KEY in PLIST, or 0 when absent."
-  (let ((value (plist-get plist key)))
-    (if (numberp value) value 0)))
-
-(defun benedict-budget--cost (model totals)
-  "Return the cost of TOTALS usage at MODEL's rates, or nil without rates."
-  (when-let* ((rates (and model (benedict-model-cost model)))
-              ((cl-some (lambda (key) (numberp (plist-get rates key)))
-                        benedict-budget--usage-keys)))
-    (/ (cl-loop for key in benedict-budget--usage-keys
-                sum (* (benedict-budget--amount totals key)
-                       (benedict-budget--amount rates key)))
-       1000000.0)))
-
 (defun benedict-budget-context-stats (session)
   "Return a plist describing SESSION's context use, spending and tool turns.
 
+Provider usage, totals and cost come from `benedict-session-usage', which
+measures occupancy over `benedict-compact-context-since-summary' and sums
+over `benedict-compact-history-path'.
+
 `:used' is the integer tokens occupying context.  When an assistant entry
-recorded after the latest compaction reports usage, `:source' is `provider',
-`:used' sums that latest entry's `:input', `:cache-read', `:cache-write' and
-`:output', and those keys hold its components (0 when unreported).  Otherwise
-`:source' is `estimate', `:used' is the `:input' of `benedict-budget-estimate'
-over `benedict-compact-context-path', and the components are nil.  `:reserve'
+recorded after the latest compaction reports usable usage, `:source' is
+`provider' and `:used', `:input', `:cache-read', `:cache-write', `:output'
+and `:extras' are those of `benedict-session-usage'.  Otherwise `:source'
+is `estimate', `:used' is the `:input' of `benedict-budget-estimate' over
+`benedict-compact-context-path', and the components are nil.  `:reserve'
 is `benedict-budget-output-reserve' and is not part of `:used'.
 
 `:window' is the model's context window, or the fallback window with
@@ -199,10 +179,8 @@ is `benedict-budget-output-reserve' and is not part of `:used'.
 `benedict-budget-soft-threshold'; `:above-soft-p' is non-nil when `:used'
 reaches it.
 
-`:total-input', `:total-output', `:total-cache-read' and `:total-cache-write'
-sum usage over `benedict-compact-history-path', including compacted turns.
-`:cost' prices those totals in USD at the current model's per-million rates,
-counting missing rates as 0, or is nil when the model has no rates.
+`:total-input', `:total-output', `:total-cache-read', `:total-cache-write'
+and `:cost' cover the whole history, including compacted turns.
 `:tool-turns' and `:tool-turn-limit' are `benedict-budget-tool-turn-count'
 and `benedict-budget-limit'.
 
@@ -210,44 +188,39 @@ Signal `benedict-budget-exhausted' for invalid settings, `benedict-store-error'
 for invalid stored history, or `benedict-tool-unknown' when estimating with an
 unregistered tool."
   (benedict-budget--check-settings)
-  (let* ((model (benedict-session-model session))
-         (known (benedict-budget--known-window model))
+  (let* ((history (benedict-compact-history-path session))
+         (usage (benedict-session-usage
+                 session (benedict-compact-context-since-summary session) history))
+         (known (plist-get usage :window))
          (window (or known benedict-budget-context-fallback-window))
          (threshold (benedict-budget-soft-threshold window))
-         (usage (cl-some #'benedict-budget--usage
-                         (reverse (benedict-compact-context-since-summary session))))
-         (used (if usage
-                   (cl-loop for key in benedict-budget--usage-keys
-                            sum (benedict-budget--amount usage key))
-                 (plist-get (benedict-budget-estimate
-                             (list :entries (benedict-compact-context-path session)
-                                   :system-prompt (benedict-session-system-prompt session)
-                                   :tools (benedict-session-tool-list session)
-                                   :model model :session session))
-                            :input)))
-         (history (benedict-compact-history-path session))
-         (usages (delq nil (mapcar #'benedict-budget--usage history)))
-         (totals (cl-loop for key in benedict-budget--usage-keys
-                          append (list key (cl-loop for each in usages
-                                                    sum (benedict-budget--amount each key)))))
-         (latest (lambda (key) (and usage (benedict-budget--amount usage key)))))
+         (reported (plist-get usage :used))
+         (used (or reported
+                   (plist-get (benedict-budget-estimate
+                               (list :entries (benedict-compact-context-path session)
+                                     :system-prompt (benedict-session-system-prompt session)
+                                     :tools (benedict-session-tool-list session)
+                                     :model (benedict-session-model session)
+                                     :session session))
+                              :input))))
     (list :used used
           :reserve benedict-budget-output-reserve
           :window window
-          :ratio (/ (float used) window)
-          :source (if usage 'provider 'estimate)
+          :ratio (or (plist-get usage :ratio) (/ (float used) window))
+          :source (if reported 'provider 'estimate)
           :unknown-window-p (not known)
           :soft-threshold threshold
           :above-soft-p (>= used threshold)
-          :input (funcall latest :input)
-          :cache-read (funcall latest :cache-read)
-          :cache-write (funcall latest :cache-write)
-          :output (funcall latest :output)
-          :total-input (plist-get totals :input)
-          :total-output (plist-get totals :output)
-          :total-cache-read (plist-get totals :cache-read)
-          :total-cache-write (plist-get totals :cache-write)
-          :cost (benedict-budget--cost model totals)
+          :input (plist-get usage :input)
+          :cache-read (plist-get usage :cache-read)
+          :cache-write (plist-get usage :cache-write)
+          :output (plist-get usage :output)
+          :extras (plist-get usage :extras)
+          :total-input (plist-get usage :total-input)
+          :total-output (plist-get usage :total-output)
+          :total-cache-read (plist-get usage :total-cache-read)
+          :total-cache-write (plist-get usage :total-cache-write)
+          :cost (plist-get usage :cost)
           :tool-turns (benedict-budget--count-tool-turns history)
           :tool-turn-limit (benedict-budget-limit))))
 

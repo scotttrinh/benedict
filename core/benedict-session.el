@@ -548,6 +548,115 @@ ID may be nil, which makes the next append a new root.  Runs
       (benedict-hook-run session 'benedict-head-change-functions old id))
     id))
 
+;;;; Usage
+
+(defconst benedict-session--usage-keys '(:input :cache-read :cache-write :output)
+  "Token keys shared by entry usage and model cost rates.")
+
+(defun benedict-session--usage-plist (value)
+  "Return VALUE when it is a non-empty, well-formed plist, else nil."
+  (let ((size (proper-list-p value)))
+    (and size (> size 0) (cl-evenp size)
+         (cl-loop for (key _) on value by #'cddr always (and key (symbolp key)))
+         value)))
+
+(defun benedict-session--tokens (usage key)
+  "Return the token count at KEY in USAGE, or nil when absent or invalid."
+  (let ((value (plist-get usage key)))
+    (and (natnump value) value)))
+
+(defun benedict-session--entry-usage (entry)
+  "Return assistant ENTRY's usable provider usage plist, or nil."
+  (when (and (benedict-entry-p entry) (benedict-entry-assistant-p entry))
+    (let ((meta (benedict-entry-meta entry)))
+      (when-let* (((proper-list-p meta))
+                  (usage (benedict-session--usage-plist (plist-get meta :usage)))
+                  ((cl-some (lambda (key) (benedict-session--tokens usage key))
+                            (append benedict-session--usage-keys
+                                    '(:total :total-tokens)))))
+        usage))))
+
+(defun benedict-session--usage-rate (rates key)
+  "Return the per-million rate at KEY in RATES, or nil when unusable."
+  (let ((rate (plist-get rates key)))
+    (and (numberp rate) (<= 0 rate) (< rate 1.0e+INF) rate)))
+
+(cl-defun benedict-session-usage
+    (session &optional (context-entries (benedict-session-path session))
+                       history-entries)
+  "Return a plist of SESSION's provider-reported token usage and cost.
+
+This reads the `:usage' metadata of assistant entries and applies no
+budget policy.  Odd provider data never signals: an entry counts only when
+`:usage' is a well-formed plist holding at least one non-negative integer
+token count, and any other count in it is treated as absent.
+
+CONTEXT-ENTRIES is a list of entries, oldest first, whose latest usable
+entry measures context occupancy.  It defaults to `benedict-session-path'
+only when omitted; an explicit nil means an empty context.
+HISTORY-ENTRIES is the list whose usage is summed, and defaults to
+`benedict-session-path' when omitted or nil.
+
+`:input', `:cache-read', `:cache-write' and `:output' are that latest
+entry's counts, 0 when absent.  `:used' is their sum.  When none of the
+four is usable, a `:total' or `:total-tokens' count serves as `:used'
+and the four counts are 0.  `:extras' is a fresh plist of every other key
+in that usage, or nil.  All of these are nil without usable usage.
+
+`:window' is the context window of SESSION's model, or nil when unknown.
+`:ratio' is the float quotient of `:used' and `:window', or nil when
+either is nil.
+
+`:total-input', `:total-output', `:total-cache-read' and
+`:total-cache-write' sum those counts over HISTORY-ENTRIES, so a lone
+`:total' adds nothing to them.  `:cost' is a float pricing the totals in
+USD at the current model's per-million rates, counting missing or invalid
+rates as 0, or nil when the model has no usable rate."
+  (let* ((model (benedict-session-model session))
+         (model (and (benedict-model-p model) model))
+         (window (and model (benedict-model-context-window model)))
+         (window (and (integerp window) (> window 0) window))
+         (rates (and model (benedict-session--usage-plist (benedict-model-cost model))))
+         (latest (cl-some #'benedict-session--entry-usage (reverse context-entries)))
+         (count (lambda (usage key) (or (benedict-session--tokens usage key) 0)))
+         (current (mapcar (lambda (key) (and latest (funcall count latest key)))
+                          benedict-session--usage-keys))
+         (used (and latest
+                    (if (cl-some (lambda (key) (benedict-session--tokens latest key))
+                                 benedict-session--usage-keys)
+                        (apply #'+ current)
+                      (or (benedict-session--tokens latest :total)
+                          (benedict-session--tokens latest :total-tokens)))))
+         (history (delq nil (mapcar #'benedict-session--entry-usage
+                                    (or history-entries (benedict-session-path session)))))
+         (totals (mapcar (lambda (key)
+                           (cl-loop for usage in history sum (funcall count usage key)))
+                         benedict-session--usage-keys))
+         (prices (mapcar (lambda (key) (benedict-session--usage-rate rates key))
+                         benedict-session--usage-keys)))
+    (cl-destructuring-bind (input cache-read cache-write output) current
+      (cl-destructuring-bind (total-input total-cache-read total-cache-write total-output)
+          totals
+        (list :used used
+              :window window
+              :ratio (and used window (/ (float used) window))
+              :input input
+              :cache-read cache-read
+              :cache-write cache-write
+              :output output
+              :extras (cl-loop for (key value) on latest by #'cddr
+                               unless (memq key benedict-session--usage-keys)
+                               append (list key value))
+              :total-input total-input
+              :total-output total-output
+              :total-cache-read total-cache-read
+              :total-cache-write total-cache-write
+              :cost (and (cl-some #'identity prices)
+                         (/ (cl-loop for total in totals
+                                     for price in prices
+                                     sum (* total (or price 0)))
+                            1000000.0)))))))
+
 ;;;; Queues
 
 (defun benedict-session-steer (session content)
