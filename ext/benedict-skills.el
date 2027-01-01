@@ -778,8 +778,7 @@ data.  Return SESSION."
   (condition-case error
       (let ((value (funcall thunk)))
         (benedict-tool-result :content (prin1-to-string value) :meta value))
-    (error (benedict-tool-result-error (error-message-string error)
-                                       (list :condition (car error))))))
+    (error (benedict-tool--condition-result error))))
 
 (benedict-deftool list-skills :label "List skills"
   :description "Refresh and list project and user Agent Skills with source and description."

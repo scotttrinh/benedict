@@ -297,10 +297,14 @@ then the same for the header line."
                       (benedict-chat-header-test--status)))))))
 
 (ert-deftest benedict-chat-header-closed-session-reopens-on-click ()
-  "Closing a session marks it exceptional and a click reopens it."
+  "Closing a session immediately marks it exceptional and a click reopens it."
   (benedict-chat-header-test--with-stored nil
-    (benedict-store-close-session session)
-    (run-hooks 'post-command-hook)
+    (let ((benedict-store--retired-functions benedict-store--retired-functions)
+          observed)
+      (add-hook 'benedict-store--retired-functions
+                (lambda (retired) (setq observed retired) (error "observer")))
+      (let ((inhibit-message t)) (benedict-store-close-session session))
+      (should (eq observed session)))
     (let ((status (benedict-chat-header-test--status)))
       (should (equal "✕" status))
       (should (eq 'benedict-chat-status-exceptional

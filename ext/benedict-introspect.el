@@ -163,8 +163,7 @@ match reports which requested kinds it satisfies.  Signal
                                      benedict-introspect-max-result-characters)))
                   serialized)))
           (benedict-tool-result :content content :meta value)))
-    (error (benedict-tool-result-error (error-message-string error)
-                                       (list :condition (car error))))))
+    (error (benedict-tool--condition-result error))))
 
 (benedict-deftool describe
   :label "Describe Emacs API"

@@ -285,6 +285,7 @@ so that concurrent sessions in one test do not pollute each other."
     benedict-tool-result-filter-functions
     benedict-tool-dispatch-functions
     benedict-http-result-filter-functions
+    benedict-store--retired-functions
     benedict-retry-pending-change-functions
     benedict-compact-state-change-functions)
   "Global hook variables the test helpers restore.

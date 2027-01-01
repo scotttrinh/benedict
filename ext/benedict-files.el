@@ -481,21 +481,27 @@ Signal `benedict-files-error' when directory enumeration fails."
                  (list (error-message-string error) path))))
       (list (nreverse files) truncated))))
 
+(defun benedict-files--search-dirty-buffer (path)
+  "Return a dirty buffer visiting PATH, or nil to search disk."
+  (seq-find (lambda (candidate)
+              (with-current-buffer candidate (buffer-modified-p)))
+            (benedict-files--visiting-buffers path)))
+
+(defun benedict-files--buffer-byte-size ()
+  "Return the byte extent of the current buffer, ignoring narrowing."
+  (save-restriction
+    (widen)
+    (if-let ((end (position-bytes (point-max)))
+             (start (position-bytes (point-min))))
+        (- end start)
+      (buffer-size))))
+
 (defun benedict-files--search-source-size (path)
   "Return PATH source byte extent without copying its contents.
-Use a visiting buffer's byte extent when present.  Signal
+Use a dirty visiting buffer's byte extent when present.  Signal
 `benedict-files-error' when file metadata cannot be read."
-  (if-let ((buffer (seq-find
-                    (lambda (candidate)
-                      (with-current-buffer candidate (buffer-modified-p)))
-                    (benedict-files--visiting-buffers path))))
-      (with-current-buffer buffer
-        (save-restriction
-          (widen)
-          (if-let ((end (position-bytes (point-max)))
-                   (start (position-bytes (point-min))))
-              (- end start)
-            (buffer-size))))
+  (if-let ((buffer (benedict-files--search-dirty-buffer path)))
+      (with-current-buffer buffer (benedict-files--buffer-byte-size))
     (condition-case error
         (if-let ((attributes (file-attributes path)))
             (file-attribute-size attributes)
@@ -509,17 +515,11 @@ Use a visiting buffer's byte extent when present.  Signal
 Dirty visiting text is copied only after its byte extent passes the bound.
 Disk input is acquired once with a MAX-BYTES+1 literal read, then decoded from
 that exact bounded snapshot."
-  (if-let ((buffer (seq-find
-                    (lambda (candidate)
-                      (with-current-buffer candidate (buffer-modified-p)))
-                    (benedict-files--visiting-buffers path))))
+  (if-let ((buffer (benedict-files--search-dirty-buffer path)))
       (with-current-buffer buffer
         (save-restriction
           (widen)
-          (let ((size (if-let ((end (position-bytes (point-max)))
-                               (start (position-bytes (point-min))))
-                          (- end start)
-                        (buffer-size))))
+          (let ((size (benedict-files--buffer-byte-size)))
             (when (<= size max-bytes)
               (list (buffer-substring-no-properties (point-min) (point-max))
                     'buffer t size)))))
@@ -778,8 +778,7 @@ encoded with `prin1-to-string'); `:meta' always retains the raw value."
                           formatted
                         (prin1-to-string formatted))))
         (benedict-tool-result :content content :meta value))
-    (error (benedict-tool-result-error (error-message-string error)
-                                       (list :condition (car error))))))
+    (error (benedict-tool--condition-result error))))
 
 (defun benedict-files--access-result (thunk &optional formatter)
   "Call THUNK and register its successful structured access with the session.
@@ -807,8 +806,7 @@ Pass optional FORMATTER through to `benedict-files--tool-result'."
           (funcall guard canonical)
           (let ((benedict-files--before-commit-guard guard))
             (benedict-files--tool-result (lambda () (funcall thunk canonical))))))
-    (error (benedict-tool-result-error (error-message-string error)
-                                       (list :condition (car error))))))
+    (error (benedict-tool--condition-result error))))
 
 (defun benedict-files--json-string-p (string)
   "Return non-nil if STRING can be serialized by `json-serialize'."

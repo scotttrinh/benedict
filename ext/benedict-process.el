@@ -609,11 +609,6 @@ when SESSION has no current-image handle."
   "Return VALUE as structured tool output."
   (benedict-tool-result :content (prin1-to-string value) :meta value))
 
-(defun benedict-process--error-result (error)
-  "Return ERROR as a structured failed tool result."
-  (benedict-tool-result-error (error-message-string error)
-                              (list :condition (car error))))
-
 (benedict-deftool process-start :label "Start process"
   :description "Start a process with argv for direct execution or shell for shell mode. Cwd defaults to the session project root. Wait asynchronously up to yield_ms (zero returns immediately); returns the finished inspection or a running job id for process-wait, process-inspect, or process-cancel. Cancellation can end the wait early. Output exceeding the in-memory window is truncated from the beginning, keeping the latest output."
   :parameters '((cwd :type string)
@@ -637,7 +632,7 @@ when SESSION has no current-image handle."
                           session (plist-get started :job-id) yield-ms
                           (lambda (value)
                             (if-let ((error (plist-get value :error)))
-                                (funcall done (benedict-process--error-result error))
+                                (funcall done (benedict-tool--condition-result error))
                               (funcall done (benedict-process--result value)))))
                        (error
                         (benedict-process--discard
@@ -647,7 +642,7 @@ when SESSION has no current-image handle."
                              session 'process (plist-get started :job-id) 'failed)
                           (error nil))
                         (signal (car condition) (cdr condition))))))
-               (error (funcall done (benedict-process--error-result error))))))
+               (error (funcall done (benedict-tool--condition-result error))))))
 
 (benedict-deftool process-inspect :label "Inspect process"
   :description "Inspect a session-owned process without waiting. Output exceeding the in-memory window is truncated from the beginning, keeping the latest output."
@@ -657,7 +652,7 @@ when SESSION has no current-image handle."
                  (benedict-process--result
                   (benedict-process-inspect benedict-current-session
                                             (benedict-tool-arg invocation :job_id)))
-               (error (benedict-process--error-result error)))))
+               (error (benedict-tool--condition-result error)))))
 
 (benedict-deftool process-wait :label "Wait for process"
   :description "Wait asynchronously for a session-owned process; Emacs remains responsive. Output exceeding the in-memory window is truncated from the beginning, keeping the latest output."
@@ -668,9 +663,9 @@ when SESSION has no current-image handle."
                   benedict-current-session (benedict-tool-arg invocation :job_id)
                   (lambda (value)
                     (if-let ((error (plist-get value :error)))
-                        (funcall done (benedict-process--error-result error))
+                        (funcall done (benedict-tool--condition-result error))
                       (funcall done (benedict-process--result value)))))
-               (error (funcall done (benedict-process--error-result error))))))
+               (error (funcall done (benedict-tool--condition-result error))))))
 
 (defun benedict-process--omit-key (plist key)
   "Return a shallow copy of PLIST without KEY and its value."
@@ -691,10 +686,10 @@ when SESSION has no current-image handle."
                   benedict-current-session (benedict-tool-arg invocation :job_id)
                   (lambda (value)
                     (if-let ((error (plist-get value :error)))
-                        (funcall done (benedict-process--error-result error))
+                        (funcall done (benedict-tool--condition-result error))
                       (funcall done (benedict-process--result
                                      (benedict-process--omit-key value :command))))))
-               (error (funcall done (benedict-process--error-result error))))))
+               (error (funcall done (benedict-tool--condition-result error))))))
 
 (provide 'benedict-process)
 ;;; benedict-process.el ends here

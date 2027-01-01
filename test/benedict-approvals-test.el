@@ -805,5 +805,122 @@
         (should (string-match-p "Approval path must be absolute"
                                 (benedict-approvals-test--result session)))))))
 
+(ert-deftest benedict-approvals-replaced-policy-cannot-authorize-old-request ()
+  "A policy replaced at any guard cannot authorize the old request."
+  (benedict-test-with-clean-registries
+    (let ((runs 0))
+      (benedict-deftool mutate :parameters nil :sync t
+        :handler (lambda (_invocation)
+                   (cl-incf runs)
+                   (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (dolist (phase '(1 2 3 terminal))
+          (dolist (replacement '(attach detach-attach detach))
+            (benedict-test-with-manual-defer
+              (let* ((session (benedict-approvals-test--session 'mutate root))
+                     (guards 0) request respond
+                     (replace
+                      (lambda (_session _invocation)
+                        (when (= (cl-incf guards) (if (eq phase 'terminal) 3 phase))
+                          (when (memq replacement '(detach detach-attach))
+                            (benedict-approvals-detach session))
+                          (when (memq replacement '(attach detach-attach))
+                            (benedict-approvals-attach session root '((other . deny))))))))
+                (benedict-approvals-attach
+                 session root nil
+                 (lambda (shown answer) (setq request shown respond answer) nil))
+                (if (eq phase 'terminal)
+                    (benedict-session-set-terminal-hook
+                     session 'benedict-tool-execution-guard-functions replace)
+                  (benedict-session-add-hook
+                   session 'benedict-tool-execution-guard-functions replace))
+                (benedict-session-submit session "go")
+                (benedict-test-drain)
+                (funcall respond (benedict-approval-request-id request) 'allow-session)
+                (benedict-test-drain)
+                (should (= guards (if (eq phase 'terminal) 3 phase)))
+                (should (= runs 0))
+                (should (eq (benedict-session-state session) 'idle))
+                (when-let ((state (benedict-session-get session :benedict-approvals)))
+                  (should (= 0 (hash-table-count
+                                (benedict-approvals--state-grants state)))))))))))))
+
+(ert-deftest benedict-approvals-replacement-cancels-only-the-old-run ()
+  "Replacing a pending policy cancels it without affecting a later run."
+  (benedict-test-with-clean-registries
+    (let ((runs 0) (cancels 0) old-request old-respond new-request new-respond)
+      (benedict-deftool mutate :parameters nil :sync t
+        :handler (lambda (_) (cl-incf runs) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (benedict-test-with-manual-defer
+          (let ((session (benedict-approvals-test--session
+                          'mutate root '(((:tool-call mutate nil))
+                                         ((:tool-call mutate nil))
+                                         ((:text "done"))))))
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request respond)
+               (setq old-request request old-respond respond)
+               (lambda () (cl-incf cancels))))
+            (benedict-session-submit session "first")
+            (benedict-test-drain)
+            (benedict-approvals-attach
+             session root nil
+             (lambda (request respond)
+               (setq new-request request new-respond respond) nil))
+            (benedict-test-drain)
+            (should (= cancels 1))
+            (benedict-session-submit session "second")
+            (benedict-test-drain)
+            (should new-request)
+            (funcall old-respond (benedict-approval-request-id old-request) 'allow-session)
+            (should (eq (benedict-session-state session) 'tool-wait))
+            (funcall new-respond (benedict-approval-request-id new-request) 'allow-once)
+            (benedict-test-drain)
+            (should (= runs 1))
+            (should (eq (benedict-session-state session) 'idle))))))))
+
+(ert-deftest benedict-approvals-cancellation-errors-and-stopping-replacement ()
+  "Cancellation failures and stopping observers cannot strand old approvals."
+  (benedict-test-with-clean-registries
+    (let ((runs 0))
+      (benedict-deftool mutate :parameters nil :sync t
+        :handler (lambda (_) (cl-incf runs) (benedict-tool-result :content "ran")))
+      (benedict-approvals-test--with-root root
+        (dolist (case '(detach-error detach-replace-error stopping))
+          (benedict-test-with-manual-defer
+            (let ((session (benedict-approvals-test--session 'mutate root))
+                  (cancels 0) request respond replacement)
+              (benedict-approvals-attach
+               session root nil
+               (lambda (shown answer)
+                 (setq request shown respond answer)
+                 (lambda ()
+                   (cl-incf cancels)
+                   (when (eq case 'detach-replace-error)
+                     (benedict-approvals-attach session root '((other . deny)))
+                     (setq replacement (benedict-session-get session :benedict-approvals)))
+                   (unless (eq case 'stopping) (error "cancel failed")))))
+              (when (eq case 'stopping)
+                (benedict-session-add-hook
+                 session 'benedict-state-change-functions
+                 (lambda (owner _old new)
+                   (when (eq new 'stopping)
+                     (benedict-approvals-attach owner root '((other . deny)))
+                     (setq replacement (benedict-session-get owner :benedict-approvals))))
+                 -100))
+              (benedict-session-submit session "go")
+              (benedict-test-drain)
+              (if (eq case 'stopping)
+                  (benedict-session-abort session)
+                (let ((condition (should-error (benedict-approvals-detach session))))
+                  (should (equal (error-message-string condition) "cancel failed"))))
+              (should (= cancels 1))
+              (should (eq (benedict-session-get session :benedict-approvals) replacement))
+              (funcall respond (benedict-approval-request-id request) 'allow-session)
+              (benedict-test-drain)
+              (should (= runs 0))
+              (should (eq (benedict-session-state session) 'idle)))))))))
+
 (provide 'benedict-approvals-test)
 ;;; benedict-approvals-test.el ends here

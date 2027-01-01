@@ -353,6 +353,11 @@ passes to its `done' continuation."
   "Return a failed tool result explaining CONTENT, with metadata META."
   (benedict-tool-result :content content :error-p t :meta meta))
 
+(defun benedict-tool--condition-result (condition)
+  "Return CONDITION as a failed tool result with its condition symbol."
+  (benedict-tool-result-error (error-message-string condition)
+                              (list :condition (car condition))))
+
 (defun benedict-tool-result-block (invocation result)
   "Return the `tool-result' content block answering INVOCATION with RESULT.
 The block's id matches INVOCATION's, which is what pairs a result with

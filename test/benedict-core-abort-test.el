@@ -381,6 +381,85 @@ the stream between them.")
         (should-not (benedict-session-run session))
         (should-not (benedict-provider-fake-requests script))))))
 
+(ert-deftest benedict-core-provider-start-cancels-only-incomplete-streams ()
+  "A locally failed stream is cancelled, but a delivered terminal is not."
+  (dolist (mode '(sync-failure async-failure sync-done sync-error))
+    (ert-info ((format "%s" mode))
+      (benedict-test-with-run
+        (let ((session (benedict-session-create
+                        :model (benedict-model-create :id "startup"
+                                                      :provider 'startup-test :api 'contract)))
+              (cancelled 0) callback)
+          (benedict-defprovider startup-test
+            :stream
+            (lambda (_model _request handler)
+              (setq callback handler)
+              (funcall handler '(:type :block-start :index 0 :block-type text))
+              (pcase mode
+                ('sync-failure
+                 (funcall handler '(:type :block-delta :index 0 :delta "x"))
+                 (funcall handler '(:type :done :reason stop)))
+                ('sync-done (funcall handler '(:type :done :reason stop)))
+                ('sync-error (funcall handler '(:type :error :reason error))))
+              (lambda () (cl-incf cancelled))))
+          (benedict-session-add-hook
+           session 'benedict-entry-update-functions
+           (lambda (_session _entry _index delta)
+             (when (equal delta "x") (error "update failure"))))
+          (benedict-session-submit session "go")
+          (benedict-test-step)
+          (when (eq mode 'async-failure)
+            (funcall callback '(:type :block-delta :index 0 :delta "x"))
+            (funcall callback '(:type :done :reason stop)))
+          (benedict-test-drain)
+          (should (= cancelled (if (memq mode '(sync-failure async-failure)) 1 0)))
+          (should (eq (benedict-session-state session) 'idle))
+          (when (memq mode '(sync-failure async-failure))
+            (should (equal (benedict-session-last-error session)
+                           '(error "update failure")))))))))
+
+(ert-deftest benedict-core-provider-start-cancel-error-preserves-replacement ()
+  "A stale cancellation error cannot contaminate a replacement run."
+  (dolist (timing '(before-cancel during-cancel completed-replacement))
+    (ert-info ((format "%s" timing))
+      (benedict-test-with-run
+        (let* ((model (benedict-model-create :id "startup" :provider 'startup-test
+                                             :api 'contract))
+               (script (benedict-provider-fake-script '(((:text "replacement")))))
+               (session (benedict-session-create :model model))
+               (cancelled 0)
+               (observer (lambda (_session _entry _index delta)
+                           (when (equal delta "x") (error "update failure"))))
+               (replace-run
+                (lambda ()
+                  (benedict-session-remove-hook session 'benedict-entry-update-functions observer)
+                  (setf (benedict-session-model session) (benedict-provider-fake-model script))
+                  (benedict-session-submit session "replacement"))))
+          (benedict-defprovider startup-test
+            :stream
+            (lambda (_model _request handler)
+              (funcall handler '(:type :block-start :index 0 :block-type text))
+              (funcall handler '(:type :block-delta :index 0 :delta "x"))
+              (when (memq timing '(before-cancel completed-replacement))
+                (funcall replace-run)
+                (when (eq timing 'completed-replacement) (benedict-test-drain)))
+              (lambda ()
+                (cl-incf cancelled)
+                (when (eq timing 'during-cancel) (funcall replace-run))
+                (error "stale cancellation failure"))))
+          (benedict-session-add-hook session 'benedict-entry-update-functions observer)
+          (benedict-session-submit session "go")
+          (benedict-test-step)
+          (should (= cancelled 1))
+          (should (eq (benedict-session-state session)
+                      (if (eq timing 'completed-replacement) 'idle 'provider-wait)))
+          (should-not (benedict-session-last-error session))
+          (should-not (benedict-session-stop-reason session))
+          (benedict-test-drain)
+          (should (eq (benedict-session-state session) 'idle))
+          (should-not (benedict-session-last-error session))
+          (should (= (length (benedict-provider-fake-requests script)) 1)))))))
+
 (provide 'benedict-core-abort-test)
 
 ;;; benedict-core-abort-test.el ends here

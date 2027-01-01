@@ -235,40 +235,28 @@ History beyond what these requests cover stays uncompacted."
 (defconst benedict-compact--overflow-retries 3
   "Times one compaction shrinks after the provider refuses a summary request.")
 
-(defun benedict-compact--split (path cut)
-  "Split PATH at or before CUT without splitting tool pairs."
-  (let ((calls (make-hash-table :test #'equal)) pairs (index 0) previous)
+(defun benedict-compact--groups (path cut)
+  "Group PATH before CUT, retaining unresolved or ambiguous calls in the suffix."
+  (let ((calls (make-hash-table :test #'equal)) (ends (make-hash-table))
+        groups group (index 0) (reach 0))
     (dolist (entry path)
-      (dolist (block (benedict-entry-tool-calls entry))
-        (puthash (plist-get block :id) index calls))
-      (dolist (block (benedict-entry-tool-results entry))
-        (let* ((id (plist-get block :id)) (start (gethash id calls)))
-          (when start (push (cons start index) pairs) (remhash id calls))))
+      (dolist (block (benedict-entry-content entry))
+        (let* ((id (plist-get block :id)) (call (gethash id calls)))
+          (pcase (benedict-block-type block)
+            ('tool-call
+             ;; Once an ID overlaps, neither call can safely enter the prefix.
+             (when call (setq cut (min cut (car call))))
+             (puthash id (list index (benedict-entry-id entry) (plist-get block :name)) calls))
+            ('tool-result
+             (let ((source (benedict-entry-meta-get entry :benedict-call-entry)))
+               (when (and call (eq (plist-get block :name) (nth 2 call))
+                          (or (null source) (equal source (nth 1 call))))
+                 (puthash (car call) (max index (gethash (car call) ends 0)) ends)
+                 (remhash id calls)))))))
       (cl-incf index))
-    (maphash (lambda (_id start) (push (cons start index) pairs)) calls)
-    (while (not (equal previous cut))
-      (setq previous cut)
-      (dolist (pair pairs)
-        (when (and (< (car pair) cut) (>= (cdr pair) cut))
-          (setq cut (car pair)))))
-    (list (seq-take path cut) (seq-drop path cut))))
-
-(defun benedict-compact--groups (path)
-  "Return PATH divided into consecutive groups that keep tool pairs together."
-  (let ((calls (make-hash-table :test #'equal)) (ends (make-hash-table)) (index 0)
-        groups group (reach 0))
-    (dolist (entry path)
-      (dolist (block (benedict-entry-tool-calls entry))
-        (puthash (plist-get block :id) index calls))
-      (dolist (block (benedict-entry-tool-results entry))
-        (let* ((id (plist-get block :id)) (start (gethash id calls)))
-          (when start
-            (puthash start (max index (gethash start ends 0)) ends)
-            (remhash id calls))))
-      (cl-incf index))
-    (maphash (lambda (_id start) (puthash start (1- index) ends)) calls)
+    (maphash (lambda (_id call) (setq cut (min cut (car call)))) calls)
     (setq index 0)
-    (dolist (entry path)
+    (dolist (entry (seq-take path cut))
       (push entry group)
       (setq reach (max reach (gethash index ends index)))
       (when (>= index reach)
@@ -462,7 +450,7 @@ and store errors may also signal.  Attach with `benedict-compact-attach' first."
                        (mapcar #'benedict-entry-id stored-path))
           (signal 'benedict-store-error (list "Unpublished compaction path" head)))
         (setq path stored-path)))
-    (setq groups (benedict-compact--groups (car (benedict-compact--split path high))))
+    (setq groups (benedict-compact--groups path high))
     (cl-loop for group in groups for index from 0 do
              (dolist (entry group)
                (when-let* ((text (benedict-compact--source entry)))

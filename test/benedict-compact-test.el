@@ -1157,5 +1157,88 @@ CHANGES collects (ACTIVE-P OBSERVED-P) for each state change, newest first."
         (should (equal (reverse seen) '((t t) (nil t))))
         (should (equal warnings (make-list (length failing-on) "Observer failed")))))))
 
+(ert-deftest benedict-compact-retains-ambiguous-and-unresolved-calls ()
+  "Only compact calls with unambiguous, matching results."
+  (dolist (case '((duplicate-result-b 1) (duplicate-result-b 3)
+                  (duplicate-result-a 1) (duplicate-result-a 3)
+                  (wrong-name 1) (wrong-source 1) (unresolved 1)
+                  (interleaved-unresolved 1) (overlapping-unresolved 1)
+                  (multi-call-unresolved 1) (resolved-reuse 1) (interleaved-reuse 1)))
+    (ert-info ((format "Compaction case %S" case))
+      (benedict-compact-test--with-session '(((:text "summary")))
+        (let* ((benedict-compact-preserve-entries (cadr case))
+               (kind (car case))
+               (safe (benedict-compact-test--append session 'user "safe prefix"))
+               (first (benedict-compact-test--append
+                       session 'assistant
+                       (append (list (benedict-block-tool-call "x" 'first-tool nil))
+                               (when (eq kind 'multi-call-unresolved)
+                                 (list (benedict-block-tool-call "y" 'other-tool nil)))))))
+          (pcase kind
+            ((or 'duplicate-result-b 'duplicate-result-a)
+             (let ((second (benedict-compact-test--append
+                            session 'assistant
+                            (list (benedict-block-tool-call "x" 'first-tool nil)))))
+               (benedict-compact-test--append
+                session 'tool-result
+                (list (benedict-block-tool-result "x" 'first-tool "done"))
+                (list :benedict-call-entry
+                      (benedict-entry-id (if (eq kind 'duplicate-result-a) first second))))))
+            ('wrong-name
+             (benedict-compact-test--append
+              session 'tool-result (list (benedict-block-tool-result "x" 'other-tool "done"))))
+            ('wrong-source
+             (benedict-compact-test--append
+              session 'tool-result (list (benedict-block-tool-result "x" 'first-tool "done"))
+              '(:benedict-call-entry "unrelated-entry")))
+            ((or 'interleaved-unresolved 'interleaved-reuse)
+             (benedict-compact-test--append
+              session 'assistant
+              (append (list (benedict-block-tool-result "x" 'first-tool "done")
+                            (benedict-block-tool-call "x" 'first-tool nil))
+                      (when (eq kind 'interleaved-reuse)
+                        (list (benedict-block-tool-result "x" 'first-tool "done"))))))
+            ('overlapping-unresolved
+             (benedict-compact-test--append
+              session 'assistant (list (benedict-block-tool-call "y" 'other-tool nil)))
+             (benedict-compact-test--append
+              session 'tool-result (list (benedict-block-tool-result "x" 'first-tool "done"))))
+            ('multi-call-unresolved
+             (benedict-compact-test--append
+              session 'tool-result (list (benedict-block-tool-result "x" 'first-tool "done"))))
+            ('resolved-reuse
+             (benedict-compact-test--append
+              session 'tool-result (list (benedict-block-tool-result "x" 'first-tool "done"))
+              (list :benedict-call-entry (benedict-entry-id first)))
+             (let ((second (benedict-compact-test--append
+                            session 'assistant
+                            (list (benedict-block-tool-call "x" 'second-tool nil)))))
+               (benedict-compact-test--append
+                session 'tool-result (list (benedict-block-tool-result "x" 'second-tool "done"))
+                (list :benedict-call-entry (benedict-entry-id second))))))
+          (benedict-compact-test--append session 'user "tail")
+          (let* ((path (benedict-session-path session))
+                 (expected (if (memq kind '(resolved-reuse interleaved-reuse))
+                               (butlast path) (list safe)))
+                 (status (benedict-compact-test--run session)))
+            (should (eq (car status) 'success))
+            (should (equal (mapcar #'benedict-entry-id expected)
+                           (benedict-compact-test--ids (cadr status) :replaced-ids)))
+            (should (equal (mapcar #'benedict-entry-id (nthcdr (length expected) path))
+                           (benedict-compact-test--ids (cadr status) :suffix-ids)))
+            (unless (memq kind '(resolved-reuse interleaved-reuse))
+              (should-not (string-search "first-tool" (car (benedict-compact-test--inputs script)))))))))))
+
+(ert-deftest benedict-compact-refuses-when-first-call-is-unresolved ()
+  "Without a safe prefix, do not send a summary request or publish a branch."
+  (benedict-compact-test--with-session '(((:text "summary")))
+    (benedict-compact-test--append
+     session 'assistant (list (benedict-block-tool-call "x" 'first-tool nil)))
+    (benedict-compact-test--append session 'user "tail")
+    (let ((head (benedict-session-head session)))
+      (should-error (benedict-compact-start session #'ignore) :type 'benedict-compact-error)
+      (should-not (benedict-provider-fake-requests script))
+      (should (equal head (benedict-session-head session))))))
+
 (provide 'benedict-compact-test)
 ;;; benedict-compact-test.el ends here

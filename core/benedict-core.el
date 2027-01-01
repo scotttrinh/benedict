@@ -554,6 +554,13 @@ keys remain untouched; this is the kernel boundary before provider dispatch."
       (signal 'benedict-session-error (list "Request has invalid tools" tools))))
   request)
 
+(defun benedict-core--normalize-request (request)
+  "Return a validated copy of REQUEST with normalized tools."
+  (setq request (copy-sequence request))
+  (plist-put request :tools
+             (benedict-core--normalize-tools (plist-get request :tools)))
+  (benedict-core--validate-request request))
+
 (defun benedict-core--build-request (session)
   "Return the final canonical request plist for SESSION's next turn.
 
@@ -568,16 +575,27 @@ used for transport and tool resolution, after final type validation."
                          :model model
                          :session session)
                    model session)))
-    (setq request (copy-sequence request))
-    (plist-put request :tools
-               (benedict-core--normalize-tools (plist-get request :tools)))
-    (benedict-core--validate-request request)))
+    (benedict-core--normalize-request request)))
 
 (defun benedict-core--request-owned-p (session run generation)
   "Return non-nil while RUN/GENERATION may dispatch work for SESSION."
   (and (eq run (benedict-session-run session))
        (= generation (benedict-run-generation run))
        (not (eq (benedict-session-state session) 'stopping))))
+
+(defun benedict-core--stream-current-p (session run generation)
+  "Return non-nil while RUN's stream under GENERATION is current for SESSION."
+  (and (eq run (benedict-session-run session))
+       (= generation (benedict-run-generation run))
+       (benedict-run-stream-active-p run)))
+
+(defun benedict-core--claim-preparation (session run generation)
+  "Consume RUN's pending preparation if GENERATION still owns SESSION."
+  (when (and (benedict-core--request-owned-p session run generation)
+             (benedict-run-preparation-active run))
+    (setf (benedict-run-preparation-active run) nil
+          (benedict-run-preparation-cancel run) nil)
+    t))
 
 (defun benedict-core--request (session)
   "Open a provider stream for SESSION's next turn.  Return the state.
@@ -600,13 +618,39 @@ Does nothing when a stream is already open, so re-entering the reducer in
           (benedict-core--open-stream session run generation)))))
   (benedict-session-state session))
 
-(defun benedict-core--cancel-invalid-request (session cancel)
-  "Call CANCEL for a request invalidated on SESSION before dispatch returned."
+(defun benedict-core--cancel-invalid-request (session run cancel)
+  "Call CANCEL for SESSION's RUN when its request was invalidated during dispatch."
   (condition-case error
       (funcall cancel)
     (error
-     (benedict-core--record-error session error)
-     (setf (benedict-session-stop-reason session) 'error))))
+     (when (eq run (benedict-session-run session))
+       (benedict-core--record-error session error)
+       (setf (benedict-session-stop-reason session) 'error)))))
+
+(defun benedict-core--request-failed (session generation condition)
+  "Record CONDITION and deliver its error event to SESSION under GENERATION."
+  (benedict-core--record-error session condition)
+  (benedict-core--receive
+   session generation
+   (list :type :error :reason 'error
+         :message (error-message-string condition))))
+
+(defun benedict-core--dispatch-prepared-safely (session run generation request)
+  "Dispatch REQUEST for SESSION's RUN under GENERATION, handling failures."
+  (let (completed)
+    (unwind-protect
+        (prog1
+            (condition-case error
+                (benedict-core--dispatch-prepared-request
+                 session run generation request)
+              (error
+               (when (benedict-core--request-owned-p session run generation)
+                 (benedict-core--request-failed session generation error))))
+          (setq completed t))
+      (when (and (not completed)
+                 (benedict-core--request-owned-p session run generation))
+        (benedict-core--fail-run
+         session '(benedict-session-error "Request dispatch exited nonlocally"))))))
 
 (defun benedict-core--open-stream (session run generation)
   "Build and send SESSION's next request for RUN under GENERATION.  Return nil.
@@ -629,65 +673,27 @@ keeps one error path rather than two."
                  (benedict-hook-prepare
                   session request
                   (lambda (prepared)
-                    (when (and (benedict-core--request-owned-p
-                                session run generation)
-                               (benedict-run-preparation-active run))
-                      (setf (benedict-run-preparation-active run) nil
-                            (benedict-run-preparation-cancel run) nil)
-                      (let (completed)
-                        (unwind-protect
-                            (prog1
-                                (condition-case prepare-error
-                                    (benedict-core--dispatch-prepared-request
-                                     session run generation prepared)
-                                  (error
-                                   (when (benedict-core--request-owned-p session run generation)
-                                     (benedict-core--record-error session prepare-error)
-                                     (benedict-core--receive
-                                      session generation
-                                      (list :type :error :reason 'error
-                                            :message (error-message-string prepare-error))))))
-                              (setq completed t))
-                          (when (and (not completed)
-                                     (benedict-core--request-owned-p session run generation))
-                            (benedict-core--fail-run
-                             session '(benedict-session-error
-                                       "Request dispatch exited nonlocally")))))))
+                    (when (benedict-core--claim-preparation session run generation)
+                      (benedict-core--dispatch-prepared-safely
+                       session run generation prepared)))
                   (lambda (condition)
-                    (when (and (benedict-core--request-owned-p
-                                session run generation)
-                               (benedict-run-preparation-active run))
-                      (setf (benedict-run-preparation-active run) nil
-                            (benedict-run-preparation-cancel run) nil)
-                      (benedict-core--record-error session condition)
-                      (benedict-core--receive
-                       session generation
-                       (list :type :error :reason 'error
-                             :message (error-message-string condition)))))
+                    (when (benedict-core--claim-preparation session run generation)
+                      (benedict-core--request-failed session generation condition)))
                   (lambda ()
                     (benedict-core--request-owned-p session run generation)))))
-            (when (and (benedict-run-preparation-active run)
-                       (benedict-core--request-owned-p session run generation))
-              (setf (benedict-run-preparation-cancel run) cancel))
-            (unless (and (benedict-run-preparation-active run)
-                         (benedict-core--request-owned-p session run generation))
+            (if (and (benedict-run-preparation-active run)
+                     (benedict-core--request-owned-p session run generation))
+                (setf (benedict-run-preparation-cancel run) cancel)
               (when (functionp cancel)
-                (benedict-core--cancel-invalid-request session cancel))))))
+                (benedict-core--cancel-invalid-request session run cancel))))))
     (error
      (when (benedict-core--request-owned-p session run generation)
-       (benedict-core--record-error session error)
-       (benedict-core--receive
-        session generation
-        (list :type :error :reason 'error
-              :message (error-message-string error))))))
+       (benedict-core--request-failed session generation error))))
   nil)
 
 (defun benedict-core--dispatch-prepared-request (session run generation request)
   "Validate and dispatch SESSION's prepared REQUEST owned by RUN and GENERATION."
-  (setq request (copy-sequence request))
-  (plist-put request :tools
-             (benedict-core--normalize-tools (plist-get request :tools)))
-  (benedict-core--validate-request request)
+  (setq request (benedict-core--normalize-request request))
   (when (benedict-core--request-owned-p session run generation)
     (benedict-hook-run session 'benedict-request-execution-guard-functions request))
   (let* ((model (plist-get request :model))
@@ -702,17 +708,20 @@ keeps one error path rather than two."
             (benedict-run-offered-tools run) tools)
       (benedict-core--tag-response (benedict-run-streaming-entry run)
                                    (plist-get request :response-meta))
-      (let ((cancel
-             (benedict-provider-stream
-              model request
-              (lambda (event)
-                (benedict-core--receive session generation event)))))
+      (let* ((terminal nil)
+             (cancel
+              (benedict-provider-stream
+               model request
+               (lambda (event)
+                 (when (and (benedict-core--stream-current-p session run generation)
+                            (memq (plist-get event :type) '(:done :error)))
+                   (setq terminal t))
+                 (benedict-core--receive session generation event)))))
         (if (and (benedict-core--request-owned-p session run generation)
                  (benedict-run-stream-active-p run))
             (setf (benedict-run-stream-cancel run) cancel)
-          (when (and (benedict-run-stream-active-p run)
-                     (functionp cancel))
-            (benedict-core--cancel-invalid-request session cancel))))))
+          (when (and (not terminal) (functionp cancel))
+            (benedict-core--cancel-invalid-request session run cancel))))))
   nil)
 
 (defconst benedict-core--owned-meta
@@ -736,8 +745,7 @@ Provider callbacks are an asynchronous boundary, so failures from lifecycle or
 persistence observers enter the same bounded cleanup path as reducer errors.
 Events after a stream's terminal event are ignored."
   (when-let* ((run (benedict-session-run session)))
-    (when (and (= generation (benedict-run-generation run))
-               (benedict-run-stream-active-p run))
+    (when (benedict-core--stream-current-p session run generation)
       (condition-case error
           (benedict-core--handle-event session event)
         (error (benedict-core--fail-run session error)))))
@@ -960,20 +968,13 @@ signalled."
   (let ((run (benedict-session-run session)))
     (when (and run (benedict-run-turn-started run)
                (not (benedict-run-turn-ended run)))
-      (if safely
-          (progn
-            (setf (benedict-run-turn-ended run) t)
-            (benedict-core--safe-hook-run
-             session 'benedict-turn-end-functions
-             (benedict-run-assistant-entry run)
-             (reverse (benedict-run-results run))))
-        (let (condition)
-          (setf (benedict-run-turn-ended run) t)
-          (setq condition
-                (benedict-core--safe-hook-run
-                 session 'benedict-turn-end-functions
-                 (benedict-run-assistant-entry run)
-                 (reverse (benedict-run-results run))))
+      (setf (benedict-run-turn-ended run) t)
+      (let ((condition (benedict-core--safe-hook-run
+                        session 'benedict-turn-end-functions
+                        (benedict-run-assistant-entry run)
+                        (reverse (benedict-run-results run)))))
+        (if safely
+            condition
           (when condition
             (signal (car condition) (cdr condition))))))))
 

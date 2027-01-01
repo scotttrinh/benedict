@@ -58,7 +58,10 @@ a state machine test that depends on timing is not testing the state machine.
 
 Wrap anything that registers a tool, a provider, or a global hook in
 `benedict-test-with-clean-registries`. Those registries are global, so a test
-that leaves one dirty changes what the next test means.
+that leaves one dirty changes what the next test means. `benedict-test-with-run`
+combines this isolation with manual deferral. `benedict-test-with-stored-session`
+also creates and closes a stored session; drain it before leaving the fixture.
+`benedict-test-with-chat` manages attachment and buffer cleanup, not registries.
 
 ## Coding style
 

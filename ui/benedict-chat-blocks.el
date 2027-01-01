@@ -291,11 +291,15 @@ single-plist results from saved sessions."
       (set-buffer-modified-p nil))
     (pop-to-buffer buffer)))
 
+(defun benedict-chat--local-path-p (path operation)
+  "Return non-nil when PATH is local and has no handler for OPERATION."
+  (and (not (file-remote-p path))
+       (not (find-file-name-handler path operation))))
+
 (defun benedict-chat--open-result-file (path line)
   "Visit the local result PATH and its positive LINE, when available."
   (unless (and (stringp path) (file-name-absolute-p path)
-               (not (file-remote-p path))
-               (not (find-file-name-handler path 'insert-file-contents))
+               (benedict-chat--local-path-p path 'insert-file-contents)
                (file-regular-p path))
     (user-error "Result file is unavailable or not local"))
   (find-file path)
@@ -308,9 +312,8 @@ single-plist results from saved sessions."
   "Return PATH relative to ROOT when both resolve inside the local project."
   (if (and (stringp path) (stringp root)
            (file-name-absolute-p path) (file-name-absolute-p root)
-           (not (file-remote-p path)) (not (file-remote-p root))
-           (not (find-file-name-handler path 'file-truename))
-           (not (find-file-name-handler root 'file-truename)))
+           (benedict-chat--local-path-p path 'file-truename)
+           (benedict-chat--local-path-p root 'file-truename))
       (condition-case nil
           (let* ((file-name-handler-alist nil)
                  (base (file-name-as-directory (file-truename root)))
@@ -332,7 +335,7 @@ Supports both the compact grouped `:files' format and the legacy flat
                                               path
                                               (plist-get match :line)
                                               (or (plist-get match :column) 0)
-                                              (or (plist-get match :text) "")
+                                              (plist-get match :text)
                                               (if (plist-get match :text-truncated) " [truncated]" "")))
                                     (plist-get entry :matches)))
            (mapcar (lambda (match)
@@ -340,7 +343,7 @@ Supports both the compact grouped `:files' format and the legacy flat
                              (plist-get match :path)
                              (plist-get match :line)
                              (or (plist-get match :column) 0)
-                             (or (plist-get match :text) "")
+                             (plist-get match :text)
                              (if (plist-get match :text-truncated) " [truncated]" "")))
                    (plist-get result :matches)))))
     (concat
@@ -475,16 +478,16 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
                                         (plist-get process :stderr-truncated))
                                     " (tail truncated)" "")))
               "result"))
-           ((and data (eq name 'read-file) (stringp path))
+           ((and data (eq name 'read-file))
             (format "%s lines %s–%s%s" display-path (plist-get data :start-line)
                     (plist-get data :end-line) (if (plist-get data :truncated) " (truncated)" "")))
-           ((and data (memq name '(write-file edit-file)) (stringp path))
+           ((and data (memq name '(write-file edit-file)))
             (format "%s — %s" display-path (if (plist-get data :changed) "changed" "unchanged")))
            ((and data (eq name 'search))
-            (format "%s matches%s — %s in %s" (or (plist-get data :count) 0)
+            (format "%s matches%s — %s in %s" (plist-get data :count)
                     (if (plist-get data :truncated) " (truncated)" "")
-                    (benedict-chat-one-line (or (plist-get data :pattern) "") 60)
-                    (or display-path "")))
+                    (benedict-chat-one-line (plist-get data :pattern) 60)
+                    display-path))
            ((and file-tool (string-prefix-p "(:" text)) "unrecognized result")
            (t (benedict-chat-one-line text benedict-chat-tool-result-summary-width))))
          (body
@@ -498,10 +501,8 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
                             (ansi-color-filter-apply (or (plist-get process :stdout) ""))
                             (if (plist-get process :stderr-truncated) " (tail truncated)" "")
                             (ansi-color-filter-apply (or (plist-get process :stderr) ""))))
-           ((and data (eq name 'read-file) (stringp (plist-get data :content)))
-            (plist-get data :content))
-           ((and data (memq name '(write-file edit-file)) (stringp (plist-get data :diff)))
-            (plist-get data :diff))
+           ((and data (eq name 'read-file)) (plist-get data :content))
+           ((and data (memq name '(write-file edit-file))) (plist-get data :diff))
            ((and data (eq name 'search))
             (benedict-chat--search-snapshot data))
            ((and (or file-tool process-tool) (not error-p) (string-prefix-p "(:" text))
@@ -513,7 +514,7 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
      :initially-expanded nil
      (vui-text body :face (and failed 'benedict-chat-error))
      (when (and (or data instruction-change)
-                (memq name '(read-file write-file edit-file)) (stringp path))
+                (memq name '(read-file write-file edit-file)))
        (vui-fragment (vui-newline)
                      (vui-button "Open file"
                        :on-click (lambda () (benedict-chat--open-result-file
@@ -528,7 +529,7 @@ invocation.  INSPECT-ARTIFACT displays an owned retained output by id."
                                       (benedict-chat--result-display-path instruction-path root))
                     :on-click (lambda () (benedict-chat--open-result-file instruction-path nil)))))
                (plist-get instruction-change :instruction-paths))))
-     (when (and data (memq name '(write-file edit-file)) (stringp (plist-get data :diff)))
+     (when (and data (memq name '(write-file edit-file)))
        (vui-fragment (vui-newline)
                      (vui-button "View diff"
                        :on-click (lambda () (benedict-chat--snapshot

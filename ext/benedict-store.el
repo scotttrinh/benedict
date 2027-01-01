@@ -116,6 +116,12 @@ Signal `benedict-entry-error' when FORM does not describe a valid entry."
   (when (or (file-remote-p path) (find-file-name-handler path 'file-exists-p))
     (signal 'benedict-store-error (list "Store requires local files" path))))
 
+(defun benedict-store--private-p (path)
+  "Return non-nil if PATH is owned by the current user and private."
+  (let ((attributes (file-attributes path 'integer)))
+    (and (= (file-attribute-user-id attributes) (user-uid))
+         (zerop (logand (file-modes path) #o077)))))
+
 (defun benedict-store--private-directory (directory &optional create)
   "Return canonical DIRECTORY after checking it is local and private.
 When CREATE is non-nil, create a missing directory with private modes."
@@ -127,10 +133,8 @@ When CREATE is non-nil, create a missing directory with private modes."
       (signal 'benedict-store-error (list "Not a store directory" directory)))
     (setq directory (directory-file-name (file-truename directory)))
     (benedict-store--local-path directory)
-    (let ((attributes (file-attributes directory 'integer)))
-      (unless (and (= (file-attribute-user-id attributes) (user-uid))
-                   (zerop (logand (file-modes directory) #o077)))
-        (signal 'benedict-store-error (list "Store directory is not private" directory))))
+    (unless (benedict-store--private-p directory)
+      (signal 'benedict-store-error (list "Store directory is not private" directory)))
     directory))
 
 (defun benedict-store--page-file (directory page)
@@ -157,10 +161,8 @@ Signal `benedict-store-error' on malformed, nonlocal, or unsafe input."
   (benedict-store--local-path file)
   (unless (and (not (file-symlink-p file)) (file-regular-p file))
     (signal 'benedict-store-error (list "Record is not a regular file" file)))
-  (let ((attributes (file-attributes file 'integer)))
-    (unless (and (= (file-attribute-user-id attributes) (user-uid))
-                 (zerop (logand (file-modes file) #o077)))
-      (signal 'benedict-store-error (list "Record is not private" file))))
+  (unless (benedict-store--private-p file)
+    (signal 'benedict-store-error (list "Record is not private" file)))
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file)
@@ -302,10 +304,8 @@ Signal `benedict-store-page-collision' if a header already exists, or
       (benedict-store--local-path file)
       (unless (and (not (file-symlink-p file)) (file-regular-p file))
         (signal 'benedict-store-error (list "Page file is not a regular file" file)))
-      (let ((attributes (file-attributes file 'integer)))
-        (unless (and (= (file-attribute-user-id attributes) (user-uid))
-                     (zerop (logand (file-modes file) #o077)))
-          (signal 'benedict-store-error (list "Page file is not private" file))))
+      (unless (benedict-store--private-p file)
+        (signal 'benedict-store-error (list "Page file is not private" file)))
       (write-region framed-bytes nil file t 'no-message)
       (list page ordinal (secure-hash 'sha256 payload-bytes)))))
 
@@ -1189,6 +1189,9 @@ session-local persistence hooks and continue writing after this call."
 (defvar benedict-store--live (make-hash-table :test #'equal)
   "Live sessions indexed by canonical directory and conversation ID.")
 
+(defvar benedict-store--retired-functions nil
+  "Private observers called with a session after its live registration is removed.")
+
 (defun benedict-store--session-key (directory id &optional create)
   "Return the canonical key for ID in DIRECTORY, optionally creating DIRECTORY."
   (benedict-store--check-session-id id)
@@ -1417,7 +1420,13 @@ registration; propagate cleanup conditions."
           (unless (eq (benedict-store-state store) 'active)
             (benedict-store-detach session)
             (when (eq session (gethash key benedict-store--live))
-              (remhash key benedict-store--live)))))))
+              (remhash key benedict-store--live)
+              (dolist (function (copy-sequence benedict-store--retired-functions))
+                (condition-case err
+                    (funcall function session)
+                  ((error quit)
+                   (message "Store retirement observer failed: %s"
+                            (error-message-string err)))))))))))
   session)
 
 (provide 'benedict-store)

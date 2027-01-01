@@ -101,9 +101,6 @@ explicitly.  Each value is itself a hash of block index to the
 (defvar-local benedict-chat--approval-prompts nil
   "Hash table of active approval prompt descriptors by request id.")
 
-(defvar-local benedict-chat--header-closed nil
-  "Non-nil when the header line was last drawn for a closed session.")
-
 (defcustom benedict-chat-show-internal-notes nil
   "Non-nil to show internal bookkeeping notes in chat buffers by default.
 `benedict-chat-toggle-internal-notes' overrides this setting in the current
@@ -413,11 +410,9 @@ Derived by pairing on the call id rather than read off the block: a
   "Visit instruction PATH only if it is still a safe file in SESSION's root."
   (let* ((root (benedict-session-get session :benedict-project-root))
          (relative (and (stringp root) (file-name-absolute-p root)
-                        (not (file-remote-p root))
-                        (not (find-file-name-handler root 'file-truename))
+                        (benedict-chat--local-path-p root 'file-truename)
                         (stringp path) (file-name-absolute-p path)
-                        (not (file-remote-p path))
-                        (not (find-file-name-handler path 'file-truename))
+                        (benedict-chat--local-path-p path 'file-truename)
                         (condition-case nil
                             (let ((file-name-handler-alist nil))
                               (file-relative-name (file-truename path)
@@ -692,7 +687,6 @@ Intended for `benedict-tool-end-functions', whose calling convention is
 
 (defun benedict-chat--refresh-header (session)
   "Recompute the header line for SESSION in the current buffer."
-  (setq benedict-chat--header-closed (and (benedict-store-session-closed-p session) t))
   (setq header-line-format
         (benedict-chat-header-line
          session
@@ -701,17 +695,11 @@ Intended for `benedict-tool-end-functions', whose calling convention is
          :internal-notes benedict-chat-show-internal-notes))
   (force-mode-line-update))
 
-(defun benedict-chat--notice-closed-sessions ()
-  "Redraw the header of every chat whose session was closed since it was drawn."
-  ;; The store announces no closure, and any command may close a session.
-  (maphash (lambda (session buffer)
-             (when (and (buffer-live-p buffer)
-                        (not (eq (and (benedict-store-session-closed-p session) t)
-                                 (buffer-local-value 'benedict-chat--header-closed buffer)))
-                        (eq session (buffer-local-value 'benedict-chat--session buffer)))
-               (with-current-buffer buffer
-                 (ignore-errors (benedict-chat--refresh-header session)))))
-           benedict-chat--buffers))
+(defun benedict-chat--on-store-retired (session)
+  "Redraw SESSION's header after its store registration is retired."
+  (benedict-chat--in-buffer session
+    (when (eq session benedict-chat--session)
+      (benedict-chat--refresh-header session))))
 
 ;;;; Installation
 
@@ -735,7 +723,7 @@ no attached buffer."
   (add-hook 'benedict-queue-change-functions #'benedict-chat-on-queue-change)
   (add-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (add-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
-  (add-hook 'post-command-hook #'benedict-chat--notice-closed-sessions)
+  (add-hook 'benedict-store--retired-functions #'benedict-chat--on-store-retired)
   t)
 
 (defun benedict-chat-uninstall ()
@@ -751,7 +739,7 @@ Does not detach any session or kill any buffer."
   (remove-hook 'benedict-queue-change-functions #'benedict-chat-on-queue-change)
   (remove-hook 'benedict-tool-start-functions #'benedict-chat-on-tool-start)
   (remove-hook 'benedict-tool-end-functions #'benedict-chat-on-tool-end)
-  (remove-hook 'post-command-hook #'benedict-chat--notice-closed-sessions)
+  (remove-hook 'benedict-store--retired-functions #'benedict-chat--on-store-retired)
   t)
 
 ;;;; Commands
@@ -778,8 +766,7 @@ Does not detach any session or kill any buffer."
   "Return the safe canonical file for PATH under ROOT, or nil.
 Do not invoke file-name handlers while resolving symlinks."
   (when (and (stringp root) (file-name-absolute-p root)
-             (not (file-remote-p root))
-             (not (find-file-name-handler root 'file-exists-p))
+             (benedict-chat--local-path-p root 'file-exists-p)
              (stringp path) (not (file-remote-p path))
              (not (file-name-absolute-p path))
              (not (string-prefix-p "~" path))
@@ -793,8 +780,7 @@ Do not invoke file-name handlers while resolving symlinks."
                  (when (and (file-in-directory-p file base)
                             (file-regular-p file))
                    file))))
-          (when (and target (not (file-remote-p target))
-                     (not (find-file-name-handler target 'insert-file-contents)))
+          (when (and target (benedict-chat--local-path-p target 'insert-file-contents))
             target))
       (file-error nil))))
 

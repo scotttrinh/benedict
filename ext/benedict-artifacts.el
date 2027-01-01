@@ -201,8 +201,7 @@ Signal `benedict-artifacts-missing' for an absent artifact,
                 :length (benedict-tool-arg invocation :length))))
           (benedict-tool-result :content (prin1-to-string value) :meta value))
       (error
-       (benedict-tool-result-error (error-message-string error)
-                                   (list :condition (car error)))))))
+       (benedict-tool--condition-result error)))))
 
 (provide 'benedict-artifacts)
 ;;; benedict-artifacts.el ends here

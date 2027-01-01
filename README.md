@@ -7,7 +7,12 @@ kernel is independently installable; the distro assembles the coding workflow.
 ## Install the candidate
 
 These instructions build the current checkout's `0.1.0` artifacts; they do not
-assume a published package archive. The chat UI and distro declare Emacs 31.1
+assume a published package archive. **Build and update all installed Benedict
+packages from the same revision.** The candidate version is shared across
+commits, so `package.el` cannot detect a stale kernel or store. Remove older
+candidate builds before reinstalling, and restart Emacs after updating.
+
+The chat UI and distro declare Emacs 31.1
 or newer and require `vui` 1.3.0. The kernel and other headless artifacts declare
 Emacs 29.1 or newer. The offline Nix suite exercises Emacs 31.1, **not** the
 29.1 floor; that floor remains unverified and must be qualified before release.

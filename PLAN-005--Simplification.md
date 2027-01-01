@@ -5,11 +5,19 @@ surface stable except for raw queue slots, dormant OAuth/interaction APIs and
 transport retry. No compatibility shims for those. Persisted conversations,
 unknown credential records and the API-key path must keep working.
 
-**Checkpoint:** Phases 1–3 implemented. Phase 4 started with Responses fixture
-replays, tool ID pairing and Gateway catalog/fallback tests. The adapter now
-shares text/reasoning delta handling. The isolated-home suite passed 1,191/1,191
-in 95.4 s; lint and whitespace checks passed. Next: shared test setup and
-redundant scenarios, then the remaining implementation work in phase 5.
+**Results:** The first three phases and provider fixture pass left 1,191 tests.
+Phase 4 reduced that to 1,026. Instrumenting both suites against the same
+implementation (`18a5f2e`) observed the same 915 production functions in the
+parent Emacs process. This measures reach, not assertion or branch equivalence.
+Batch packaging built 23 tarballs instead of 202, still installing in fresh
+roots. Phase 5 added seven regressions (1,033 tests total). Keep distinct
+cancellation, recovery and reentrancy cases rather than targeting a lower number.
+
+Review also exposed behavior worth protecting: attached sessions keep their
+user skill roots, API-key constructors retain `:kind`, startup failures cancel
+returned work, stale approvals cannot authorize replacement runs, and compaction
+keeps overlapping call IDs in the suffix. The default prompt reads the current
+user rules; an explicit prompt still replaces the default.
 
 ## 1. Retire historical scaffolding
 
