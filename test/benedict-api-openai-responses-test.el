@@ -359,6 +359,45 @@ reasoning continuity across turns when `store' is false (SPEC-001 7.4)."
     (should (equal (plist-get output :call_id) "call_test123"))
     (should (equal (plist-get output :output) "3"))))
 
+(ert-deftest benedict-api-openai-responses-build-serializes-non-ascii-tool-call-arguments ()
+  "Tool-call arguments containing non-ASCII characters round-trip through JSON.
+`json-serialize' returns a unibyte UTF-8 string, which the outer
+`json-serialize' rejects with `json-value-p' unless decoded back to multibyte."
+  (let* ((model (benedict-api-openai-responses-test--model))
+         (pattern "a|✓|✗|⋯")
+         (assistant (benedict-entry-create
+                     :role 'assistant
+                     :content (list (benedict-block-tool-call
+                                     "call_unicode"
+                                     'search
+                                     (list :pattern pattern)
+                                     :signature "fc_unicode"))
+                     :meta (list :provider 'vercel-ai-gateway
+                                 :api 'openai-responses
+                                 :model "deepseek/deepseek-v4-flash-0731")))
+         (result (benedict-entry-create
+                  :role 'tool-result
+                  :content (list (benedict-block-tool-result
+                                  "call_unicode"
+                                  'search
+                                  "ok"))))
+         (body (benedict-api-openai-responses--build
+                (list :entries (list assistant result)
+                      :tools nil)
+                model))
+         (json (json-parse-string body
+                                  :object-type 'plist
+                                  :null-object nil :false-object nil))
+         (input (append (plist-get json :input) nil))
+         (call (seq-find (lambda (item)
+                           (equal (plist-get item :type) "function_call"))
+                         input))
+         (args (json-parse-string (plist-get call :arguments)
+                                  :object-type 'plist
+                                  :null-object nil :false-object nil)))
+    (should call)
+    (should (equal (plist-get args :pattern) pattern))))
+
 (ert-deftest benedict-api-openai-responses-build-synthesizes-fc-id-for-foreign-call ()
   "A tool call with no signature (foreign, stripped by lowering) gets a
 synthetic `fc_'-prefixed id derived from a hash of the call id."

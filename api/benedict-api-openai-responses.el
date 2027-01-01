@@ -191,8 +191,10 @@ from a hash of the call id.  See SPEC-001 7.8.5."
              :id item-id
              :call_id call-id
              :name (symbol-name (plist-get block :name))
-             :arguments (json-serialize
-                         (or (plist-get block :arguments) '())))))
+             :arguments (decode-coding-string
+                         (json-serialize
+                          (or (plist-get block :arguments) '()))
+                         'utf-8))))
     (_ nil)))
 
 (defun benedict-api-openai-responses--result-item (block)
