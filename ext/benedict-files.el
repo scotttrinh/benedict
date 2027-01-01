@@ -50,13 +50,24 @@
   "Internal test seam called after a write and before visitor refresh.")
 
 (defun benedict-files--path (path)
-  "Canonicalize absolute PATH once, or signal benedict-files-error.
-Existing aliases and missing targets through their nearest existing ancestor,
-including dangling final symlinks, are resolved by `file-truename'."
-  (unless (and (stringp path) (file-name-absolute-p path))
-    (signal 'benedict-files-error (list "Path must be absolute" path)))
-  (condition-case error (file-truename (expand-file-name path))
-    (file-error (signal 'benedict-files-error (list (error-message-string error) path)))))
+  "Canonicalize PATH once, or signal `benedict-files-error'.
+Relative PATHs are resolved from the current session's `:benedict-project-root'
+when available; otherwise PATH must be absolute.  Existing aliases and missing
+targets through their nearest existing ancestor, including dangling final
+symlinks, are resolved by `file-truename'."
+  (unless (stringp path)
+    (signal 'benedict-files-error (list "Path must be a string" path)))
+  (let* ((root (and benedict-current-session
+                    (benedict-session-get benedict-current-session
+                                          :benedict-project-root)))
+         (resolved (cond
+                    ((file-name-absolute-p path) path)
+                    ((and (stringp root) (file-name-absolute-p root))
+                     (expand-file-name path root))
+                    (t (signal 'benedict-files-error
+                               (list "Path must be absolute" path))))))
+    (condition-case error (file-truename (expand-file-name resolved))
+      (file-error (signal 'benedict-files-error (list (error-message-string error) path))))))
 
 (defun benedict-files--identity (bytes)
   "Return a SHA-256 identity for exact unibyte BYTES."
@@ -534,7 +545,7 @@ Return the files and a cutoff flag, stopping when a further file is observed."
                                  (if (>= (length files) limit)
                                      (progn (setq cut t) (delete-process proc))
                                    (push file files)))))))
-            (while (process-live-p process) (accept-process-output process))
+            (while (process-live-p process) (accept-process-output process 0.05))
             (unless (or cut (memq (process-exit-status process) '(0 1)))
               (signal 'benedict-files-error
                       (list "Ripgrep file enumeration failed"
@@ -790,19 +801,19 @@ Pass optional FORMATTER through to `benedict-files--tool-result'."
                                        (list :condition (car error))))))
 
 (benedict-deftool read-file :label "Read file"
-  :description "Read an absolute path/range. Returns source-text and exact disk-byte identities, unsaved-buffer status, and truncation."
+  :description "Read a file or line range (absolute or relative to the project root). Returns source-text and exact disk-byte identities, unsaved-buffer status, and truncation."
   :parameters '((path :type string :required t) (start_line :type integer) (end_line :type integer) (max_characters :type integer))
   :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-read (benedict-tool-arg i :path) :start-line (benedict-tool-arg i :start_line) :end-line (benedict-tool-arg i :end_line) :max-characters (or (benedict-tool-arg i :max_characters) benedict-files-max-read-characters))))))
 (benedict-deftool write-file :label "Write file"
-  :description "Replace a file preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers. If the identity is stale, read the file again and reconsider the change before retrying."
+  :description "Replace a file (absolute or project-root-relative path) preserving coding/EOL. Requires disk_identity or missing; refuses unsaved buffers. If the identity is stale, read the file again and reconsider the change before retrying."
   :parameters '((path :type string :required t) (content :type string :required t) (expected_identity :type string :required t))
   :sync t :handler (lambda (i) (benedict-files--mutation-result (benedict-tool-arg i :path) (lambda (path) (benedict-files-write path (benedict-tool-arg i :content) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool edit-file :label "Edit file"
-  :description "Replace one unique literal anchor preserving coding/EOL. Requires disk_identity and returns changed paths and localized diff. If the identity is stale, read the file again and reconsider the edit before retrying."
+  :description "Replace one unique literal anchor (absolute or project-root-relative path) preserving coding/EOL. Requires disk_identity and returns changed paths and localized diff. If the identity is stale, read the file again and reconsider the edit before retrying."
   :parameters '((path :type string :required t) (old_text :type string :required t) (new_text :type string :required t) (expected_identity :type string :required t))
   :sync t :handler (lambda (i) (benedict-files--mutation-result (benedict-tool-arg i :path) (lambda (path) (benedict-files-edit path (benedict-tool-arg i :old_text) (benedict-tool-arg i :new_text) (benedict-tool-arg i :expected_identity))))))
 (benedict-deftool search :label "Search files"
-  :description "Fully bounded search with ripgrep regexp syntax, or Emacs regexp syntax when ripgrep is unavailable. Path is optional and defaults to the project root. Emits matches grouped by file, reports truncation, and includes unsaved-buffer matches; new unsaved files are omitted when ignore status cannot be verified."
+  :description "Search files with ripgrep regexp syntax (or Emacs regexp if ripgrep is unavailable). Optional path accepts a file or directory, absolute or relative to the project root (defaults to the project root). Returns bounded matches grouped by file, including unsaved buffers."
   :parameters '((path :type string) (pattern :type string :required t) (max_results :type integer) (max_file_size :type integer) (max_files :type integer) (max_match_characters :type integer) (max_output_characters :type integer))
   :sync t :handler (lambda (i) (benedict-files--access-result (lambda () (benedict-files-search (benedict-tool-arg i :path) (benedict-tool-arg i :pattern) :max-results (or (benedict-tool-arg i :max_results) benedict-files-max-search-results) :max-file-size (or (benedict-tool-arg i :max_file_size) benedict-files-max-search-file-size) :max-files (or (benedict-tool-arg i :max_files) benedict-files-max-search-files) :max-match-characters (or (benedict-tool-arg i :max_match_characters) benedict-files-max-search-match-characters) :max-output-characters (or (benedict-tool-arg i :max_output_characters) benedict-files-max-search-output-characters))) #'benedict-files--compact-search-result)))
 

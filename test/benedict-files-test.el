@@ -773,5 +773,26 @@
       (when (buffer-live-p dirty-buffer) (kill-buffer dirty-buffer))
       (delete-directory directory t))))
 
+(ert-deftest benedict-files-relative-paths-resolve-from-project-root ()
+  "Relative paths in read-file and search resolve against `:benedict-project-root'."
+  (let* ((directory (make-temp-file "benedict-files-rel-" t))
+         (subdir (expand-file-name "sub" directory))
+         (file (expand-file-name "note.txt" subdir))
+         (session (benedict-session-create)))
+    (unwind-protect
+        (progn
+          (make-directory subdir)
+          (write-region "hello relative\n" nil file nil 'silent)
+          (benedict-session-put session :benedict-project-root directory)
+          (let* ((benedict-current-session session)
+                 (read-res (benedict-files-read "sub/note.txt"))
+                 (search-res (benedict-files-search "sub/note.txt" "relative")))
+            (should (equal (plist-get read-res :path) (file-truename file)))
+            (should (equal (plist-get read-res :content) "hello relative\n"))
+            (should (= (plist-get search-res :count) 1))
+            (should (equal (plist-get (car (plist-get search-res :matches)) :path)
+                           (file-truename file)))))
+      (delete-directory directory t))))
+
 (provide 'benedict-files-test)
 ;;; benedict-files-test.el ends here

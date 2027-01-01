@@ -236,9 +236,10 @@ escape into a process sentinel or timer."
   (when-let ((group (benedict-process-job-process-group job)))
     (ignore-errors (signal-process (- group) 'SIGKILL))))
 
-(defun benedict-process--validate-cwd (cwd)
-  "Return CWD as an absolute directory or signal `benedict-process-error'."
-  (let ((path (file-name-as-directory (expand-file-name cwd))))
+(defun benedict-process--validate-cwd (cwd &optional base)
+  "Return CWD as an absolute directory or signal `benedict-process-error'.
+When CWD is relative and BASE is non-nil, resolve CWD from BASE."
+  (let ((path (file-name-as-directory (expand-file-name cwd base))))
     (unless (file-directory-p path)
       (signal 'benedict-process-error (list "Working directory does not exist" path)))
     path))
@@ -263,7 +264,8 @@ input or start failure."
                         (> (length argv) 0) (seq-every-p #'stringp argv)))
                (or (null shell) (and (stringp shell) (not (string-empty-p shell)))))
     (signal 'benedict-process-error (list "Supply exactly one of nonempty argv or shell")))
-  (let* ((cwd (benedict-process--validate-cwd cwd))
+  (let* ((cwd (benedict-process--validate-cwd
+               cwd (benedict-session-get session :benedict-project-root)))
          (argv (and argv (append argv nil)))
          (id (benedict-process--next-id session))
          (mode (if argv 'argv 'shell))

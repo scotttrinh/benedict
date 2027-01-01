@@ -876,5 +876,61 @@
                 (should-not (plist-member op :content))
                 (should (string-match-p "process-cancel, process" (benedict-entry-text entry)))))))))))
 
+(ert-deftest benedict-approvals-relative-paths-resolve-from-project-root ()
+  "Relative tool paths resolve against the session project root and still enforce outside-root."
+  (benedict-test-with-clean-registries
+    (let (received)
+      (benedict-deftool search :parameters nil :sync t
+        :handler (lambda (invocation)
+                   (setq received (benedict-tool-arg invocation :path))
+                   (benedict-tool-result :content "ok")))
+      (benedict-approvals-test--with-root root
+        (let* ((subdir (expand-file-name "sub" root))
+               (file (expand-file-name "a.el" subdir))
+               (session (benedict-approvals-test--session
+                         'search root
+                         '(((:tool-call search (:path "sub/a.el" :pattern "x")))
+                           ((:text "done"))))))
+          (make-directory subdir)
+          (write-region "x\n" nil file nil 'silent)
+          (benedict-session-put session :benedict-project-root root)
+          (benedict-approvals-attach session root '((read . allow) (outside-root . deny)))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go")
+            (benedict-test-drain)
+            (should (equal received (file-truename file)))
+            (should (equal (benedict-approvals-test--result session) "ok"))))
+        ;; A relative path escaping the root is still classified as outside-root.
+        (let ((session (benedict-approvals-test--session
+                        'search root
+                        '(((:tool-call search (:path "../outside.el" :pattern "x")))
+                          ((:text "done"))))))
+          (benedict-session-put session :benedict-project-root root)
+          (benedict-approvals-attach session root '((read . allow) (outside-root . deny)))
+          (benedict-test-with-manual-defer
+            (benedict-session-submit session "go")
+            (benedict-test-drain)
+            (should (string-match-p "outside-root"
+                                    (benedict-approvals-test--result session)))))))))
+
+(ert-deftest benedict-approvals-invalid-path-blocks-tool-instead-of-halting ()
+  "An unresolvable path produces a blocked tool-result rather than aborting the run."
+  (benedict-test-with-clean-registries
+    (benedict-deftool search :parameters nil :sync t
+      :handler (lambda (_i) (benedict-tool-result :content "should-not-run")))
+    (let ((session (benedict-approvals-test--session
+                    'search nil
+                    '(((:tool-call search (:path "relative/without/root" :pattern "x")))
+                      ((:text "recovered"))))))
+      (benedict-approvals-attach session nil '((read . allow)))
+      (benedict-test-with-manual-defer
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (should (eq (benedict-session-state session) 'idle))
+        (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
+                       "recovered"))
+        (should (string-match-p "Approval path must be absolute"
+                                (benedict-approvals-test--result session)))))))
+
 (provide 'benedict-approvals-test)
 ;;; benedict-approvals-test.el ends here

@@ -73,15 +73,30 @@
                       read-skill-resource))
          (if (eq name 'process-start) :cwd :path))))
 
-(defun benedict-approvals--canonical-invocation (invocation)
-  "Return (INVOCATION RAW-PATH PATH-KEY) with its target canonicalized."
+(defun benedict-approvals--resolve-raw-path (raw state)
+  "Resolve relative RAW against the session project root or STATE root."
+  (if (and (stringp raw) (not (file-name-absolute-p raw)))
+      (let ((base (or (and benedict-current-session
+                           (benedict-session-get benedict-current-session
+                                                 :benedict-project-root))
+                      (and state (benedict-approvals--state-root state)))))
+        (if (and (stringp base) (file-name-absolute-p base))
+            (expand-file-name raw base)
+          raw))
+    raw))
+
+(defun benedict-approvals--canonical-invocation (invocation &optional state)
+  "Return (INVOCATION RAW-PATH PATH-KEY) with its target canonicalized.
+Relative paths resolve against the session project root or STATE root."
   (if-let ((key (benedict-approvals--path-key invocation)))
-      (let* ((raw (or (benedict-tool-arg invocation key)
-                      (and (or (eq key :cwd)
-                               (eq (benedict-approvals--effective-name invocation) 'search))
-                           (or (benedict-session-get benedict-current-session
-                                                     :benedict-project-root)
-                               default-directory))))
+      (let* ((raw (benedict-approvals--resolve-raw-path
+                   (or (benedict-tool-arg invocation key)
+                       (and (or (eq key :cwd)
+                                (eq (benedict-approvals--effective-name invocation) 'search))
+                            (or (benedict-session-get benedict-current-session
+                                                      :benedict-project-root)
+                                default-directory)))
+                   state))
              (canonical (benedict-approvals--canonical raw))
              (arguments (copy-sequence (benedict-invocation-arguments invocation))))
         (list (benedict-invocation-with invocation
@@ -250,11 +265,20 @@ itself does not authorize execution."
          (state (benedict-session-get session benedict-approvals--property)))
     (if (or (null state) (benedict-invocation-blocked-p invocation))
         (funcall next invocation)
-      (pcase-let* ((`(,reviewed ,raw-path ,path-key)
-                    (benedict-approvals--canonical-invocation invocation))
-                   (`(,category ,target ,base-category)
-                    (benedict-approvals--classification reviewed state))
-                   (fingerprint (benedict-approvals--fingerprint reviewed category target))
+      (let ((resolved
+             (condition-case err
+                 (pcase-let* ((`(,reviewed ,raw-path ,path-key)
+                               (benedict-approvals--canonical-invocation invocation state))
+                              (`(,category ,target ,base-category)
+                               (benedict-approvals--classification reviewed state)))
+                   (list :ok reviewed raw-path path-key category target base-category))
+               (benedict-approvals-error
+                (list :error (error-message-string err))))))
+        (if (eq (car resolved) :error)
+            (funcall next (benedict-tool-blocked invocation (cadr resolved)))
+          (pcase-let* ((`(,_ ,reviewed ,raw-path ,path-key ,category ,target ,base-category)
+                        resolved)
+                       (fingerprint (benedict-approvals--fingerprint reviewed category target))
                    (grant-key (list category base-category target))
                    (action (if (gethash grant-key
                                         (benedict-approvals--state-grants state))
@@ -297,11 +321,11 @@ itself does not authorize execution."
                        ;; Validation may re-enter Emacs and abort this run.  It
                        ;; must finish before the final ownership check and before
                        ;; any audit or grant mutation.
-                       (let* ((target-matches
-                               (or (null path-key)
-                                   (condition-case nil
-                                       (equal target (benedict-approvals--canonical raw-path))
-                                     (error nil))))
+                              (let* ((target-matches
+                                      (or (null path-key)
+                                          (condition-case nil
+                                              (equal target (benedict-approvals--canonical raw-path))
+                                            (error nil))))
                               (fingerprint-matches
                                (equal fingerprint
                                       (benedict-approvals--fingerprint
@@ -406,7 +430,7 @@ itself does not authorize execution."
                        (setf (plist-get pending :cancel) cancel)
                      (when (functionp cancel)
                        (funcall cancel))))
-               (funcall respond id 'deny)))))))))
+               (funcall respond id 'deny)))))))))))
 
 (defun benedict-approvals--cancel-pending (session state)
   "Invalidate and remove every pending prompt in STATE for SESSION."
