@@ -6,23 +6,17 @@
 ;; `test/fixtures/' through the same path `benedict-api-stream' takes: the SSE
 ;; framer delivers events to the parser, and the parser returns the normalized
 ;; event vocabulary the kernel understands.  No socket is opened and no
-;; credential is read — the fixtures are real captured bytes (SPEC-001 12.5),
+;; credential is read — the fixtures are real captured bytes,
 ;; and asserting on the events they produce is what keeps the adapter working
 ;; after the wire format changes, without spending tokens.
 ;;
-;; The hardest property — and the one with a dedicated test — is that BLOCK
-;; STATE IS KEYED ON `output_index', not on arrival order.  Two of five
-;; models in the spike opened a function_call item while a message was still
-;; streaming, and a single "current block" pointer produced garbage there
-;; (SPEC-001 7.4.1).  The interleaved tool-call fixture is the captured
-;; evidence.
+;; The tool-call fixture opens a function_call while a message is still
+;; streaming.  A single current-block pointer would mix their content, so
+;; the parser must key block state by `output_index'.
 ;;
 ;; Request bodies are round-tripped through `json-serialize' rather than
-;; compared as plists, because SPEC-001 6.1 is explicit that a plist
-;; satisfying `equal' can still fail at request time (nil serializes to {},
-;; not null).
-;;
-;; See SPEC-001 7.3, 7.4, 7.4.1, 7.8.5.
+;; compared as plists: `equal' cannot tell us whether a value will serialize
+;; as intended (nil becomes {}, not null).
 
 ;;; Code:
 
@@ -50,177 +44,78 @@
   (seq-filter (lambda (e) (eq (plist-get e :type) type)) events))
 
 (defun benedict-api-openai-responses-test--terminal (events)
-  "Return the single terminal event in EVENTS."
-  (car (benedict-api-openai-responses-test--events-of-type
-        events :done)))
+  "Require exactly one successful terminal event at the end of EVENTS."
+  (let ((done (car (last events))))
+    (should (eq (plist-get done :type) :done))
+    (should (equal (benedict-api-openai-responses-test--events-of-type events :done)
+                   (list done)))
+    (should-not (benedict-api-openai-responses-test--events-of-type events :error))
+    done))
 
-;;;;; Exit criterion: the text fixture produces the right events
+(defun benedict-api-openai-responses-test--end (events index)
+  "Return the block end at INDEX in EVENTS."
+  (seq-find (lambda (event) (and (eq (plist-get event :type) :block-end)
+                                 (equal (plist-get event :index) index)))
+            events))
 
-(ert-deftest benedict-api-openai-responses-text-fixture-starts-with-response-id ()
-  "The `:start' event carries the response id from `response.created'."
-  (let ((start (car (benedict-api-openai-responses-test--events-of-type
-                     (benedict-api-openai-responses-test--replay
-                      "openai-responses-text.sse")
-                     :start))))
-    (should (plist-member start :response-id))
-    (should (string-prefix-p "gen_" (plist-get start :response-id)))))
-
-(ert-deftest benedict-api-openai-responses-text-fixture-emits-thinking-then-text ()
-  "The text fixture emits a thinking block (index 0) then a text block (index 1)."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-text.sse"))
-         (starts (benedict-api-openai-responses-test--events-of-type
-                  events :block-start)))
-    (should (= (length starts) 2))
-    (should (eq (plist-get (nth 0 starts) :block-type) 'thinking))
-    (should (eq (plist-get (nth 1 starts) :block-type) 'text))
-    (should (= (plist-get (nth 0 starts) :index) 0))
-    (should (= (plist-get (nth 1 starts) :index) 1))))
-
-(ert-deftest benedict-api-openai-responses-text-fixture-accumulates-text-deltas ()
-  "Text deltas concatenate into the final answer."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-text.sse"))
-         (deltas (seq-filter
-                  (lambda (e)
-                    (and (eq (plist-get e :type) :block-delta)
-                         (= (plist-get e :index) 1)))
-                  events)))
-    (should (string= (apply #'concat
-                            (mapcar (lambda (e) (plist-get e :delta)) deltas))
-                     "pong"))))
-
-(ert-deftest benedict-api-openai-responses-text-fixture-done-has-usage ()
-  "The terminal event carries uncached usage (SPEC-001 7.4)."
-  (let ((done (benedict-api-openai-responses-test--terminal
-               (benedict-api-openai-responses-test--replay
-                "openai-responses-text.sse"))))
+(ert-deftest benedict-api-openai-responses-thinking-then-text ()
+  "Reasoning identity, answer and usage survive normalization of one stream."
+  (let* ((events (benedict-api-openai-responses-test--replay "openai-responses-text.sse"))
+         (starts (benedict-api-openai-responses-test--events-of-type events :block-start))
+         (sig (plist-get (benedict-api-openai-responses-test--end events 0) :signature))
+         (done (benedict-api-openai-responses-test--terminal events)))
+    (should (eq (plist-get (car events) :type) :start))
+    (should (string-prefix-p "gen_" (plist-get (car events) :response-id)))
+    (should (equal (mapcar (lambda (e) (list (plist-get e :index) (plist-get e :block-type)))
+                           starts)
+                   '((0 thinking) (1 text))))
+    (should (string-prefix-p "rs_" (plist-get sig :item-id)))
+    (should (equal (apply #'concat
+                          (cl-loop for e in events
+                                   when (and (eq (plist-get e :type) :block-delta)
+                                             (equal (plist-get e :index) 1))
+                                   collect (plist-get e :delta)))
+                   "pong"))
     (should (eq (plist-get done :reason) 'stop))
-    (should (equal (plist-get done :usage)
-                   '(:input 10 :output 39 :cache-read 0)))))
+    (should (equal (plist-get done :usage) '(:input 10 :output 39 :cache-read 0)))))
 
-(ert-deftest benedict-api-openai-responses-thinking-block-carries-item-id-in-signature ()
-  "A reasoning item's id becomes the thinking block's signature (SPEC-001 7.4).
+(ert-deftest benedict-api-openai-responses-interleaved-tool-call ()
+  "Opening a call while text streams must not mix the two blocks."
+  (let* ((events (benedict-api-openai-responses-test--replay "openai-responses-tool-call.sse"))
+         (order (mapcar (lambda (e) (cons (plist-get e :type) (plist-get e :index))) events))
+         (end (benedict-api-openai-responses-test--end events 2)))
+    (should (< (seq-position order '(:block-start . 2))
+               (seq-position order '(:block-end . 1))))
+    (should (equal (plist-get end :arguments) '(:form "(+ 1 2)")))
+    (should (string-prefix-p "call_" (plist-get end :id)))
+    (should (eq (plist-get (benedict-api-openai-responses-test--terminal events) :reason)
+                'tool-use))))
 
-DeepSeek returns no `encrypted_content' — only an id — so the signature
-carries the item id without one."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-text.sse"))
-         (end (car (seq-filter
-                    (lambda (e)
-                      (and (eq (plist-get e :type) :block-end)
-                           (= (plist-get e :index) 0)))
-                    events))))
-    (should (plist-member end :signature))
-    (let ((sig (plist-get end :signature)))
-      (should (string-prefix-p "rs_" (plist-get sig :item-id))))))
-
-;;;;; The interleaved tool-call fixture
-
-(ert-deftest benedict-api-openai-responses-tool-call-opens-block-while-another-is-open ()
-  "A function_call opens at output_index 2 while index 1 is still streaming.
-
-This is the sharp case from SPEC-001 7.4.1: items interleave, and a parser
-that keeps a single current-block pointer produces garbage.  The test asserts
-that the block-start at index 2 arrives BEFORE the block-end at index 1."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-tool-call.sse"))
-         (types (mapcar (lambda (e)
-                          (cons (plist-get e :type)
-                                (plist-get e :index)))
-                        events))
-         (start-2-pos (seq-position types '(:block-start . 2)
-                                    (lambda (a b) (and (eq (car a) (car b))
-                                                       (= (cdr a) (cdr b))))))
-         (end-1-pos (seq-position types '(:block-end . 1)
-                                  (lambda (a b) (and (eq (car a) (car b))
-                                                     (= (cdr a) (cdr b)))))))
-    (should start-2-pos)
-    (should end-1-pos)
-    (should (< start-2-pos end-1-pos))))
-
-(ert-deftest benedict-api-openai-responses-tool-call-emits-parsed-arguments ()
-  "Tool-call arguments are assembled and parsed before block-end (SPEC-001 7.3)."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-tool-call.sse"))
-         (end (car (seq-filter
-                    (lambda (e)
-                      (and (eq (plist-get e :type) :block-end)
-                           (eq (plist-get e :index) 2)))
-                    events))))
-    (should (equal (plist-get end :arguments)
-                   '(:form "(+ 1 2)")))
-    (should (plist-member end :id))
-    (should (string-prefix-p "call_" (plist-get end :id)))))
-
-(ert-deftest benedict-api-openai-responses-tool-call-reason-is-tool-use ()
-  "A turn that called a tool ends with reason `tool-use'."
-  (let ((done (benedict-api-openai-responses-test--terminal
-               (benedict-api-openai-responses-test--replay
-                "openai-responses-tool-call.sse"))))
-    (should (eq (plist-get done :reason) 'tool-use))))
-
-;;;;; The reasoning-summary fixture (Grok)
-
-(ert-deftest benedict-api-openai-responses-reasoning-summary-carries-encrypted-content ()
-  "The Grok reasoning-summary family produces a signature with encrypted_content.
-
-This is the reasoning-continuity payload: item id plus encrypted content,
-stored as a plist in the thinking block's `:signature' so it round-trips
-through the store and can be re-emitted in the next request's input."
+(ert-deftest benedict-api-openai-responses-reasoning-summary ()
+  "Keep both encrypted reasoning and the provider's hyphenated call ID."
   (let* ((events (benedict-api-openai-responses-test--replay
                   "openai-responses-reasoning-summary.sse"))
-         (end (car (seq-filter
-                    (lambda (e)
-                      (and (eq (plist-get e :type) :block-end)
-                           (= (plist-get e :index) 0)))
-                    events))))
-    (should (plist-member end :signature))
-    (let ((sig (plist-get end :signature)))
-      (should (string-prefix-p "rs_" (plist-get sig :item-id)))
-      (should (stringp (plist-get sig :encrypted-content)))
-      (should (< 0 (length (plist-get sig :encrypted-content)))))))
+         (sig (plist-get (benedict-api-openai-responses-test--end events 0) :signature))
+         (call (seq-find (lambda (e) (eq (plist-get e :block-type) 'tool-call))
+                         (benedict-api-openai-responses-test--events-of-type events :block-start))))
+    (should (string-prefix-p "rs_" (plist-get sig :item-id)))
+    (should (stringp (plist-get sig :encrypted-content)))
+    (should (> (length (plist-get sig :encrypted-content)) 0))
+    (should (string-prefix-p "call-" (plist-get call :id)))))
 
-(ert-deftest benedict-api-openai-responses-reasoning-summary-handles-hyphenated-call-id ()
-  "Grok's call_id uses hyphens and is 44 characters (SPEC-001 7.4.1).
-The adapter does not constrain call_id shape — it stores whatever the
-stream sent."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-reasoning-summary.sse"))
-         (start (car (seq-filter
-                      (lambda (e)
-                       (and (eq (plist-get e :type) :block-start)
-                            (eq (plist-get e :block-type) 'tool-call)))
-                      events))))
-    (should (string-prefix-p "call-" (plist-get start :id)))))
-
-;;;;; The no-reasoning fixture
-
-(ert-deftest benedict-api-openai-responses-no-reasoning-emits-no-thinking-block ()
-  "A model tagged `reasoning' may emit no reasoning items (SPEC-001 7.4.1)."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-no-reasoning.sse"))
-         (starts (benedict-api-openai-responses-test--events-of-type
-                  events :block-start)))
-    (should (= (length starts) 1))
-    (should (eq (plist-get (car starts) :block-type) 'tool-call))))
-
-(ert-deftest benedict-api-openai-responses-no-reasoning-assembles-character-deltas ()
-  "Argument deltas arriving one character at a time assemble correctly."
-  (let* ((events (benedict-api-openai-responses-test--replay
-                  "openai-responses-no-reasoning.sse"))
-         (end (car (seq-filter
-                    (lambda (e)
-                      (and (eq (plist-get e :type) :block-end)
-                           (= (plist-get e :index) 0)))
-                    events))))
-    (should (equal (plist-get end :arguments)
-                   '(:form "(+ 1 2)")))))
+(ert-deftest benedict-api-openai-responses-tool-call-without-reasoning ()
+  "Assemble character deltas without inventing a thinking block."
+  (let* ((events (benedict-api-openai-responses-test--replay "openai-responses-no-reasoning.sse"))
+         (starts (benedict-api-openai-responses-test--events-of-type events :block-start))
+         (end (benedict-api-openai-responses-test--end events 0)))
+    (should (length= starts 1))
+    (should (eq (plist-get (car starts) :block-type) 'tool-call))
+    (should (equal (plist-get end :arguments) '(:form "(+ 1 2)")))))
 
 ;;;;; The tool-result continuation fixture
 
 (ert-deftest benedict-api-openai-responses-subtracts-cached-tokens-from-input ()
-  "Usage subtracts `cached_tokens' from `input_tokens' (SPEC-001 7.4).
+  "Usage subtracts `cached_tokens' from `input_tokens'.
 The continuation fixture reports 468 input with 256 cached."
   (let ((done (benedict-api-openai-responses-test--terminal
                (benedict-api-openai-responses-test--replay
@@ -276,7 +171,7 @@ The continuation fixture reports 468 input with 256 cached."
 
 (ert-deftest benedict-api-openai-responses-build-round-trips-through-json ()
   "The build output is valid JSON with the expected top-level keys.
-SPEC-001 6.1: round-trip through `json-serialize', not plist comparison."
+Round-trip through `json-serialize', not plist comparison."
   (let* ((body (benedict-api-openai-responses--build
                 (list :entries (list (benedict-test-entry 'user "Hello"))
                       :system-prompt "Be brief."
@@ -324,7 +219,7 @@ SPEC-001 6.1: round-trip through `json-serialize', not plist comparison."
   "A same-origin thinking block's signature produces a reasoning input item.
 
 The item carries the id and encrypted_content, which is what maintains
-reasoning continuity across turns when `store' is false (SPEC-001 7.4)."
+reasoning continuity across turns when `store' is false."
   (let* ((model (benedict-api-openai-responses-test--model))
          (entry (benedict-entry-create
                  :role 'assistant
@@ -469,7 +364,7 @@ synthetic `fc_'-prefixed id derived from a hash of the call id."
 ;;;;; Tools
 
 (ert-deftest benedict-api-openai-responses-build-serializes-tools ()
-  "Tools serialize as flat function definitions (SPEC-001 7.4)."
+  "Tools serialize as flat function definitions."
   (let* ((tool (benedict-tool-create
                 :id 'eval-elisp
                 :description "Evaluate elisp"

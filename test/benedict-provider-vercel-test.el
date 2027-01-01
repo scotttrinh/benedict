@@ -8,8 +8,6 @@
 ;; converting per-token pricing to per-million, filtering non-language models,
 ;; caching to disk, and falling back to a hardcoded list when the network is
 ;; unavailable.
-;;
-;; See SPEC-001 7.6 and D21.
 
 ;;; Code:
 
@@ -72,16 +70,6 @@
             (should (equal (plist-get compat :output-controls) '(low medium high)))
           (should-not (plist-member compat :output-controls)))))))
 
-(ert-deftest benedict-provider-vercel-catalog-advertises-controls-by-capability ()
-  "Parsed models advertise reasoning controls only when tagged for reasoning."
-  (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
-    (benedict-provider-vercel-test--assert-controls (benedict-provider-vercel-test--models t))))
-
-(ert-deftest benedict-provider-vercel-fallback-advertises-controls-by-capability ()
-  "Built-in models advertise controls consistent with their capabilities."
-  (benedict-provider-vercel-test--with-reply '(:error "fixture failure") 1
-    (benedict-provider-vercel-test--assert-controls (benedict-provider-vercel-test--models t))))
-
 (ert-deftest benedict-provider-vercel-nonreasoning-gpt5-keeps-output-controls ()
   "A GPT-5 without a reasoning tag advertises output but not reasoning controls."
   (benedict-provider-vercel-test--with-reply
@@ -94,55 +82,35 @@
 
 ;;;; Recorded catalog
 
-(ert-deftest benedict-provider-vercel-parses-language-models-from-the-catalog ()
-  "The public catalog returns language models with their metadata."
+(ert-deftest benedict-provider-vercel-catalog-resolves-language-models ()
+  "Resolve the recorded catalog with usable capabilities and per-million prices."
   (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
-    (let ((models (benedict-provider-vercel-test--models t)))
+    (let* ((models (benedict-provider-vercel-test--models t))
+           (deepseek (benedict-model-resolve "vercel-ai-gateway/deepseek/deepseek-v4-flash-0731"))
+           (gpt (benedict-model-resolve "vercel-ai-gateway/openai/gpt-5"))
+           (cost (benedict-model-cost deepseek)))
       (should (>= (length models) 4))
       (dolist (model models)
         (should (eq (benedict-model-provider model) 'vercel-ai-gateway))
-        (should (eq (benedict-model-api model) 'openai-responses))))))
-
-(ert-deftest benedict-provider-vercel-filters-out-non-language-models ()
-  "An embedding model in the catalog is not returned (SPEC-001 7.6)."
-  (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
-    (should-not (seq-some (lambda (model) (string-search "embedding" (benedict-model-id model)))
-                         (benedict-provider-vercel-test--models t)))))
-
-(ert-deftest benedict-provider-vercel-sets-reasoning-p-from-tags ()
-  "The `reasoning' tag sets `reasoning-p'."
-  (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
-    (let ((model (benedict-model-resolve "vercel-ai-gateway/deepseek/deepseek-v4-flash-0731")))
-      (should (benedict-model-reasoning-p model)))))
-
-(ert-deftest benedict-provider-vercel-sets-input-modalities-from-catalog ()
-  "The catalog's `modalities.input' becomes the model's `input-modalities'."
-  (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
-    (let ((model (benedict-model-resolve "vercel-ai-gateway/openai/gpt-5")))
-      (should (equal (benedict-model-input-modalities model) '(text image pdf))))))
-
-(ert-deftest benedict-provider-vercel-converts-per-token-to-per-million ()
-  "Pricing strings are multiplied by 1e6 at parse time (SPEC-001 7.6)."
-  (benedict-provider-vercel-test--with-reply (benedict-provider-vercel-test--fixture-body) 1
-    (let* ((model (benedict-model-resolve "vercel-ai-gateway/deepseek/deepseek-v4-flash-0731"))
-           (cost (benedict-model-cost model)))
+        (should (eq (benedict-model-api model) 'openai-responses))
+        (should-not (string-search "embedding" (benedict-model-id model))))
+      (benedict-provider-vercel-test--assert-controls models)
+      (should (benedict-model-reasoning-p deepseek))
+      (should (equal (benedict-model-input-modalities gpt) '(text image pdf)))
       (should (equal (plist-get cost :input) 0.13))
       (should (equal (plist-get cost :output) 0.26))
       (should (equal (plist-get cost :cache-read) 0.028)))))
 
-(ert-deftest benedict-provider-vercel-falls-back-when-fetch-fails ()
-  "A cold failed refresh returns built-in models even when forced."
+(ert-deftest benedict-provider-vercel-cold-failure-uses-uncached-built-ins ()
+  "Even a forced refresh failure leaves usable models without poisoning the cache."
   (benedict-provider-vercel-test--with-reply '(:error "fixture failure" :reason process) 1
-    (should (equal (benedict-provider-vercel-test--models t)
-                   benedict-provider-vercel--fallback-models))
-    (should-not (file-exists-p (benedict-provider-vercel-test--cache-path)))))
-
-(ert-deftest benedict-provider-vercel-fallback-models-have-correct-provider-and-api ()
-  "Fallback models are over vercel-ai-gateway / openai-responses."
-  (benedict-provider-vercel-test--with-reply '(:error "fixture failure" :reason process) 1
-    (dolist (model (benedict-provider-vercel-test--models))
-      (should (eq (benedict-model-provider model) 'vercel-ai-gateway))
-      (should (eq (benedict-model-api model) 'openai-responses)))))
+    (let ((models (benedict-provider-vercel-test--models t)))
+      (should (equal models benedict-provider-vercel--fallback-models))
+      (should-not (file-exists-p (benedict-provider-vercel-test--cache-path)))
+      (benedict-provider-vercel-test--assert-controls models)
+      (dolist (model models)
+        (should (eq (benedict-model-provider model) 'vercel-ai-gateway))
+        (should (eq (benedict-model-api model) 'openai-responses))))))
 
 (ert-deftest benedict-provider-vercel-caches-a-fetched-catalog ()
   "A cold catalog fetch is published and the next call reads it without fetching."
@@ -151,11 +119,6 @@
       (should first)
       (should (file-exists-p (benedict-provider-vercel-test--cache-path)))
       (should (equal first (benedict-provider-vercel-test--models))))))
-
-(ert-deftest benedict-provider-vercel-is-registered ()
-  "The provider is registered under `vercel-ai-gateway'."
-  (benedict-test-with-clean-registries
-    (should (benedict-provider-get 'vercel-ai-gateway))))
 
 (ert-deftest benedict-provider-vercel-resolves-a-model-from-the-fallback ()
   "A failed catalog request on a cold cache still resolves a built-in model."

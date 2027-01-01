@@ -10,19 +10,17 @@
 
 ;;; Commentary:
 
-;; The first — and for v1, the only — wire protocol adapter.  Vercel AI
-;; Gateway serves its entire catalog through the OpenAI Responses API across
-;; `/v1/responses`, including non-OpenAI models (SPEC-001 7.4, D1), so one
-;; adapter is the whole requirement.
+;; Vercel AI Gateway serves its entire catalog through `/v1/responses',
+;; so this adapter also handles non-OpenAI models.
 ;;
 ;; The adapter is four functions registered through `benedict-defapi':
 ;; `endpoint', `headers', `build', and `make-parser'.  Nothing else in the tree
 ;; calls them directly — `benedict-api-stream' composes them with auth
-;; resolution, the transport, and the terminal-event contract (SPEC-001 7.3).
+;; resolution, the transport, and the terminal-event contract.
 ;; The adapter owns ONLY the protocol: how a canonical request becomes a POST
 ;; body, and how a Responses SSE stream becomes the normalized event vocabulary.
 ;;
-;; What the adapter does NOT own, because Step 4 already handles it:
+;; Responsibilities of the shared streaming layer:
 ;;
 ;;   - auth resolution, base-url precedence, header/body delivery to curl
 ;;   - SSE framing (the adapter sees `(:event TYPE :data DATA)', never bytes)
@@ -31,8 +29,7 @@
 ;;   - signalling: a signal from `build' or the parser becomes a terminal
 ;;     `:error' naming the adapter
 ;;
-;; Two things from the Step 0 spike shape the parser and are where the adapter
-;; earns its keep (SPEC-001 7.4.1):
+;; Two wire format details shape the parser:
 ;;
 ;;   - BLOCK STATE IS KEYED ON `output_index', not on arrival order.  Items
 ;;     interleave — a function_call opens while a message is still streaming —
@@ -41,8 +38,6 @@
 ;;     (DeepSeek, Qwen) and `response.reasoning_summary_text.delta' (Grok).
 ;;     Neither is the "real" one, and a model tagged `reasoning' may emit
 ;;     neither.
-;;
-;; See SPEC-001 7.3, 7.4, 7.4.1, 7.8.
 
 ;;; Code:
 
@@ -168,7 +163,7 @@ A tool-call block's `:id' is the `call_id' the wire returned and matches a
 `function_call_output'.  Its `:signature' is the item `id', which begins
 with `fc_'.  A same-origin call keeps the signature; a foreign call's
 signature is stripped by lowering, so a synthetic `fc_' id is derived
-from a hash of the call id.  See SPEC-001 7.8.5."
+from a hash of the call id."
   (pcase (benedict-block-type block)
     ('thinking
      (when-let* ((signature (plist-get block :signature))
@@ -219,7 +214,7 @@ A foreign tool call replayed into the Responses API has no real upstream
 item id (the signature was stripped by lowering), but the API requires one
 beginning `fc_'.  A short hash of the call id is stable: the same call id
 always maps to the same synthetic id, so a result replayed after a call
-matches.  See SPEC-001 7.8.5."
+matches."
   (concat "fc_" (substring (secure-hash 'sha256 call-id) 0 24)))
 
 ;;;;; Serializing tools
@@ -265,10 +260,8 @@ as an item id or as encrypted content, so its visible text costs nothing."
 
 ;;;; The parser
 
-;; A closure holding mutable state.  The two state pieces are what the spike
-;; proved necessary: a map from `output_index' to per-block state (items
-;; interleave), and the set of fields that arrive at different times across
-;; the event vocabulary.
+;; The parser tracks state by `output_index' because items can interleave.
+;; Each block accumulates fields as they arrive across multiple events.
 ;;
 ;; Block state is a plist:
 ;;   :type        symbol — text, thinking, tool-call
@@ -287,9 +280,7 @@ DATA is the raw data string.  It returns a LIST of normalized events,
 possibly empty.  The parser never signals: the caller wraps it in a
 `condition-case', but signalling would still leave the block map in an
 inconsistent state, so internal errors are swallowed and logged by the
-caller.
-
-See SPEC-001 7.3 and 7.4 for the event vocabulary and the mapping."
+caller."
   (let ((response-id nil)
         (blocks (make-hash-table :test #'eql))
         (had-tool-call nil))
@@ -325,12 +316,12 @@ SET-TOOL-CALL, and GET-TOOL-CALL update or read the remaining state."
     ("response.in_progress" nil)
     ("response.output_item.added"
      (benedict-api-openai-responses--item-added json blocks set-tool-call))
-    ("response.output_text.delta"
-     (benedict-api-openai-responses--text-delta json blocks))
-    ("response.reasoning.delta"
-     (benedict-api-openai-responses--reasoning-delta json blocks))
-    ("response.reasoning_summary_text.delta"
-     (benedict-api-openai-responses--reasoning-delta json blocks))
+    ((or "response.output_text.delta" "response.reasoning.delta"
+         "response.reasoning_summary_text.delta")
+     (let ((index (plist-get json :output_index))
+           (delta (plist-get json :delta)))
+       (when (and delta (gethash index blocks))
+         (list (list :type :block-delta :index index :delta delta)))))
     ("response.function_call_arguments.delta"
      (benedict-api-openai-responses--args-delta json blocks))
     ("response.function_call_arguments.done"
@@ -378,20 +369,6 @@ Return its `:block-start' event."
                    :id (plist-get item :call_id)
                    :name (intern (plist-get item :name)))))
       (_ nil))))
-
-(defun benedict-api-openai-responses--text-delta (json blocks)
-  "Return the `:block-delta' event for output_text.delta JSON using BLOCKS."
-  (let ((index (plist-get json :output_index))
-        (delta (plist-get json :delta)))
-    (when (and delta (gethash index blocks))
-      (list (list :type :block-delta :index index :delta delta)))))
-
-(defun benedict-api-openai-responses--reasoning-delta (json blocks)
-  "Return a reasoning `:block-delta' from JSON using BLOCKS."
-  (let ((index (plist-get json :output_index))
-        (delta (plist-get json :delta)))
-    (when (and delta (gethash index blocks))
-      (list (list :type :block-delta :index index :delta delta)))))
 
 (defun benedict-api-openai-responses--args-delta (json blocks)
   "Handle function-call argument JSON using BLOCKS.
@@ -475,8 +452,7 @@ incomplete response."
 `input_tokens' includes cached tokens; subtracting
 `input_tokens_details.cached_tokens' gives the uncached input count so
 accounting does not overstate cost.  `cache_write_tokens' and
-`reasoning_tokens' are present for some models and absent for others, and
-neither is inferred from — see SPEC-001 7.4."
+`reasoning_tokens' are optional.  Neither is inferred when absent."
   (when usage
     (let* ((input (or (plist-get usage :input_tokens) 0))
            (output (or (plist-get usage :output_tokens) 0))

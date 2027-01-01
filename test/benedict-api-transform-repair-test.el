@@ -2,13 +2,9 @@
 
 ;;; Commentary:
 
-;; The other half of SPEC-001 7.8: tool call id remapping (7.8.5), structural
-;; repair (7.8.6), and the fork-and-switch case (7.8.7).
-;;
-;; Every failure these tests prevent is a rejected request rather than a wrong
-;; answer, which is exactly why they are worth writing before a real provider
-;; exists.  A transcript that has gone structurally invalid fails at the far end
-;; of an HTTP call with a message that names an id, not a function -- there is
+;; Test tool call id remapping, structural repair, and switching models
+;; after a fork.  Catch malformed transcripts locally: a provider rejecting
+;; a request may report only an id, not the function that produced it.
 ;; nothing to step through and nothing local to breakpoint.
 
 ;;; Code:
@@ -58,22 +54,6 @@ the result is capped at 64 characters."
 
 ;;;; Tool call identifiers
 
-(ert-deftest benedict-api-transform-rewrites-a-foreign-tool-call-id ()
-  "An OpenAI Responses id can run past 450 characters and contain a pipe.
-Anthropic will not take it, so the adapter's normalizer has to reach it."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-repair-test--models))
-                 (entries (list (benedict-api-transform-repair-test--assistant
-                                 gpt (list (benedict-block-tool-call
-                                            "call_abc|fc_def" 'do-thing '(:x 1))))
-                                (benedict-api-transform-repair-test--result
-                                 "call_abc|fc_def" 'do-thing "ok")))
-                 (lowered (benedict-api-lower
-                           entries claude
-                           #'benedict-api-transform-repair-test--underscore)))
-      (should (equal (plist-get (car (benedict-entry-content (nth 0 lowered))) :id)
-                     "call_abc_fc_def")))))
-
 (ert-deftest benedict-api-transform-propagates-a-rewritten-id-to-its-result ()
   "Rewriting a call id without rewriting its result produces an orphaned
 result and a rejected request, which is the failure this pass exists for."
@@ -87,6 +67,8 @@ result and a rejected request, which is the failure this pass exists for."
                  (lowered (benedict-api-lower
                            entries claude
                            #'benedict-api-transform-repair-test--underscore)))
+      (should (equal (plist-get (car (benedict-entry-content (car lowered))) :id)
+                     "call_abc_fc_def"))
       (should (equal (benedict-api-transform-repair-test--result-ids lowered)
                      '("call_abc_fc_def"))))))
 
@@ -213,7 +195,7 @@ Recoverability is the point: the next request has to be well-formed."
                      "ok")))))
 
 (ert-deftest benedict-api-transform-synthesizes-only-the-unanswered-calls ()
-  "One result entry per call, per SPEC-001 D12, so a turn can be partly
+  "One result entry per call, so a turn can be partly
 answered and the repair has to fill exactly the gaps."
   (benedict-test-with-clean-registries
     (pcase-let* ((`(,gpt ,_) (benedict-api-transform-repair-test--models))
@@ -305,7 +287,7 @@ together.  Lowering runs over the materialized path, which holds only
 ancestors of the head, so signatures from the abandoned branch are
 structurally unreachable -- but a regression here fails at the provider
 with an opaque error rather than locally, so it is asserted rather than
-argued.  See SPEC-001 7.8.7."
+argued."
   (benedict-test-with-clean-registries
     (benedict-test-with-manual-defer
       (let ((session (benedict-test-session
