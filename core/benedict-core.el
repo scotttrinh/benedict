@@ -705,6 +705,8 @@ keeps one error path rather than two."
       (setf (benedict-run-origin run) origin
             (benedict-run-request-entries run) (copy-sequence (plist-get request :entries))
             (benedict-run-offered-tools run) tools)
+      (benedict-core--tag-response (benedict-run-streaming-entry run)
+                                   (plist-get request :response-meta))
       (let ((cancel
              (benedict-provider-stream
               model request
@@ -717,6 +719,18 @@ keeps one error path rather than two."
                      (functionp cancel))
             (benedict-core--cancel-invalid-request session cancel))))))
   nil)
+
+(defconst benedict-core--owned-meta
+  '(:provider :api :model :stop-reason :usage :response-id :error-message
+              :error-data :completed-at :duration-ms :context)
+  "Metadata keys a request's `:response-meta' may not set.")
+
+(defun benedict-core--tag-response (entry meta)
+  "Mutate streaming ENTRY by recording the request metadata plist META."
+  (when (and entry (proper-list-p meta) (cl-evenp (length meta)))
+    (cl-loop for (key value) on meta by #'cddr
+             when (and (keywordp key) (not (memq key benedict-core--owned-meta)))
+             do (benedict-entry-meta-put entry key (copy-tree value)))))
 
 ;;;; Stream events
 

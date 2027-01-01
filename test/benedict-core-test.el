@@ -1557,6 +1557,21 @@ running image saying so, from inside the call that did it."
           (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
                          '("go" "1" "next" "2"))))))))
 
+(ert-deftest benedict-core-records-response-meta ()
+  "Request metadata reaches the answering entry without overriding the kernel."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let ((session (benedict-test-session '(((:text "ok"))) :tools nil)))
+        (benedict-session-add-hook
+         session 'benedict-request-filter-functions
+         (lambda (request &rest _)
+           (plist-put request :response-meta '(:my-note 7 :usage (:input 1)))))
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (let ((entry (car (last (benedict-session-path session)))))
+          (should (eql 7 (benedict-entry-meta-get entry :my-note)))
+          (should-not (benedict-entry-meta-get entry :usage)))))))
+
 (provide 'benedict-core-test)
 
 ;;; benedict-core-test.el ends here

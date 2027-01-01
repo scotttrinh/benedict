@@ -313,10 +313,29 @@ because the bytes it did receive arrived intact."
       (benedict-api-stream--fail
        state "The response ended before the model finished answering"))
      (t
-      (benedict-api-stream--fail
-       state (benedict-api-stream--status-message
-              status (plist-get result :body))
-       (plist-get result :error-data))))))
+      (let ((body (plist-get result :body))
+            (error-data (plist-get result :error-data)))
+        (when-let* ((overflow (benedict-api-stream--overflow status body)))
+          (setq error-data (plist-put (copy-sequence error-data)
+                                      :context-overflow (eq overflow 'yes))))
+        (benedict-api-stream--fail
+         state (benedict-api-stream--status-message status body)
+         error-data))))))
+
+(defun benedict-api-stream--overflow (status body)
+  "Classify a failed response with STATUS and BODY for context overflow.
+Return `yes' when the request was too large, `no' when BODY reads like an
+overflow but STATUS rules it out, and nil otherwise.  The whole BODY is read
+because an error code often appears only beside the message."
+  (let ((named (and (stringp body)
+                    (benedict-provider-context-overflow-p
+                     (substring body 0 (min (length body) 8192))))))
+    (cond ((eql status 413) 'yes)
+          ((not named) nil)
+          ((and (integerp status) (<= 400 status 499)
+                (not (memq status '(401 402 403 404 408 429))))
+           'yes)
+          (t 'no))))
 
 (defun benedict-api-stream--status-message (status body)
   "Return the error message for a response with STATUS and BODY."

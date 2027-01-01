@@ -74,42 +74,34 @@ when the setting is invalid."
 
 (defun benedict-budget-estimate (request)
   "Estimate canonical REQUEST's context use and return a plist.
-`:input' is one token per UTF-8 byte of a printed representation of the
-system prompt, tool IDs, descriptions and schemas, and entry roles and content,
-plus 32 tokens per tool or entry.  This deliberately excludes executable
-handlers and session state.  `:reserve' is the output allowance, `:window' is
+`:raw' counts one token per four UTF-8 bytes of the content the model's wire
+API would send, plus eight per message or tool; see `benedict-context-measure'.
+`:input' corrects `:raw' with usage the same model reported earlier in
+REQUEST's `:session', and `:calibrated' says whether it did.  Without such
+usage the two are equal.  `:reserve' is the output allowance, `:window' is
 the selected model's window or `benedict-budget-context-fallback-window', and
 `:unknown' says the fallback was used.  `:total' is input plus reserve.
-The estimate is not a provider token count, particularly for images and
-provider-specific framing.  Signal `benedict-budget-exhausted' for invalid
-settings, or `benedict-tool-unknown' for an unregistered tool ID."
+The estimate is not a provider token count.  Images and encrypted reasoning
+count only once a provider report includes them.  Signal
+`benedict-budget-exhausted' for invalid settings, `benedict-tool-unknown' for
+an unregistered tool ID, or `benedict-store-error' for invalid stored history."
   (benedict-budget--check-settings)
+  (benedict-budget--estimate request (benedict-context-measure request)))
+
+(defun benedict-budget--estimate (request measurement)
+  "Return the estimate plist for REQUEST, already measured as MEASUREMENT."
   (let* ((model (plist-get request :model))
          (known (benedict-budget--known-window model))
-         (window (or known benedict-budget-context-fallback-window))
-         (tools (benedict-tool-resolve (plist-get request :tools)))
-         (entries (plist-get request :entries))
-         (contents (list (plist-get request :system-prompt)
-                         (mapcar (lambda (tool)
-                                   (list (benedict-tool-id tool)
-                                         (benedict-tool-description tool)
-                                         (benedict-tool-schema tool)))
-                                 tools)
-                         (mapcar (lambda (entry)
-                                   (list (benedict-entry-role entry)
-                                         (benedict-entry-content entry)))
-                                 entries)))
-         (print-length nil)
-         (print-level nil)
-         (print-circle nil)
-         (print-text-properties nil)
-         (print-escape-multibyte nil)
-         (print-escape-newlines t)
-         (input (+ (string-bytes (encode-coding-string (prin1-to-string contents) 'utf-8))
-                   (* 32 (+ (length tools) (length entries))))))
+         (session (plist-get request :session))
+         (calibration (and (benedict-session-p session) (benedict-model-p model)
+                           (benedict-compact-calibration session request)))
+         (input (benedict-context-estimate measurement calibration)))
     (list :input input :reserve benedict-budget-output-reserve
           :total (+ input benedict-budget-output-reserve)
-          :window window :unknown (not known))))
+          :window (or known benedict-budget-context-fallback-window)
+          :unknown (not known)
+          :raw (plist-get measurement :tokens)
+          :calibrated (and calibration t))))
 
 (defun benedict-budget-session-estimate (session)
   "Return a copy of SESSION's most recent prepared context estimate, or nil.
@@ -170,7 +162,8 @@ recorded after the latest compaction reports usable usage, `:source' is
 `provider' and `:used', `:input', `:cache-read', `:cache-write', `:output'
 and `:extras' are those of `benedict-session-usage'.  Otherwise `:source'
 is `estimate', `:used' is the `:input' of `benedict-budget-estimate' over
-`benedict-compact-context-path', and the components are nil.  `:reserve'
+`benedict-compact-context-path', corrected by usage from before compaction,
+and the components are nil.  `:reserve'
 is `benedict-budget-output-reserve' and is not part of `:used'.
 
 `:window' is the model's context window, or the fallback window with
@@ -242,8 +235,10 @@ unregistered tool."
 (defun benedict-budget--prepare (request next _fail)
   "Guard REQUEST before dispatch, passing it to NEXT when within budget.
 Signal `benedict-budget-exhausted' after a visible note when over budget."
+  (benedict-budget--check-settings)
   (let* ((session (plist-get request :session))
-         (estimate (benedict-budget-estimate request))
+         (measurement (benedict-context-measure request))
+         (estimate (benedict-budget--estimate request measurement))
          (description (benedict-budget--context-description estimate))
          (total (plist-get estimate :total))
          (window (plist-get estimate :window))
@@ -267,7 +262,9 @@ Signal `benedict-budget-exhausted' after a visible note when over budget."
          session (concat description
                          "; warning: compact the idle session with M-x benedict-chat-compact or start a fresh session before reaching the limit"))
         (benedict-session-put session :benedict-budget-warned t))
-      (funcall next request))))
+      (funcall next (plist-put (copy-sequence request) :response-meta
+                               (append (plist-get request :response-meta)
+                                       (benedict-context-record measurement)))))))
   nil)
 
 (defun benedict-budget-attach (session)

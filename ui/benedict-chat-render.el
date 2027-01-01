@@ -121,6 +121,9 @@ vnode rather than a row."
               (vui-text (format "  (%s: %s)" stop-reason
                                 (or (benedict-entry-meta-get entry :error-message)
                                     "no message"))
+                        :face 'benedict-chat-error))
+            (when (benedict-session-entry-overflow-p entry)
+              (vui-text "  The provider refused this request as too large; compact the session with M-x benedict-chat-compact, start a fresh session or select a larger model."
                         :face 'benedict-chat-error)))))))
 
 ;;;; Header line

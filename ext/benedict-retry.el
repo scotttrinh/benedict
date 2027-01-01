@@ -169,8 +169,10 @@ Return non-nil when a retry was pending."
   (benedict-retry--cancel session t))
 
 (defun benedict-retry--on-run-end (session)
-  "Schedule SESSION when its terminal assistant entry satisfies policy."
+  "Schedule SESSION when its terminal assistant entry satisfies policy.
+A request refused as too large is never retried automatically."
   (if (and (benedict-retry-eligible-p session)
+           (not (benedict-session-entry-overflow-p (benedict-retry--head-entry session)))
            (not (memq 'benedict-budget-exhausted
                       (get (car-safe (benedict-session-last-error session))
                            'error-conditions))))

@@ -534,6 +534,16 @@ synthetic `fc_'-prefixed id derived from a hash of the call id."
     (should (equal (plist-get (plist-get body :reasoning) :effort) "high"))
     (should (equal (plist-get (plist-get body :text) :verbosity) "low"))))
 
+(ert-deftest benedict-api-openai-responses-marks-overflow-code ()
+  "A failed response with an overflow code is marked whatever its message."
+  (let* ((parser (funcall (benedict-api-make-parser (benedict-api-get 'openai-responses))))
+         (event (car (funcall parser
+                              '(:event "response.failed"
+                                :data "{\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Nope\"}}}")))))
+    (should (equal "Nope" (plist-get event :message)))
+    (should (benedict-provider-context-overflow-p
+             (plist-get event :message) (plist-get event :error-data)))))
+
 (provide 'benedict-api-openai-responses-test)
 
 ;;; benedict-api-openai-responses-test.el ends here

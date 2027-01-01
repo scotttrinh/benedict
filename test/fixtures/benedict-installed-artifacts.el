@@ -928,7 +928,7 @@
   "Register the small model and tool profile with scripted TURNS."
   (let* ((script (benedict-provider-fake-script turns))
          (model (benedict-provider-fake-model script :id "installed-compact-small"
-                                              :context-window 3300)))
+                                              :context-window 5000)))
     (benedict-deftool installed-compact-tool :parameters nil :sync t
       :handler (lambda (_) (benedict-tool-result :content "compact tool result")))
     (cons model script)))
@@ -973,7 +973,7 @@
            (session workspace)
            (buffer (benedict-chat-for-session session)))
       (benedict-skills-load session "installed-helper")
-      (dolist (prompt (list (make-string 1400 ?a) (make-string 1400 ?b) "use the tool"))
+      (dolist (prompt (list (make-string 8000 ?a) (make-string 8000 ?b) "use the tool"))
         (with-current-buffer buffer (benedict-chat-send prompt))
         (benedict-installed-artifacts--drain))
       (with-current-buffer buffer
@@ -984,12 +984,12 @@
       (should (= 4 (length (benedict-provider-fake-requests big-script))))
       (with-current-buffer buffer (benedict-chat-switch-model small))
       (should (eq small (benedict-session-model session)))
-      (with-current-buffer buffer (benedict-chat-send "continue after switch"))
+      (with-current-buffer buffer (benedict-chat-send (concat "continue after switch " (make-string 8000 ?c))))
       (benedict-installed-artifacts--drain)
       (should-not (benedict-provider-fake-requests script))
       (should (eq 'benedict-budget-context-exhausted
                   (car (benedict-session-last-error session))))
-      (should (> (plist-get (benedict-budget-session-estimate session) :total) 3300))
+      (should (> (plist-get (benedict-budget-session-estimate session) :total) 5000))
       (should-not (benedict-retry-pending-p session))
       (with-current-buffer buffer
         (should (string-search "context limit reached" (buffer-string))))
@@ -1015,7 +1015,7 @@
         (should (= 2 (length (benedict-provider-fake-requests script))))
         (dolist (request (benedict-provider-fake-requests script))
           (should-not (plist-get request :tools))
-          (should (<= (plist-get (benedict-budget-estimate request) :total) 3300)))
+          (should (<= (plist-get (benedict-budget-estimate request) :total) 5000)))
         (should-not (equal head (benedict-session-head session)))
         (with-temp-file (expand-file-name "compact-state" user-emacs-directory)
           (prin1 (list (benedict-session-id session) head old
@@ -1057,9 +1057,9 @@
            (entries (plist-get request :entries))
            (records (benedict-installed-artifacts--branch-record entries))
            (texts (mapcar #'benedict-entry-text entries)))
-      (should (<= (plist-get (benedict-budget-estimate request) :total) 3300))
+      (should (<= (plist-get (benedict-budget-estimate request) :total) 5000))
       (should (= 1 (cl-count "FIXTURE SUMMARY" texts :test #'equal)))
-      (should-not (member (make-string 1400 ?a) texts))
+      (should-not (member (make-string 8000 ?a) texts))
       (should (= 1 (cl-count "recent tool response" texts :test #'equal)))
       (dolist (rule '("INSTALLED PROJECT RULE" "INSTALLED SKILL RULE"))
         (with-temp-buffer

@@ -116,6 +116,8 @@ block type turns a rendering gap into an apparent gap in the transcript."
               (format "\n[%s: %s]" stop-reason
                       (or (benedict-entry-meta-get entry :error-message)
                           "no message")))
+            (when (benedict-session-entry-overflow-p entry)
+              "\n[The provider refused this request as too large; compact the session, start a fresh session or select a larger model]")
             "\n")))
 
 ;;;; Hook handlers

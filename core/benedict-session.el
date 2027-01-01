@@ -673,6 +673,98 @@ rates as 0, or nil when the model has no usable rate."
                                      sum (* total (or price 0)))
                             1000000.0)))))))
 
+(defun benedict-session-entry-input-tokens (entry)
+  "Return the input tokens ENTRY's provider reported, cached ones included.
+Return nil when ENTRY is not an assistant entry or reports no positive count."
+  (when-let* ((usage (benedict-session--entry-usage entry)))
+    (let ((total (cl-loop for key in '(:input :cache-read :cache-write)
+                          sum (or (benedict-session--tokens usage key) 0))))
+      (and (> total 0) total))))
+
+(defun benedict-session-entry-overflow-p (entry)
+  "Return non-nil when assistant ENTRY failed because its request was too large.
+See `benedict-provider-context-overflow-p'."
+  (and (benedict-entry-p entry)
+       (benedict-entry-assistant-p entry)
+       (proper-list-p (benedict-entry-meta entry))
+       (eq (benedict-entry-meta-get entry :stop-reason) 'error)
+       (benedict-provider-context-overflow-p
+        (benedict-entry-meta-get entry :error-message)
+        (benedict-entry-meta-get entry :error-data))))
+
+;;;; Request size
+
+(defun benedict-request-text-bytes (value)
+  "Return the UTF-8 size of VALUE as text sent to a model.
+Strings count their bytes, nil counts nothing, and other values count their
+printed form, unaffected by ambient printer settings."
+  (cond
+   ((null value) 0)
+   ((stringp value) (string-bytes value))
+   ((symbolp value) (string-bytes (symbol-name value)))
+   (t (let ((print-length nil) (print-level nil) (print-circle nil)
+            (print-escape-multibyte nil) (print-escape-newlines nil))
+        (string-bytes (prin1-to-string value))))))
+
+(defun benedict-request-opaque-id (payload)
+  "Return a short, stable identifier for the opaque PAYLOAD."
+  (substring (secure-hash 'sha256 (if (stringp payload) payload
+                                    (prin1-to-string payload)))
+             0 16))
+
+(defun benedict-request--measure-canonical (request tools)
+  "Measure REQUEST and its resolved TOOLS from canonical content."
+  (let ((bytes (benedict-request-text-bytes (plist-get request :system-prompt)))
+        (items 0) opaque)
+    (cl-labels ((add (value) (cl-incf bytes (benedict-request-text-bytes value)))
+                (block (block)
+                  (pcase (benedict-block-type block)
+                    ('text (add (plist-get block :text)))
+                    ('thinking (add (plist-get block :thinking)))
+                    ('image (push (benedict-request-opaque-id (plist-get block :data))
+                                  opaque))
+                    ('tool-call (add (plist-get block :name))
+                                (add (plist-get block :arguments)))
+                    ('tool-result
+                     (let ((content (plist-get block :content)))
+                       (if (and (consp content) (consp (car content)))
+                           (mapc #'block content)
+                         (add content)))))))
+      (dolist (tool tools)
+        (cl-incf items)
+        (add (benedict-tool-id tool))
+        (add (benedict-tool-description tool))
+        (add (benedict-tool-schema tool)))
+      (dolist (entry (plist-get request :entries))
+        (when (and (benedict-entry-context-p entry)
+                   (not (and (benedict-entry-assistant-p entry)
+                             (memq (benedict-entry-meta-get entry :stop-reason)
+                                   '(error aborted)))))
+          (cl-incf items)
+          (mapc #'block (benedict-entry-content entry)))))
+    (list :bytes bytes :items items :opaque (nreverse opaque))))
+
+(defun benedict-request-measure (request)
+  "Return the size of what canonical REQUEST sends, as a plist.
+The model's wire API measures it when that API has a `measure' function,
+whose documentation describes the result.  Otherwise, or when that function
+signals, measure the canonical content, skipping entries that are not sent.
+Signal `benedict-tool-unknown' for an unregistered tool id."
+  (let* ((tools (benedict-tool-resolve (plist-get request :tools)))
+         (model (plist-get request :model))
+         (api (and (benedict-model-p model) (benedict-api-get (benedict-model-api model))))
+         (measure (and api (benedict-api-measure api)))
+         (size (and measure
+                    (condition-case nil
+                        (funcall measure
+                                 (plist-put (copy-sequence request) :tools tools)
+                                 model)
+                      (error nil)))))
+    (if (and (proper-list-p size) (natnump (plist-get size :bytes))
+             (natnump (plist-get size :items)) (proper-list-p (plist-get size :opaque)))
+        size
+      (benedict-request--measure-canonical request tools))))
+
 ;;;; Queues
 
 ;; The queue slots stay plain lists of content.  Each id is bound to the cons

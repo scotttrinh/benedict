@@ -62,7 +62,7 @@
                 (let* ((session stored-session)
                        (store (benedict-store-for-session session))
                        (id (benedict-session-id session))
-                       (old (benedict-compact-test--append session 'user (make-string 2000 ?x)))
+                       (old (benedict-compact-test--append session 'user (make-string 8000 ?x)))
                        (note (benedict-compact-test--append session 'note "remember" '(:context t)))
                        (call (benedict-compact-test--append
                               session 'assistant (list (benedict-block-tool-call "c" 'tool nil))))
@@ -483,7 +483,7 @@
                 (let* ((session stored-session)
                        (store (benedict-store-for-session session))
                        (old (benedict-compact-test--append session 'user "old"))
-                       (suffix (benedict-compact-test--append session 'assistant (make-string 1500 ?z))))
+                       (suffix (benedict-compact-test--append session 'assistant (make-string 6000 ?z))))
                   (benedict-store-publish-summary
                    store (copy-tree (benedict-store-cursor store)) (benedict-entry-id suffix)
                    (list (benedict-entry-id old)) (list (benedict-entry-id suffix)) nil
@@ -773,38 +773,199 @@
               (when stored-session (benedict-store-close-session stored-session))
               (delete-directory root t))))))))
 
-(ert-deftest benedict-compact-manual-bounded-prefix-and-pairs ()
-  "An oversized history uses a smaller prefix and leaves tool pairs intact."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir store-dir
-      (benedict-test-with-manual-defer
-        (let* ((root (make-temp-file "benedict-manual-bounded-" t))
-               (script (benedict-provider-fake-script '(((:text "summary")))))
-               (model (benedict-provider-fake-model script :id "bounded"))
-               (benedict-compact-preserve-entries 1)
-               (benedict-compact-input-limit 800) stored-session status)
-          (unwind-protect
-              (progn
-                (setq stored-session (benedict-distro-new-session
-                                 :directory root :model model :configure #'benedict-compact-test--configure))
-                (let* ((session stored-session)
-                       (_old (benedict-compact-test--append session 'user "old"))
-                       (call (benedict-compact-test--append session 'assistant
-                              (list (benedict-block-tool-call "pair" 'tool nil))))
-                       (result (benedict-compact-test--append session 'tool-result
-                                (list (benedict-block-tool-result "pair" 'tool "ok"))))
-                       (large (benedict-compact-test--append session 'user (make-string 5000 ?x)))
-                       (_tail (benedict-compact-test--append session 'user "tail")))
-                  (benedict-compact-start session (lambda (value) (setq status value)))
-                  (benedict-test-drain)
-                  (should (eq (car status) 'success))
-                  (let* ((metadata (benedict-entry-meta-get (cadr status) :benedict-store-compaction))
-                         (suffix (plist-get metadata :suffix-ids)))
-                    (should (member (benedict-entry-id large) suffix))
-                    (should (eq (and (member (benedict-entry-id call) suffix) t)
-                                (and (member (benedict-entry-id result) suffix) t))))))
-            (when stored-session (benedict-store-close-session stored-session))
-            (delete-directory root t)))))))
+(defmacro benedict-compact-test--with-session (turns &rest body)
+  "Run BODY with a stored SESSION whose MODEL replays TURNS from SCRIPT."
+  (declare (indent 1))
+  `(benedict-test-with-clean-registries
+     (benedict-test-with-store-dir store-dir
+       (benedict-test-with-manual-defer
+         (let* ((benedict-compact-preserve-entries 1)
+                (benedict-budget-output-reserve 100)
+                (script (benedict-provider-fake-script ,turns))
+                (model (benedict-provider-fake-model script :id "sized" :context-window 2000))
+                (session (benedict-store-new-session
+                          :directory store-dir :model model
+                          :setup #'benedict-compact-attach)))
+           (ignore script)
+           (unwind-protect (progn ,@body)
+             (benedict-store-close-session session)))))))
+
+(defun benedict-compact-test--run (session)
+  "Compact SESSION to completion and return the outcome."
+  (let (status)
+    (benedict-compact-start session (lambda (value) (setq status value)))
+    (benedict-test-drain)
+    status))
+
+(defun benedict-compact-test--inputs (script)
+  "Return the summary input text of every request SCRIPT received."
+  (mapcar (lambda (request) (benedict-entry-text (car (plist-get request :entries))))
+          (benedict-provider-fake-requests script)))
+
+(defun benedict-compact-test--ids (summary key)
+  "Return the ids SUMMARY records under KEY."
+  (plist-get (benedict-entry-meta-get summary :benedict-store-compaction) key))
+
+(ert-deftest benedict-compact-sizes-requests-from-the-window ()
+  "A large window takes history far beyond a fixed small cap in one request."
+  (benedict-compact-test--with-session '(((:text "summary")))
+    (setf (benedict-model-context-window model) 1000000)
+    (dotimes (_ 4) (benedict-compact-test--append session 'user (make-string 100000 ?x)))
+    (benedict-compact-test--append session 'user "tail")
+    (should (eq 'success (car (benedict-compact-test--run session))))
+    (should (= 1 (length (benedict-provider-fake-requests script))))))
+
+(ert-deftest benedict-compact-folds-oversized-history-in-order ()
+  "History beyond the window is summarized through several bounded requests."
+  (benedict-compact-test--with-session
+      (cl-loop for i below 12 collect `((:text ,(format "SUMMARY-%d" i))))
+    (let* ((ids (cl-loop for i below 6
+                         collect (benedict-entry-id
+                                  (benedict-compact-test--append
+                                   session 'user (concat (format "MARK%d" i) (make-string 3000 ?x))))))
+           (tail (benedict-compact-test--append session 'user "tail"))
+           (status (benedict-compact-test--run session))
+           (inputs (benedict-compact-test--inputs script))
+           (all (string-join inputs "\n")))
+      (should (eq 'success (car status)))
+      (should (> (length inputs) 1))
+      (should (equal (benedict-entry-text (cadr status))
+                     (format "SUMMARY-%d" (1- (length inputs)))))
+      (should (equal ids (benedict-compact-test--ids (cadr status) :replaced-ids)))
+      (should (equal (list (benedict-entry-id tail))
+                     (benedict-compact-test--ids (cadr status) :suffix-ids)))
+      (cl-loop for input in (cdr inputs) for i from 0
+               do (should (string-search (format "SUMMARY-%d" i) input)))
+      (dotimes (i 5)
+        (should (< (string-search (format "MARK%d" i) all)
+                   (string-search (format "MARK%d" (1+ i)) all))))
+      (dolist (request (benedict-provider-fake-requests script))
+        (should (<= (plist-get (benedict-budget-estimate request) :total) 2000))))))
+
+(ert-deftest benedict-compact-sends-one-oversized-entry-in-pieces ()
+  "A single entry larger than the window is summarized whole, in pieces."
+  (benedict-compact-test--with-session (make-list 12 '((:text "summary")))
+    (benedict-compact-test--append session 'user (make-string 9000 ?é))
+    (benedict-compact-test--append session 'user "tail")
+    (should (eq 'success (car (benedict-compact-test--run session))))
+    (let ((inputs (benedict-compact-test--inputs script)))
+      (should (> (length inputs) 1))
+      (should (= 9000 (cl-count ?é (string-join inputs))))
+      (dolist (request (benedict-provider-fake-requests script))
+        (should (<= (plist-get (benedict-budget-estimate request) :total) 2000))))))
+
+(ert-deftest benedict-compact-request-cap-keeps-pairs-intact ()
+  "At the request cap, only whole covered groups are replaced."
+  (let ((benedict-compact-input-limit 800)
+        (benedict-compact-max-requests 1))
+    (benedict-compact-test--with-session '(((:text "summary")))
+      (let* ((old (benedict-compact-test--append session 'user "old"))
+             (call (benedict-compact-test--append
+                    session 'assistant (list (benedict-block-tool-call "pair" 'tool nil))))
+             (result (benedict-compact-test--append
+                      session 'tool-result
+                      (list (benedict-block-tool-result "pair" 'tool (make-string 2000 ?x))))))
+        (benedict-compact-test--append session 'user "tail")
+        (let ((status (benedict-compact-test--run session)))
+          (should (eq 'success (car status)))
+          (should (= 1 (length (benedict-provider-fake-requests script))))
+          (should (equal (list (benedict-entry-id old))
+                         (benedict-compact-test--ids (cadr status) :replaced-ids)))
+          (dolist (entry (list call result))
+            (should (member (benedict-entry-id entry)
+                            (benedict-compact-test--ids (cadr status) :suffix-ids)))))))))
+
+(ert-deftest benedict-compact-later-failure-or-cancel-publishes-nothing ()
+  "Losing a later summary request leaves the original head."
+  (dolist (case '(failure cancel))
+    (let ((benedict-compact-input-limit 800))
+      (benedict-compact-test--with-session
+          (list '((:text "partial"))
+                (if (eq case 'failure) '((:error :reason error :message "down"))
+                  '((:text "never"))))
+        (dotimes (_ 3) (benedict-compact-test--append session 'user (make-string 500 ?x)))
+        (let ((head (benedict-session-head session)) status)
+          (benedict-compact-start session (lambda (value) (setq status value)))
+          (should (benedict-test-run-until
+                   (lambda () (= 2 (length (benedict-provider-fake-requests script))))))
+          (when (eq case 'cancel) (should (benedict-compact-cancel session)))
+          (benedict-test-drain)
+          (should (eq (car status) (if (eq case 'cancel) 'cancelled 'error)))
+          (should (equal head (benedict-session-head session))))))))
+
+(ert-deftest benedict-compact-retries-refused-summary-smaller ()
+  "A summary request refused as too large is retried in smaller parts."
+  (benedict-compact-test--with-session
+      (cons '((:error :reason error :message "maximum context length exceeded"))
+            (make-list 6 '((:text "summary"))))
+    (dotimes (_ 4) (benedict-compact-test--append session 'user (make-string 1000 ?x)))
+    (benedict-compact-test--append session 'user "tail")
+    (should (eq 'success (car (benedict-compact-test--run session))))
+    (let ((inputs (benedict-compact-test--inputs script)))
+      (should (>= (length inputs) 3))
+      (dolist (input (cdr inputs))
+        (should (<= (length input) (/ (length (car inputs)) 2))))))
+  (benedict-compact-test--with-session
+      (make-list 12 '((:error :reason error :message "prompt is too long")))
+    (benedict-compact-test--append session 'user (make-string 4000 ?x))
+    (benedict-compact-test--append session 'user "tail")
+    (let ((head (benedict-session-head session)))
+      (should (eq 'error (car (benedict-compact-test--run session))))
+      (should (= 4 (length (benedict-provider-fake-requests script))))
+      (should (equal head (benedict-session-head session))))))
+
+(ert-deftest benedict-compact-respects-an-earlier-refusal ()
+  "After the provider refused a conversation, summary requests stay below it."
+  (benedict-compact-test--with-session
+      (cons '((:error :reason error :message "context_length_exceeded"))
+            (make-list 8 '((:text "summary"))))
+    (setf (benedict-model-context-window model) 100000)
+    (benedict-budget-attach session)
+    (dotimes (_ 4) (benedict-compact-test--append session 'user (make-string 2000 ?x)))
+    (benedict-session-submit session "go")
+    (benedict-test-drain)
+    (should (= 1 (length (benedict-provider-fake-requests script))))
+    (let ((refused (plist-get (benedict-budget-session-estimate session) :input)))
+      (should (eq 'success (car (benedict-compact-test--run session))))
+      (should (> (length (benedict-provider-fake-requests script)) 2))
+      (dolist (request (cdr (benedict-provider-fake-requests script)))
+        (should (< (plist-get (benedict-budget-estimate request) :input) refused))))))
+
+(ert-deftest benedict-compact-leaves-out-reasoning-and-opaque-data ()
+  "Summarizers read the conversation without reasoning, signatures or images."
+  (benedict-compact-test--with-session '(((:text "summary")))
+    (benedict-compact-test--append
+     session 'user (list (benedict-block-text "QUESTION")
+                         (benedict-block-image "IMAGEDATA" "image/png")))
+    (benedict-compact-test--append
+     session 'assistant (list (benedict-block-thinking
+                               "MUSING" :signature '(:item-id "rs" :encrypted-content "CIPHER"))
+                              (benedict-block-text "ANSWER")))
+    (benedict-compact-test--append session 'assistant "PARTIAL" '(:stop-reason error))
+    (benedict-compact-test--append session 'user "tail")
+    (should (eq 'success (car (benedict-compact-test--run session))))
+    (let ((input (car (benedict-compact-test--inputs script))))
+      (dolist (kept '("QUESTION" "ANSWER")) (should (string-search kept input)))
+      (dolist (gone '("IMAGEDATA" "MUSING" "CIPHER" "PARTIAL"))
+        (should-not (string-search gone input))))))
+
+(ert-deftest benedict-compact-synchronous-chunks-complete-once ()
+  "A provider answering every part synchronously still completes once."
+  (let ((benedict-compact-input-limit 800))
+    (benedict-compact-test--with-session nil
+      (dotimes (_ 4) (benedict-compact-test--append session 'user (make-string 500 ?x)))
+      (let (results (calls 0))
+        (cl-letf (((symbol-function 'benedict-provider-stream)
+                   (lambda (_model _request handler)
+                     (cl-incf calls)
+                     (funcall handler '(:type :block-start :index 0 :block-type text))
+                     (funcall handler '(:type :block-delta :index 0 :delta "s"))
+                     (funcall handler '(:type :done :reason stop))
+                     (funcall handler '(:type :done :reason stop))
+                     #'ignore)))
+          (benedict-compact-start session (lambda (value) (push value results))))
+        (should (= 3 calls))
+        (should (equal '(success) (mapcar #'car results)))))))
 
 (ert-deftest benedict-compact-manual-repeated-does-not-resummarize-inherited-suffix ()
   "A later summary excludes the old suffix which reconstruction retains."

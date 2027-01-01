@@ -541,6 +541,25 @@ the turn it belongs to had closed."
         (benedict-test-drain)
         (should-not (benedict-api-stream-test-events cell))))))
 
+(ert-deftest benedict-api-stream-classifies-context-overflow ()
+  "Refusals for size are marked; rate limits and other failures are not."
+  (dolist (case '((413 "" t)
+                  (400 "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Nope\"}}" t)
+                  (400 "{\"error\":{\"message\":\"prompt is too long: 9 > 8\"}}" t)
+                  (400 "{\"error\":{\"message\":\"bad field\"}}" nil)
+                  (429 "{\"error\":{\"message\":\"too many input tokens\"}}" nil)
+                  (503 "maximum context length" nil)))
+    (benedict-api-stream-test--with-registrations
+      (benedict-api-stream-test--collecting cell
+        (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
+        (benedict-api-stream-test--finish (list :status (car case) :body (cadr case)))
+        (benedict-test-drain)
+        (let ((event (benedict-api-stream-test--terminal
+                      (benedict-api-stream-test-events cell))))
+          (should (eq (nth 2 case)
+                      (benedict-provider-context-overflow-p
+                       (plist-get event :message) (plist-get event :error-data)))))))))
+
 (provide 'benedict-api-stream-test)
 
 ;;; benedict-api-stream-test.el ends here

@@ -90,6 +90,14 @@ lowering its entries to this protocol's wire shape happens here.")
 The parser is a closure of (SSE-EVENT) returning a list of normalized
 events.  Its closure may retain partial JSON, block indexes, reasoning ids, and
 other state for that stream.")
+  (measure nil
+           :documentation "Optional function of (REQUEST MODEL) measuring what is sent.
+Return a plist with `:bytes', the UTF-8 bytes of text the built request
+carries, `:items', the number of messages and tools it carries, and
+`:opaque', an ordered list of short strings identifying payloads whose
+token cost their length does not show, such as images and encrypted
+reasoning.  Opaque payloads are left out of `:bytes'.  Call through
+`benedict-request-measure'.")
   (meta nil
         :documentation "Property list of adapter-defined attributes."))
 
@@ -133,8 +141,8 @@ Return non-nil when an API was removed."
   "Define and register the wire API NAME.
 
 BODY is a plist accepting `:name', `:endpoint', `:headers', `:build',
-`:make-parser', and `:meta', with the meanings given by the `benedict-api'
-slot documentation.
+`:make-parser', `:measure', and `:meta', with the meanings given by the
+`benedict-api' slot documentation.
 
   (benedict-defapi openai-responses
     :name        \"OpenAI Responses\"
@@ -397,6 +405,10 @@ REQUEST is the canonical plist the kernel assembles, after
 ENTRIES are canonical `benedict-entry' structs.  The API adapter converts them
 to its wire format.
 
+A filter may add `:response-meta', a plist the kernel records in the metadata
+of the assistant entry answering this request.  Keys the kernel owns are
+ignored.
+
 HANDLER receives event plists in the vocabulary of SPEC-001 7.3:
 
   (:type :start)
@@ -404,7 +416,11 @@ HANDLER receives event plists in the vocabulary of SPEC-001 7.3:
   (:type :block-delta :index 0 :delta \"Hel\")
   (:type :block-end   :index 0)
   (:type :done  :reason stop|length|tool-use :usage PLIST :response-id ID)
-  (:type :error :reason error|aborted :message STRING)
+  (:type :error :reason error|aborted :message STRING :error-data PLIST)
+
+`:error-data' is optional.  `:context-overflow t' in it marks a request the
+provider refused as too large; test for that with
+`benedict-provider-context-overflow-p'.
 
 A stream ends with exactly one `:done' or `:error' event.  Request, model, and
 network failures must become terminal `:error' events rather than signalled
@@ -427,6 +443,34 @@ Signal `benedict-provider-no-transport' when MODEL's provider has no
      (t
       (signal 'benedict-provider-no-transport
               (list (benedict-provider-id provider) (benedict-model-api model)))))))
+
+;;;; Context overflow
+
+(defconst benedict-provider--overflow-regexp
+  (regexp-opt '("context_length_exceeded" "context_window_exceeded"
+                "exceeds the context window" "exceeded the context window"
+                "exceeds the model's context" "maximum context length"
+                "maximum prompt length" "input is too long"
+                "prompt is too long" "too many input tokens"
+                "exceeds the maximum number of tokens"
+                "input token count exceeds" "request_too_large"
+                "request entity too large" "payload too large"))
+  "Phrases providers use when a request is larger than they accept.")
+
+(defun benedict-provider-context-overflow-p (message &optional error-data)
+  "Return non-nil when a provider failure says the request was too large.
+MESSAGE is the failure text and ERROR-DATA its optional `:error-data' plist.
+A `:context-overflow' key in ERROR-DATA decides; otherwise MESSAGE is matched
+against the phrases providers commonly use.  Rate limits never match."
+  (let ((data (and (proper-list-p error-data) (cl-evenp (length error-data))
+                   error-data)))
+    (if (plist-member data :context-overflow)
+        (and (plist-get data :context-overflow) t)
+      (and (stringp message)
+           (let ((case-fold-search t))
+             (and (string-match-p benedict-provider--overflow-regexp message)
+                  (not (string-match-p "rate.?limit\\|per min\\|tokens per" message))))
+           t))))
 
 (provide 'benedict-provider)
 

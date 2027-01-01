@@ -9,8 +9,10 @@ a tool-turn stop.  This does not override the context limit.
 
 Before every provider dispatch, after request preparation, the installed budget
 estimates the final prompt, tool names, descriptions and schemas, and retained
-entries.  It counts one estimated token per UTF-8 byte of their printed canonical
-representation, plus 32 per tool or entry.  It reserves 4096 tokens for output,
+entries.  It measures the content the wire API would send, at one token per four
+UTF-8 bytes plus eight per tool or message.  Once the same model has reported
+input usage, that report corrects later estimates; the measurement is saved with
+each response, so the correction survives a resume.  It reserves 4096 tokens for output,
 warns when crossing 70% of the model window, and stops when the estimate plus
 reserve exceeds that window.  A warning is emitted once while above the threshold;
 it re-arms when a later prepared request falls below it.  An unknown model window
@@ -25,6 +27,18 @@ Chat's header ring shows =benedict-budget-context-stats=, which prefers
 provider-reported usage and otherwise estimates.  A
 local budget stop is not automatically retried.  Use =M-x benedict-chat-compact=,
 start a fresh session or choose a larger model when the context limit is reached.
+Benedict never compacts on its own.
+
+A request the provider refuses as too large is not retried automatically, and
+frontends suggest the same remedies.  =benedict-session-entry-overflow-p= tests
+for one.  A custom transport can mark it with =(:context-overflow t)= in
+=:error-data=.
+
+Manual compaction sizes each summary request to the model's window.  History
+too large for one request goes through several, and one summary is published
+when all succeed.  =benedict-compact-max-requests= (12) bounds how many are
+sent, =benedict-compact-summary-limit= (48000 bytes) bounds a summary, and
+=benedict-compact-input-limit= optionally caps the bytes of each request.
 
 Change defaults in your Emacs configuration, for example:
 
@@ -412,6 +426,7 @@ the base registration:
     :endpoint (benedict-api-endpoint base)
     :headers (benedict-api-headers base)
     :make-parser (benedict-api-make-parser base)
+    :measure (benedict-api-measure base)
     :build (lambda (request model)
              (let ((body (json-parse-string
                           (funcall (benedict-api-build base) request model)
@@ -419,6 +434,10 @@ the base registration:
                (json-serialize
                 (plist-put body :my-option "enabled"))))))
 #+end_src
+
+The optional =:measure= slot reports the size of what =:build= sends, so
+context estimates skip content the adapter leaves out.  Without it, estimates
+use the canonical entries.
 
 *Cancel cleanup.* Own cleanup in session state, clear it before invoking the
 callback, and make the callback idempotent.  Only =benedict-session-abort=

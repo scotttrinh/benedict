@@ -67,7 +67,7 @@
      :feature benedict-store :files ("ext/benedict-store.el")
      :requires ((emacs "29.1") (benedict "0.1.0") (benedict-recovery "0.1.0")))
     (benedict-compact
-     :feature benedict-compact :files ("ext/benedict-compact.el")
+     :feature benedict-compact :files ("ext/benedict-context.el" "ext/benedict-compact.el")
      :requires ((emacs "29.1") (benedict "0.1.0") (benedict-store "0.1.0")))
     (benedict-budget
      :feature benedict-budget :files ("ext/benedict-budget.el")

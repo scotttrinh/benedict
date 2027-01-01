@@ -214,12 +214,15 @@ The default `coding` profile offers `artifact-read`, `describe`, `edit-file`,
 It does not include `eval-elisp`. The finite tool-turn budget defaults to 20;
 after that stop, submit new user input with `C-c C-s` to continue. A retry
 alone does not reset it. Context estimates are available via
-`benedict-budget-session-estimate` and are not exact provider token counts;
+`benedict-budget-session-estimate`. They are corrected by the usage the
+provider reported but are not exact counts;
 chat adds a warning to the transcript at the threshold. The header's context
 ring uses provider-reported usage when available and an estimate otherwise;
 hover over it for the breakdown. Use `C-c C-k` for manual
 compaction, or start a fresh session or choose a
-larger model (`C-c C-m`) if the hard context budget is exhausted.
+larger model (`C-c C-m`) if the hard context budget is exhausted or the
+provider refuses a request as too large. Benedict does not compact
+automatically. A long history may take several summary requests.
 
 ## Local profiles
 

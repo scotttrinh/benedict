@@ -51,7 +51,8 @@
 
 (package! benedict-compact
   :recipe (:host github :repo "scotttrinh/benedict" :branch "main"
-           :files ("ext/benedict-compact.el")))
+           :files ("ext/benedict-context.el"
+                   "ext/benedict-compact.el")))
 
 (package! benedict-budget
   :recipe (:host github :repo "scotttrinh/benedict" :branch "main"

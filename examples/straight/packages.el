@@ -51,7 +51,8 @@
 
 (straight-use-package
  '(benedict-compact :type git :host github :repo "scotttrinh/benedict" :branch "main"
-   :files ("ext/benedict-compact.el")))
+   :files ("ext/benedict-context.el"
+           "ext/benedict-compact.el")))
 
 (straight-use-package
  '(benedict-budget :type git :host github :repo "scotttrinh/benedict" :branch "main"

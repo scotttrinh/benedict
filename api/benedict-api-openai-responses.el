@@ -53,6 +53,7 @@
 (require 'benedict-provider)
 (require 'benedict-message)
 (require 'benedict-api-transform)
+(require 'benedict-session)
 (require 'benedict-api-stream)
 
 ;;;; Configuration
@@ -230,6 +231,38 @@ matches.  See SPEC-001 7.8.5."
         :description (or (benedict-tool-description tool) "")
         :parameters (benedict-tool-schema tool)))
 
+(defun benedict-api-openai-responses--measure (request model)
+  "Measure the content this adapter would send for REQUEST to MODEL.
+See the `measure' slot of `benedict-api'.  Same-origin reasoning travels only
+as an item id or as encrypted content, so its visible text costs nothing."
+  (let ((bytes (benedict-request-text-bytes (plist-get request :system-prompt)))
+        (items 0) opaque)
+    (cl-flet ((add (value) (cl-incf bytes (benedict-request-text-bytes value)))
+              (hide (value) (push (benedict-request-opaque-id value) opaque)))
+      (dolist (tool (plist-get request :tools))
+        (let ((item (benedict-api-openai-responses--tool-item tool)))
+          (cl-incf items)
+          (add (plist-get item :name))
+          (add (plist-get item :description))
+          (add (json-serialize (plist-get item :parameters) :false-object :false))))
+      (dolist (entry (benedict-api-lower (plist-get request :entries) model))
+        (dolist (item (benedict-api-openai-responses--entry-items entry))
+          (cl-incf items)
+          (pcase (plist-get item :type)
+            ("message"
+             (seq-doseq (part (plist-get item :content))
+               (if (equal (plist-get part :type) "input_image")
+                   (hide (plist-get part :image_url))
+                 (add (plist-get part :text)))))
+            ("reasoning"
+             (when-let* ((encrypted (plist-get item :encrypted_content)))
+               (hide encrypted)))
+            ("function_call"
+             (add (plist-get item :name))
+             (add (plist-get item :arguments)))
+            ("function_call_output" (add (plist-get item :output)))))))
+    (list :bytes bytes :items items :opaque (nreverse opaque))))
+
 ;;;; The parser
 
 ;; A closure holding mutable state.  The two state pieces are what the spike
@@ -311,9 +344,7 @@ SET-TOOL-CALL, and GET-TOOL-CALL update or read the remaining state."
      (list (benedict-api-openai-responses--done-event
             json response-id get-tool-call 'length)))
     ("response.failed"
-     (list (list :type :error
-                 :reason 'error
-                 :message (benedict-api-openai-responses--failed-message json))))
+     (list (benedict-api-openai-responses--failed-event json)))
     (_ nil)))
 
 ;;;;; Item lifecycle
@@ -462,6 +493,16 @@ neither is inferred from — see SPEC-001 7.4."
          (message (and error (plist-get error :message))))
     (or message "The model reported a failure")))
 
+(defun benedict-api-openai-responses--failed-event (json)
+  "Return the terminal `:error' event for response.failed JSON."
+  (let* ((message (benedict-api-openai-responses--failed-message json))
+         (response (plist-get json :response))
+         (error (and (listp response) (plist-get response :error)))
+         (code (and (listp error) (plist-get error :code))))
+    (append (list :type :error :reason 'error :message message)
+            (when (and (stringp code) (benedict-provider-context-overflow-p code))
+              (list :error-data (list :context-overflow t))))))
+
 ;;;;; Parsing helpers
 
 (defun benedict-api-openai-responses--parse-json (string)
@@ -507,6 +548,7 @@ arguments) rather than signalled."
   :endpoint #'benedict-api-openai-responses--endpoint
   :headers #'benedict-api-openai-responses--headers
   :build #'benedict-api-openai-responses--build
+  :measure #'benedict-api-openai-responses--measure
   :make-parser #'benedict-api-openai-responses--make-parser)
 
 (provide 'benedict-api-openai-responses)
