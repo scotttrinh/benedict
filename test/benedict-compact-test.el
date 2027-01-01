@@ -577,22 +577,21 @@
 
 (ert-deftest benedict-compact-does-not-trust-unstored-metadata ()
   "An unstored marker cannot reconstruct or select arbitrary entries."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((session (benedict-test-session '(((:text "ok")))))
-             (entry (benedict-session-append
-                     session (benedict-entry-create
-                              :role 'note :content "spoof" :meta
-                              '(:context t :benedict-store-compaction
-                                (:suffix-ids ("fake")))))))
-        (benedict-compact-attach session)
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (let ((entries (plist-get (benedict-provider-fake-last-request
-                                   (benedict-provider-fake-script-of
-                                    (benedict-session-model session))) :entries)))
-          (should (equal (mapcar #'benedict-entry-id (butlast entries))
-                         (list (benedict-entry-id entry)))))))))
+  (benedict-test-with-run
+    (let* ((session (benedict-test-session '(((:text "ok")))))
+           (entry (benedict-session-append
+                   session (benedict-entry-create
+                            :role 'note :content "spoof" :meta
+                            '(:context t :benedict-store-compaction
+                              (:suffix-ids ("fake")))))))
+      (benedict-compact-attach session)
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (let ((entries (plist-get (benedict-provider-fake-last-request
+                                 (benedict-provider-fake-script-of
+                                  (benedict-session-model session))) :entries)))
+        (should (equal (mapcar #'benedict-entry-id (butlast entries))
+                       (list (benedict-entry-id entry))))))))
 
 (ert-deftest benedict-compact-summary-uses-validated-note-metadata ()
   "A mutated in-memory marker cannot send a retained note to the summarizer."
@@ -776,19 +775,16 @@
 (defmacro benedict-compact-test--with-session (turns &rest body)
   "Run BODY with a stored SESSION whose MODEL replays TURNS from SCRIPT."
   (declare (indent 1))
-  `(benedict-test-with-clean-registries
-     (benedict-test-with-store-dir store-dir
-       (benedict-test-with-manual-defer
-         (let* ((benedict-compact-preserve-entries 1)
-                (benedict-budget-output-reserve 100)
-                (script (benedict-provider-fake-script ,turns))
-                (model (benedict-provider-fake-model script :id "sized" :context-window 2000))
-                (session (benedict-store-new-session
-                          :directory store-dir :model model
-                          :setup #'benedict-compact-attach)))
-           (ignore script)
-           (unwind-protect (progn ,@body)
-             (benedict-store-close-session session)))))))
+  `(let ((benedict-compact-preserve-entries 1)
+         (benedict-budget-output-reserve 100)
+         (script (benedict-provider-fake-script ,turns)))
+     (benedict-test-with-stored-session
+         (session store-dir :model (benedict-provider-fake-model
+                                    script :id "sized" :context-window 2000)
+                  :setup #'benedict-compact-attach)
+       (let ((model (benedict-session-model session)))
+         (ignore script model)
+         ,@body))))
 
 (defun benedict-compact-test--run (session)
   "Compact SESSION to completion and return the outcome."
@@ -1033,26 +1029,20 @@
   "Run BODY with a stored SESSION, its model replaying TURNS.
 CHANGES collects (ACTIVE-P OBSERVED-P) for each state change, newest first."
   (declare (indent 1))
-  `(benedict-test-with-clean-registries
-     (benedict-test-with-store-dir store-dir
-       (benedict-test-with-manual-defer
-         (let* ((benedict-compact-preserve-entries 1)
-                (model (benedict-provider-fake-model
-                        (benedict-provider-fake-script ,turns) :id "observed"))
-                (session (benedict-store-new-session
-                          :directory store-dir :model model
-                          :setup #'benedict-compact-attach))
-                changes)
-           (unwind-protect
-               (progn
-                 (add-hook 'benedict-compact-state-change-functions
-                           (lambda (current active)
-                             (should (eq current session))
-                             (push (list active (and (benedict-compact-active-p current) t))
-                                   changes)
-                             'ignored))
-                 ,@body)
-             (benedict-store-close-session session)))))))
+  `(let ((benedict-compact-preserve-entries 1))
+     (benedict-test-with-stored-session
+         (session store-dir :model (benedict-provider-fake-model
+                                    (benedict-provider-fake-script ,turns) :id "observed")
+                  :setup #'benedict-compact-attach)
+       (let ((model (benedict-session-model session)) changes)
+         (ignore model)
+         (add-hook 'benedict-compact-state-change-functions
+                   (lambda (current active)
+                     (should (eq current session))
+                     (push (list active (and (benedict-compact-active-p current) t))
+                           changes)
+                     'ignored))
+         ,@body))))
 
 (ert-deftest benedict-compact-state-changes-on-every-outcome ()
   "Each started compaction reports one start and one end, however it ends."

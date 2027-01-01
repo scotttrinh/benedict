@@ -28,15 +28,6 @@
   `(unwind-protect (progn (benedict-chat-install) ,@body)
      (benedict-chat-uninstall)))
 
-(defmacro benedict-chat-test--with-buffer (session-form &rest body)
-  "Bind `session' and `buffer' from SESSION-FORM and run BODY, then clean up."
-  (declare (indent 1) (debug t))
-  `(let* ((session ,session-form)
-          (buffer (benedict-chat-for-session session)))
-     (unwind-protect (progn ,@body)
-       (benedict-chat-detach session)
-       (when (buffer-live-p buffer) (kill-buffer buffer)))))
-
 (defun benedict-chat-test--text (buffer)
   "Return BUFFER's contents.  No flush: see this file's commentary."
   (with-current-buffer buffer (buffer-substring-no-properties
@@ -64,32 +55,28 @@
 
 (ert-deftest benedict-chat-retry-command-retries-the-current-failure ()
   "The chat command delegates an eligible buffer session to visible retry."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-chat-test--with-buffer
-          (benedict-test-session
-           '(((:error :reason error :message "failed"))
-             ((:text "retried"))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (with-current-buffer buffer (benedict-chat-retry))
-        (benedict-test-drain)
-        (should (equal (benedict-entry-text
-                        (car (last (benedict-session-path session))))
-                       "retried"))))))
+  (benedict-test-with-run
+    (benedict-test-with-chat (session buffer
+        (benedict-test-session
+         '(((:error :reason error :message "failed"))
+           ((:text "retried")))))
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (with-current-buffer buffer
+        (should (eq (key-binding (kbd "C-c C-r")) #'benedict-chat-retry))
+        (call-interactively (key-binding (kbd "C-c C-r"))))
+      (benedict-test-drain)
+      (should (equal (benedict-entry-text
+                      (car (last (benedict-session-path session))))
+                     "retried")))))
 
 (ert-deftest benedict-chat-retry-command-reports-ineligible-state ()
   "A non-failed head produces the retry extension's clear user error."
   (benedict-test-with-clean-registries
-    (benedict-chat-test--with-buffer
-        (benedict-test-session '(((:text "unused"))))
+    (benedict-test-with-chat (session buffer
+        (benedict-test-session '(((:text "unused")))))
       (should-error (with-current-buffer buffer (benedict-chat-retry))
                     :type 'user-error))))
-
-(ert-deftest benedict-chat-binds-visible-retry ()
-  "C-c C-r invokes the explicit visible retry command."
-  (should (eq (lookup-key benedict-chat-mode-map (kbd "C-c C-r"))
-              #'benedict-chat-retry)))
 
 (ert-deftest benedict-chat-navigates-completed-stream-and-redraw-safely ()
   "Follow only safe assistant references, using the captured project root."
@@ -107,14 +94,14 @@
           (benedict-test-with-clean-registries
             (benedict-chat-test--installed
               (benedict-test-with-manual-defer
-                (benedict-chat-test--with-buffer
+                (benedict-test-with-chat (session buffer
                     (benedict-test-session
                      '(((:type :start)
                         (:type :block-start :index 0 :block-type text)
                         (:type :block-delta :index 0 :delta "See src/fi")
                         (:type :block-delta :index 0 :delta "le.el:2 missing.el:1 ../secret.el:1 link.el:1 /ssh:host:/secret:1 src/file.el:999999999999999999999")
                         (:type :block-end :index 0)
-                        (:type :done :reason stop))))
+                        (:type :done :reason stop)))))
                   (benedict-session-put session :benedict-project-root root)
                   (with-current-buffer buffer (setq default-directory outside))
                   (let ((original (symbol-function 'find-file)))
@@ -253,74 +240,6 @@
       (delete-directory root t)
       (delete-directory outside t))))
 
-;;;; Streaming renders incrementally
-
-(ert-deftest benedict-chat-streams-a-partial-message-before-it-completes ()
-  "A partial message is in the buffer before the full one is.
-
-The negative half is the load-bearing half: asserting only that the final
-text arrives would pass just as well against a renderer that waited for
-the stream to close and drew it once."
-  (benedict-test-with-clean-registries
-    (benedict-chat-test--installed
-      (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
-            (benedict-test-session
-             '(((:type :start)
-                (:type :block-start :index 0 :block-type text)
-                (:type :block-delta :index 0 :delta "Hello")
-                (:type :block-delta :index 0 :delta " there")
-                (:type :block-end :index 0)
-                (:type :done :reason stop))))
-          (benedict-session-submit session "Hi")
-          ;; Catch the moment the first delta has landed and the second has not.
-          (should (benedict-test-run-until
-                   (lambda ()
-                     (let ((text (benedict-chat-test--text buffer)))
-                       (and (string-match-p "Hello" text)
-                            (not (string-match-p "Hello there" text)))))))
-          (benedict-test-drain)
-          (let ((text (benedict-chat-test--text buffer)))
-            (should (string-match-p "Hello there" text))
-            (should (string-match-p "you" text))
-            (should (string-match-p "assistant" text))))))))
-
-(ert-deftest benedict-chat-streaming-does-not-rebuild-the-buffer ()
-  "A delta leaves earlier text untouched, proving the re-render is scoped.
-
-A marker in an already-rendered region is the assertion: an erase-and-
-rebuild commit would strand it, so this fails loudly on exactly the
-regression that made the pre-reset frontend unusable.  It is structural
-and deterministic -- no timing, no threshold, nothing machine-dependent."
-  (benedict-test-with-clean-registries
-    (benedict-chat-test--installed
-      (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
-            (benedict-test-session
-             (list '((:text "First answer."))
-                   (append '((:type :start)
-                             (:type :block-start :index 0 :block-type text))
-                           (make-list 40 '(:type :block-delta :index 0
-                                                 :delta "token "))
-                           '((:type :block-end :index 0)
-                             (:type :done :reason stop)))))
-          (benedict-session-submit session "one")
-          (benedict-test-drain)
-          (let ((marker (with-current-buffer buffer
-                          (save-excursion
-                            (goto-char (point-min))
-                            (should (search-forward "First answer." nil t))
-                            (copy-marker (match-beginning 0))))))
-            (benedict-session-submit session "two")
-            (benedict-test-drain)
-            (should (marker-position marker))
-            (with-current-buffer buffer
-              (should (string-prefix-p
-                       "First answer."
-                       (buffer-substring-no-properties
-                        (marker-position marker)
-                        (min (point-max) (+ (marker-position marker) 13))))))))))))
-
 ;;;; Branch siblings are visible and navigable
 
 (ert-deftest benedict-chat-branch-siblings-are-visible-and-navigable ()
@@ -328,10 +247,10 @@ and deterministic -- no timing, no threshold, nothing machine-dependent."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session
              '(((:text "Branch one."))
-               ((:text "Branch two."))))
+               ((:text "Branch two.")))))
           (benedict-session-submit session "go")
           (benedict-test-drain)
           (let* ((path (benedict-session-path session))
@@ -352,36 +271,19 @@ and deterministic -- no timing, no threshold, nothing machine-dependent."
 
 ;;;; Tool calls, aborts, and isolation
 
-(ert-deftest benedict-chat-renders-a-tool-call-and-its-result ()
-  "A tool call and the result answering it both reach the buffer."
-  (benedict-test-with-clean-registries
-    (benedict-chat-test--echo-tool)
-    (benedict-test-with-manual-defer
-      (benedict-chat-test--with-buffer
-          (benedict-test-session
-           '(((:tool-call benedict-chat-test-echo (:text "pong")))
-             ((:text "It said pong.")))
-           :tools '(benedict-chat-test-echo))
-        (benedict-session-submit session "call it")
-        (benedict-test-drain)
-        (let ((text (benedict-chat-test--text buffer)))
-          (should (string-match-p "benedict-chat-test-echo" text))
-          (should (string-match-p "tool result: pong" text))
-          (should (string-match-p "It said pong." text)))))))
-
 (ert-deftest benedict-chat-renders-an-aborted-turn ()
   "Aborting mid-stream leaves a terminal entry visible in the buffer."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session
              '(((:type :start)
                 (:type :block-start :index 0 :block-type text)
                 (:type :block-delta :index 0 :delta "Partial")
                 (:type :block-delta :index 0 :delta " more")
                 (:type :block-end :index 0)
-                (:type :done :reason stop))))
+                (:type :done :reason stop)))))
           (benedict-session-submit session "go")
           (should (benedict-test-run-until
                    (lambda ()
@@ -402,8 +304,8 @@ never writes into someone else's."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
-            (benedict-test-session '(((:text "From session one."))))
+        (benedict-test-with-chat (session buffer
+            (benedict-test-session '(((:text "From session one.")))))
           (let* ((other (benedict-test-session '(((:text "From session two.")))))
                  (other-buffer (benedict-chat-for-session other)))
             (unwind-protect
@@ -435,21 +337,23 @@ this asserts on a row's content specifically."
     (benedict-chat-test--echo-tool)
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session
              '(((:tool-call benedict-chat-test-echo (:text "pong")))
                ((:text "Done.")))
-             :tools '(benedict-chat-test-echo))
+             :tools '(benedict-chat-test-echo)))
           (benedict-session-submit session "call it")
           (benedict-test-drain)
-          (should (string-match-p "benedict-chat-test-echo"
-                                  (benedict-chat-test--text buffer)))
-          (should (eq (lookup-key benedict-chat-mode-map (kbd "g"))
-                      #'benedict-chat-revert))
-          (with-current-buffer buffer (benedict-chat-revert))
-          (let ((text (benedict-chat-test--text buffer)))
-            (should (string-match-p "benedict-chat-test-echo" text))
-            (should (string-match-p "Done." text))))))))
+          (dolist (stage '(before-revert after-revert))
+            (ert-info ((format "render stage: %s" stage))
+              (when (eq stage 'after-revert)
+                (with-current-buffer buffer
+                  (should (eq (key-binding (kbd "g")) #'benedict-chat-revert))
+                  (call-interactively (key-binding (kbd "g")))))
+              (let ((text (benedict-chat-test--text buffer)))
+                (should (string-search "benedict-chat-test-echo" text))
+                (should (string-search "tool result: pong" text))
+                (should (string-search "Done." text))))))))))
 
 ;;;; Markdown fontification
 
@@ -458,9 +362,9 @@ this asserts on a row's content specifically."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session '(((:text "a **bold** word")
-                                      (:text "a [link](https://example.org)"))))
+                                      (:text "a [link](https://example.org)")))))
           (benedict-session-submit session "Hi")
           (benedict-test-drain)
           (should (memq 'markdown-ts-bold
@@ -479,14 +383,14 @@ style the rest of the message as code until its partner turned up."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session
              '(((:type :start)
                 (:type :block-start :index 0 :block-type text)
                 (:type :block-delta :index 0 :delta "a **bo")
                 (:type :block-delta :index 0 :delta "ld** word")
                 (:type :block-end :index 0)
-                (:type :done :reason stop))))
+                (:type :done :reason stop)))))
           (benedict-session-submit session "Hi")
           ;; Catch the moment the opening delimiter has landed unpaired.
           (should (benedict-test-run-until
@@ -504,7 +408,7 @@ style the rest of the message as code until its partner turned up."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session
              '(((:type :start)
                 (:type :block-start :index 0 :block-type text)
@@ -512,7 +416,7 @@ style the rest of the message as code until its partner turned up."
                 (:type :block-delta :index 0 :delta "sp\n(message \"fenced\")\n``")
                 (:type :block-delta :index 0 :delta "`\n")
                 (:type :block-end :index 0)
-                (:type :done :reason stop))))
+                (:type :done :reason stop)))))
           (benedict-session-submit session "Hi")
           (should (benedict-test-run-until
                    (lambda ()
@@ -543,11 +447,11 @@ style the rest of the message as code until its partner turned up."
       (benedict-test-with-clean-registries
         (benedict-chat-test--installed
           (benedict-test-with-manual-defer
-            (benedict-chat-test--with-buffer
+            (benedict-test-with-chat (session buffer
                 (benedict-test-session
                  `(((:text ,(concat "```auto-save-visited\nfirst fence\n```\n\n"
                                     "```global-auto-revert\nsecond fence\n```\n\n"
-                                    "```elisp\nthird fence\n```\n")))))
+                                    "```elisp\nthird fence\n```\n"))))))
               (benedict-session-submit session "Hi")
               (benedict-test-drain)
               (dolist (body '("first fence" "second fence" "third fence"))
@@ -570,8 +474,8 @@ style the rest of the message as code until its partner turned up."
       (benedict-test-with-clean-registries
         (benedict-chat-test--installed
           (benedict-test-with-manual-defer
-            (benedict-chat-test--with-buffer
-                (benedict-test-session '(((:text "a **plain** word"))))
+            (benedict-test-with-chat (session buffer
+                (benedict-test-session '(((:text "a **plain** word")))))
               (benedict-session-submit session "Hi")
               (benedict-test-drain)
               (should (string-search "a **plain** word"
@@ -582,49 +486,48 @@ style the rest of the message as code until its partner turned up."
 
 (ert-deftest benedict-chat-open-reuses-live-stream-and-ignores-headless-sessions ()
   "Reopening a streaming chat preserves it and never attaches headless sessions."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((headless (benedict-test-session '(((:text "headless reply"))))))
-        (should-not (memq #'benedict-chat-on-entry-update
-                          benedict-entry-update-functions))
-        (benedict-session-submit headless "headless prompt")
-        (benedict-test-drain)
-        (should-not (benedict-chat-buffer-for-session headless))
-        (benedict-chat-test--with-buffer
-            (benedict-test-session
-             '(((:type :start)
-                (:type :block-start :index 0 :block-type text)
-                (:type :block-delta :index 0 :delta "Live")
-                (:type :block-delta :index 0 :delta " reply")
-                (:type :block-end :index 0)
-                (:type :done :reason stop))))
-          (benedict-session-submit session "visible prompt")
-          (should (benedict-test-run-until
-                   (lambda () (string-search "Live" (benedict-chat-test--text buffer)))))
-          (let ((marker (with-current-buffer buffer
-                          (goto-char (point-min))
-                          (should (search-forward "visible prompt" nil t))
-                          (copy-marker (match-beginning 0)))))
-            (dotimes (_ 3) (should (eq buffer (benedict-chat-for-session session))))
-            (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-entry-update))
-                                    benedict-entry-update-functions)))
+  (benedict-test-with-run
+    (let ((headless (benedict-test-session '(((:text "headless reply"))))))
+      (should-not (memq #'benedict-chat-on-entry-update
+                        benedict-entry-update-functions))
+      (benedict-session-submit headless "headless prompt")
+      (benedict-test-drain)
+      (should-not (benedict-chat-buffer-for-session headless))
+      (benedict-test-with-chat (session buffer
+          (benedict-test-session
+           '(((:type :start)
+              (:type :block-start :index 0 :block-type text)
+              (:type :block-delta :index 0 :delta "Live")
+              (:type :block-delta :index 0 :delta " reply")
+              (:type :block-end :index 0)
+              (:type :done :reason stop)))))
+        (benedict-session-submit session "visible prompt")
+        (should (benedict-test-run-until
+                 (lambda () (string-search "Live" (benedict-chat-test--text buffer)))))
+        (let ((marker (with-current-buffer buffer
+                        (goto-char (point-min))
+                        (should (search-forward "visible prompt" nil t))
+                        (copy-marker (match-beginning 0)))))
+          (dotimes (_ 3) (should (eq buffer (benedict-chat-for-session session))))
+          (should (= 1 (seq-count (lambda (fn) (eq fn #'benedict-chat-on-entry-update))
+                                  benedict-entry-update-functions)))
+          (benedict-test-drain)
+          (let ((other (benedict-test-session '(((:text "other headless reply"))))))
+            (benedict-session-submit other "other headless prompt")
             (benedict-test-drain)
-            (let ((other (benedict-test-session '(((:text "other headless reply"))))))
-              (benedict-session-submit other "other headless prompt")
-              (benedict-test-drain)
-              (should-not (benedict-chat-buffer-for-session other))
-              (should (equal "other headless reply"
-                             (benedict-entry-text
-                              (car (last (benedict-session-path other)))))))
-            (let ((text (benedict-chat-test--text buffer)))
-              (should (string-search "Live reply" text))
-              (should-not (string-search "other headless reply" text))
-              (should-not (string-search "headless reply" text)))
-            (with-current-buffer buffer
-              (should (equal "visible prompt"
-                             (buffer-substring-no-properties marker (+ marker 14)))))
-            (should-not (benedict-chat-buffer-for-session headless))
-            (set-marker marker nil)))))))
+            (should-not (benedict-chat-buffer-for-session other))
+            (should (equal "other headless reply"
+                           (benedict-entry-text
+                            (car (last (benedict-session-path other)))))))
+          (let ((text (benedict-chat-test--text buffer)))
+            (should (string-search "Live reply" text))
+            (should-not (string-search "other headless reply" text))
+            (should-not (string-search "headless reply" text)))
+          (with-current-buffer buffer
+            (should (equal "visible prompt"
+                           (buffer-substring-no-properties marker (+ marker 14)))))
+          (should-not (benedict-chat-buffer-for-session headless))
+          (set-marker marker nil))))))
 
 (ert-deftest benedict-chat-install-is-idempotent ()
   "Installing twice subscribes each handler once."
@@ -709,10 +612,10 @@ style the rest of the message as code until its partner turned up."
                    (cl-incf calls)
                    (benedict-tool-result-error output))))
       (benedict-test-with-manual-defer
-        (benedict-chat-test--with-buffer
+        (benedict-test-with-chat (session buffer
             (benedict-test-session
              '(((:tool-call benedict-chat-test-fail nil)) ((:text "done")))
-             :tools '(benedict-chat-test-fail))
+             :tools '(benedict-chat-test-fail)))
           (benedict-session-submit session "go")
           (benedict-test-drain)
           (should (= calls 1))
@@ -804,7 +707,7 @@ style the rest of the message as code until its partner turned up."
 (ert-deftest benedict-chat-set-title-edits-and-clears-the-title ()
   "The title command edits the current title, clears it, and redraws the header."
   (benedict-test-with-clean-registries
-    (benedict-chat-test--with-buffer (benedict-test-session nil)
+    (benedict-test-with-chat (session buffer (benedict-test-session nil))
       (with-current-buffer buffer
         (let ((expected (benedict-test-header)) initial)
           (setq header-line-format "stale")
@@ -984,7 +887,7 @@ ROOT is its project and STORE its non-default store directory."
                    (should-error (benedict-chat-reopen) :type 'user-error)))
     (should (eq buffer (benedict-chat-buffer-for-session session))))
   (benedict-test-with-clean-registries
-    (benedict-chat-test--with-buffer (benedict-test-session nil)
+    (benedict-test-with-chat (session buffer (benedict-test-session nil))
       (with-current-buffer buffer
         (should-error (benedict-chat-reopen) :type 'user-error)))))
 

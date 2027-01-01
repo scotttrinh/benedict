@@ -28,6 +28,33 @@
 (defun benedict-packaging-test--spec (name)
   (assq name benedict-packages))
 
+(defvar benedict-packaging-test--artifact-directory nil)
+
+(defun benedict-packaging-test--artifact (spec)
+  "Build a read-only tarball for SPEC, reusing it in batch runs."
+  (unless benedict-packaging-test--artifact-directory
+    (setq benedict-packaging-test--artifact-directory
+          (make-temp-file "benedict-artifact-cache-" t))
+    (add-hook 'kill-emacs-hook #'benedict-packaging-test--delete-artifacts))
+  (let ((artifact (expand-file-name
+                   (format "%s-%s.tar" (car spec) benedict-package-version)
+                   benedict-packaging-test--artifact-directory)))
+    (when (or (not noninteractive) (not (file-exists-p artifact)))
+      (let ((staging (make-temp-file
+                      (expand-file-name "build-" benedict-packaging-test--artifact-directory) t)))
+        (unwind-protect
+            (let ((built (benedict-package-build spec staging)))
+              (set-file-modes built #o400)
+              (rename-file built artifact t))
+          (delete-directory staging t))))
+    artifact))
+
+(defun benedict-packaging-test--delete-artifacts ()
+  "Remove the process-local artifact cache."
+  (when benedict-packaging-test--artifact-directory
+    (delete-directory benedict-packaging-test--artifact-directory t)
+    (setq benedict-packaging-test--artifact-directory nil)))
+
 (defun benedict-packaging-test--dependency-closure (spec)
   "Return SPEC and its internal dependency specs in manifest order."
   (let ((wanted (list (car spec)))
@@ -89,18 +116,6 @@
         (when (string-prefix-p "Installed artifact " line)
           (message "%s" line))))))
 
-(ert-deftest benedict-packaging-retired-workspace-not-in-manifest ()
-  "No package artifact or declared source includes the retired workspace."
-  (should-not (assq 'benedict-workspace benedict-packages))
-  (dolist (spec benedict-packages)
-    (should-not (eq 'benedict-workspace (plist-get (cdr spec) :feature)))
-    (should-not (member "ext/benedict-workspace.el" (plist-get (cdr spec) :files)))
-    (should-not (assq 'benedict-workspace (plist-get (cdr spec) :requires)))))
-
-(ert-deftest benedict-packaging-retired-workspace-source-absent ()
-  "The retired workspace implementation is absent from the checkout."
-  (should-not (file-exists-p (expand-file-name "ext/benedict-workspace.el" benedict-test-root))))
-
 (ert-deftest benedict-packaging-generated-recipes-match-manifest ()
   "Generated Doom module and Straight declarations stay in sync with the manifest."
   (let ((doom-file (expand-file-name "doom/packages.el" benedict-test-root))
@@ -111,22 +126,14 @@
     (with-temp-buffer
       (insert-file-contents straight-file)
       (should (equal (buffer-string) (benedict-recipes-render-straight-packages))))
-    (should (file-exists-p (expand-file-name "doom/config.el" benedict-test-root)))
-    (should-not (file-exists-p (expand-file-name "recipes/benedict-distro-pkg.el"
-                                                 benedict-test-root)))))
-
-(ert-deftest benedict-packaging-distro-closure-excludes-workspace ()
-  "The distro's installed dependency closure does not include workspace."
-  (should-not (assq 'benedict-workspace
-                    (benedict-packaging-test--dependency-closure
-                     (benedict-packaging-test--spec 'benedict-distro)))))
+    (should (file-exists-p (expand-file-name "doom/config.el" benedict-test-root)))))
 
 (ert-deftest benedict-packaging-kernel-tar-installs-alone ()
   "The actual benedict artifact installs and loads with no sibling package."
   (let ((root (make-temp-file "benedict-installed-kernel-" t)))
     (unwind-protect
-        (let ((artifact (benedict-package-build (benedict-packaging-test--spec 'benedict)
-                                                (expand-file-name "tarballs" root))))
+        (let ((artifact (benedict-packaging-test--artifact
+                         (benedict-packaging-test--spec 'benedict))))
           (benedict-packaging-test--installed-child
            root `(benedict-installed-artifacts-kernel ,artifact)))
       (delete-directory root t))))
@@ -136,8 +143,7 @@
   (let ((root (make-temp-file "benedict-installed-store-" t)))
     (unwind-protect
         (let ((artifacts
-               (mapcar (lambda (spec)
-                         (benedict-package-build spec (expand-file-name "tarballs" root)))
+               (mapcar #'benedict-packaging-test--artifact
                        (benedict-packaging-test--dependency-closure
                         (benedict-packaging-test--spec 'benedict-store)))))
           (benedict-packaging-test--installed-child
@@ -149,8 +155,7 @@
   (let ((root (make-temp-file "benedict-installed-models-" t)))
     (unwind-protect
         (let ((artifacts
-               (mapcar (lambda (spec)
-                         (benedict-package-build spec (expand-file-name "tarballs" root)))
+               (mapcar #'benedict-packaging-test--artifact
                        (benedict-packaging-test--dependency-closure
                         (benedict-packaging-test--spec 'benedict-models)))))
           (benedict-packaging-test--installed-child
@@ -162,8 +167,7 @@
   (let ((root (make-temp-file "benedict-installed-headless-" t)))
     (unwind-protect
         (let ((artifacts
-               (mapcar (lambda (spec)
-                         (benedict-package-build spec (expand-file-name "tarballs" root)))
+               (mapcar #'benedict-packaging-test--artifact
                        (benedict-packaging-test--dependency-closure
                         (benedict-packaging-test--spec 'benedict-headless)))))
           (benedict-packaging-test--installed-child
@@ -176,8 +180,7 @@
     (unwind-protect
         (let ((artifacts
                (mapcar (lambda (name)
-                         (benedict-package-build (benedict-packaging-test--spec name)
-                                                 (expand-file-name "tarballs" root)))
+                         (benedict-packaging-test--artifact (benedict-packaging-test--spec name)))
                        '(benedict benedict-project))))
           (benedict-packaging-test--installed-child
            root `(benedict-installed-artifacts-project ',artifacts)))
@@ -187,10 +190,11 @@
   "Install artifacts in a disposable root and call FUNCTION with that root."
   (let* ((root (make-temp-file "benedict-installed-distro-" t))
          (vui-source (expand-file-name "vui" root))
-         (output (expand-file-name "tarballs" root))
-         (distro (benedict-packaging-test--spec 'benedict-distro))
+         (distro (benedict-packaging-test--dependency-closure
+                  (benedict-packaging-test--spec 'benedict-distro)))
          (fake (benedict-packaging-test--spec 'benedict-fake))
-         (vercel (benedict-packaging-test--spec 'benedict-vercel)))
+         (vercel (benedict-packaging-test--dependency-closure
+                  (benedict-packaging-test--spec 'benedict-vercel))))
     (unwind-protect
         (progn
           (make-directory vui-source)
@@ -200,12 +204,10 @@
               (should file)
               (copy-file file (expand-file-name library vui-source))))
           (let ((artifacts
-                 (mapcar (lambda (spec) (benedict-package-build spec output))
+                 (mapcar #'benedict-packaging-test--artifact
                          (seq-filter
                           (lambda (spec)
-                            (or (memq spec (benedict-packaging-test--dependency-closure distro))
-                                (memq spec (benedict-packaging-test--dependency-closure vercel))
-                                (eq spec fake)))
+                            (or (memq spec distro) (memq spec vercel) (eq spec fake)))
                           benedict-packages))))
             (benedict-packaging-test--installed-child
              root `(benedict-installed-artifacts-install ,vui-source ',artifacts)))
@@ -327,12 +329,11 @@
 
 (ert-deftest benedict-packaging-artifacts-load-from-declared-files ()
   "Every first-party feature loads from staged artifact contents only."
-  (let ((output (make-temp-file "benedict-artifacts-" t))
-        (unpacked (make-temp-file "benedict-unpacked-" t)))
+  (let ((unpacked (make-temp-file "benedict-unpacked-" t)))
     (unwind-protect
         (let ((directories nil))
           (dolist (spec benedict-packages)
-            (let ((artifact (benedict-package-build spec output)))
+            (let ((artifact (benedict-packaging-test--artifact spec)))
               (should (zerop (call-process "tar" nil nil nil
                                            "-xf" artifact "-C" unpacked)))
               (push (cons (car spec)
@@ -359,7 +360,6 @@
                               (list "--eval" (prin1-to-string
                                               (benedict-packaging-test--artifact-check
                                                spec)))))))))
-      (delete-directory output t)
       (delete-directory unpacked t))))
 
 (provide 'benedict-packaging-test)

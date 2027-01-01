@@ -8,31 +8,38 @@
 (require 'benedict-approvals)
 (require 'benedict-process)
 
-(ert-deftest benedict-store-effect-sealed-unanswered-call-needs-choice ()
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir dir
-      (let* ((root (make-temp-file "benedict-effects-" t))
-             (script (benedict-provider-fake-script nil))
-             (session (benedict-store-new-session :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list))))
-             (id (benedict-session-id session))
-             (call (benedict-entry-create
-                    :role 'assistant :content
-                    (list (benedict-block-tool-call "same" 'write-file '(:path "x"))))))
-        (unwind-protect
-            (progn
-              (benedict-session-append session call)
-              (benedict-store-on-entry-end session call)
-              (benedict-store-close-session session)
-              (let* ((condition (should-error (benedict-store-resume-session id :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list)))
-                                              :type 'benedict-store-choice-required))
-                     (tip (car (cadr condition)))
-                     (resumed (benedict-store-resume-session id :tip tip :model (benedict-provider-fake-model script) :tools (lambda (_) (benedict-tool-list)))))
-                (should (equal (plist-get (car (benedict-recovery-unknown-tool-calls resumed))
-                                          :entry-id)
-                               (benedict-entry-id call)))
-                (should-not (benedict-provider-fake-requests script))
-                (benedict-store-close-session resumed)))
-          (delete-directory root t))))))
+(ert-deftest benedict-store-effect-sealed-unknown-needs-choice ()
+  "An unanswered call or pending operation requires an explicit tip."
+  (dolist (kind '(tool-call approval process))
+    (ert-info ((format "unknown effect: %s" kind))
+      (benedict-test-with-clean-registries
+        (benedict-test-with-store-dir dir
+          (let* ((script (benedict-provider-fake-script nil))
+                 (model (benedict-provider-fake-model script))
+                 (session (benedict-store-new-session :model model))
+                 (id (benedict-session-id session))
+                 (call (when (eq kind 'tool-call)
+                         (benedict-entry-create
+                          :role 'assistant :content
+                          (list (benedict-block-tool-call "same" 'write-file '(:path "x")))))))
+            (if call
+                (progn
+                  (benedict-session-append session call)
+                  (benedict-store-on-entry-end session call))
+              (benedict-recovery-record-operation session kind "pending-1" 'pending))
+            (benedict-store-close-session session)
+            (let* ((condition (should-error (benedict-store-resume-session id :model model)
+                                            :type 'benedict-store-choice-required))
+                   (resumed (benedict-store-resume-session
+                             id :tip (car (cadr condition)) :model model)))
+              (if call
+                  (should (equal (plist-get (car (benedict-recovery-unknown-tool-calls resumed))
+                                            :entry-id)
+                                 (benedict-entry-id call)))
+                (should (eq (plist-get (car (benedict-recovery-unknown-operations resumed)) :kind)
+                            kind)))
+              (should-not (benedict-provider-fake-requests script))
+              (benedict-store-close-session resumed))))))))
 
 (ert-deftest benedict-recovery-explicit-result-identity-disambiguates-reused-ids ()
   (let* ((session (benedict-session-create))
@@ -103,7 +110,9 @@
                       (should (= effects (if (eq failed-role 'assistant) 0 1))))
                     (let ((history (benedict-store-effects-test--snapshot-session session)))
                       (should (= (length (benedict-recovery-unknown-tool-calls history))
-                                 (if (eq failed-role 'assistant) 0 1)))))))
+                                 (if (eq failed-role 'assistant) 0 1))))
+                    (should-error (benedict-store-close-session session)
+                                  :type 'benedict-store-error))))
             (delete-directory root t)))))))
 
 (ert-deftest benedict-store-effect-approval-pending-and-resolution-are-published ()
@@ -287,25 +296,6 @@
                   (benedict-store-close-session session))))
           (delete-directory root t))))))
 
-(ert-deftest benedict-store-effect-sealed-pending-operation-needs-choice ()
-  (benedict-test-with-clean-registries
-    (dolist (kind '(approval process))
-      (benedict-test-with-store-dir dir
-        (let* ((root (make-temp-file "benedict-effects-" t))
-               (session (benedict-store-new-session :model (benedict-test-model) :tools (lambda (_) (benedict-tool-list))))
-               (id (benedict-session-id session)))
-          (unwind-protect
-              (progn
-                (benedict-recovery-record-operation session kind "pending-1" 'pending)
-                (benedict-store-close-session session)
-                (let* ((condition (should-error (benedict-store-resume-session id :model (benedict-test-model))
-                                                :type 'benedict-store-choice-required))
-                       (resumed (benedict-store-resume-session id :tip (car (cadr condition)) :model (benedict-test-model))))
-                  (should (eq (plist-get (car (benedict-recovery-unknown-operations resumed)) :kind)
-                              kind))
-                  (benedict-store-close-session resumed)))
-            (delete-directory root t)))))))
-
 (ert-deftest benedict-store-effect-reopen-does-not-restore-session-grants ()
   (benedict-test-with-clean-registries
     (benedict-test-with-store-dir dir
@@ -429,24 +419,23 @@
 
 (ert-deftest benedict-store-effect-missing-hook-never-publishes-association ()
   "A missing writer hook cannot make a project change durable or dispatch."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-test-with-store-dir dir
-        (let* ((root (make-temp-file "benedict-effects-" t))
-               (script (benedict-provider-fake-script '(((:text "unexpected")))))
-               (session (benedict-store-new-session :model (benedict-provider-fake-model script)))
-               (store (benedict-store-for-session session)))
-          (unwind-protect
-              (progn
-                (benedict-session-remove-hook session 'benedict-entry-end-functions
-                                              #'benedict-store-on-entry-end)
-                (should-error (benedict-project-bind session root) :type 'benedict-store-error)
-                (should (eq (benedict-store-state store) 'failed))
-                (should-not (benedict-store-published-head-p session))
-                (benedict-session-submit session "never dispatch")
-                (benedict-test-drain)
-                (should-not (benedict-provider-fake-requests script)))
-            (delete-directory root t)))))))
+  (benedict-test-with-run
+    (benedict-test-with-store-dir dir
+      (let* ((root (make-temp-file "benedict-effects-" t))
+             (script (benedict-provider-fake-script '(((:text "unexpected")))))
+             (session (benedict-store-new-session :model (benedict-provider-fake-model script)))
+             (store (benedict-store-for-session session)))
+        (unwind-protect
+            (progn
+              (benedict-session-remove-hook session 'benedict-entry-end-functions
+                                            #'benedict-store-on-entry-end)
+              (should-error (benedict-project-bind session root) :type 'benedict-store-error)
+              (should (eq (benedict-store-state store) 'failed))
+              (should-not (benedict-store-published-head-p session))
+              (benedict-session-submit session "never dispatch")
+              (benedict-test-drain)
+              (should-not (benedict-provider-fake-requests script)))
+          (delete-directory root t))))))
 
 (ert-deftest benedict-store-effect-rewritten-identities-answer-original-calls ()
   (benedict-test-with-clean-registries

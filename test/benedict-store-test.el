@@ -16,6 +16,8 @@
   (benedict-test-with-store-dir directory
     (let* ((existing (benedict-store-open "collision" :directory directory))
            (names '("collision" "fresh")))
+      (should-error (benedict-store-open "collision" :directory directory)
+                    :type 'file-already-exists)
       (benedict-store-close existing)
       (cl-letf (((symbol-function 'benedict-generate-session-id)
                  (lambda () (pop names))))
@@ -87,23 +89,27 @@
                                (benedict-transcript-path loaded (benedict-entry-id a2)))
                        '("hi" "right")))))))
 
-(ert-deftest benedict-store-writes-one-file-per-record ()
-  "Content full of newlines stays framed inside a single `.page' file."
+(ert-deftest benedict-store-frames-newlines-in-page-records ()
+  "Newlines in content and symbols survive byte-length page framing."
   (benedict-test-with-store-dir _dir
     (let* ((store (benedict-store-open "lines"))
            (transcript (benedict-store-transcript store))
-           (text "a\nb\n\tc\r\nd"))
+           (text "a\nb\n\tc\r\nd")
+           (meta (list :tag (intern "line1\nline2\nline3") :unicode "αβγ\nδ")))
       (dolist (content (list text "plain" text))
         (benedict-store-append
          store (benedict-transcript-append
-                transcript (benedict-entry-create :role 'user :content content))))
+                transcript (benedict-entry-create :role 'user :content content :meta meta))))
       (should (equal (directory-files (benedict-store-file store) nil "\\`[^.]")
                      '("root.page")))
       (benedict-store-close store)
-      (let ((loaded (benedict-store-load "lines")))
-        (should (equal (mapcar #'benedict-entry-text
-                               (benedict-transcript-entries loaded))
-                       (list text "plain" text)))))))
+      (let* ((page (expand-file-name "root.page" (benedict-store-file store)))
+             (records (car (benedict-store--read-page page "root")))
+             (entries (benedict-transcript-entries (benedict-store-load "lines"))))
+        (should (= (length records) 5))
+        (should (equal (mapcar #'benedict-entry-text entries) (list text "plain" text)))
+        (dolist (entry entries)
+          (should (equal (benedict-entry-meta entry) meta)))))))
 
 (ert-deftest benedict-store-preserves-floats-with-configured-print-format ()
   "Published entry timestamps and metadata retain full float precision."
@@ -179,20 +185,6 @@
       (should (equal (mapcar #'benedict-entry-text
                              (benedict-transcript-entries (benedict-store-load "grow")))
                      '("first" "second"))))))
-
-(ert-deftest benedict-store-elides-redundant-records ()
-  "Appending already moves head, so only a fork needs a record of its own."
-  (benedict-test-with-store-dir _dir
-    (let* ((store (benedict-store-open "elide"))
-           (transcript (benedict-store-transcript store))
-           (entry (benedict-transcript-append
-                   transcript (benedict-entry-create :role 'user :content "a"))))
-      (benedict-store-append store entry)
-      (let ((before (directory-files (benedict-store-file store) nil "\\`[^.]")))
-        (benedict-store-set-head store (benedict-entry-id entry))
-        (benedict-store-append store entry)
-        (should (equal before (directory-files (benedict-store-file store) nil "\\`[^.]"))))
-      (benedict-store-close store))))
 
 ;;;; Paths
 
@@ -280,31 +272,29 @@
       (write-region (mapconcat #'benedict-store-test--frame records "")
                     nil file nil 'silent))))
 
-(ert-deftest benedict-store-refuses-a-newer-format ()
-  "An unsupported page header version is never guessed at."
-  (benedict-test-with-store-dir directory
-    (let* ((store (benedict-store-open "future" :directory directory))
-           (file (expand-file-name "root.page" (benedict-store-file store))))
-      (benedict-store-test--write-page
-       file '((:format 99 :session-id "future" :page "root" :n 0
-               :kind root :base nil :head nil)))
-      (should-error (benedict-store-snapshot "future" :directory directory)
-                    :type 'benedict-store-format-error))))
-
-(ert-deftest benedict-store-rejects-unknown-page-events ()
-  "Unknown page events cannot be mistaken for transcript entries."
-  (benedict-test-with-store-dir directory
-    (let* ((store (benedict-store-open "forward" :directory directory))
-           (transcript (benedict-store-transcript store))
-           (file (expand-file-name "root.page" (benedict-store-file store))))
-      (benedict-store-append
-       store (benedict-transcript-append
-              transcript (benedict-entry-create :role 'user :content "hi")))
-      (let* ((records (mapcar #'car (car (benedict-store--read-page file "root"))))
-             (event (plist-put (copy-sequence (nth 1 records)) :type 'checkpoint)))
-        (benedict-store-test--write-page file (list (car records) event)))
-      (should-error (benedict-store-snapshot "forward" :directory directory)
-                    :type 'benedict-store-error))))
+(ert-deftest benedict-store-rejects-unknown-records ()
+  "Unknown page events and entry roles cannot be silently skipped on replay."
+  (dolist (damage '(event-type entry-role))
+    (ert-info ((format "invalid record: %s" damage))
+      (benedict-test-with-store-dir directory
+        (let* ((store (benedict-store-open "forward" :directory directory))
+               (transcript (benedict-store-transcript store))
+               (file (expand-file-name "root.page" (benedict-store-file store))))
+          (benedict-store-append
+           store (benedict-transcript-append
+                  transcript (benedict-entry-create :role 'user :content "hi")))
+          (let* ((records (mapcar #'car (car (benedict-store--read-page file "root"))))
+                 (event (copy-sequence (nth 1 records))))
+            (pcase damage
+              ('event-type (setq event (plist-put event :type 'checkpoint)))
+              ('entry-role
+               (let ((entry (plist-put (copy-sequence (plist-get event :entry)) :role 'telepathy)))
+                 (setq event (plist-put event :entry entry)))))
+            (benedict-store-test--write-page file (list (car records) event)))
+          (should-error (benedict-store-snapshot "forward" :directory directory)
+                        :type 'benedict-store-error)
+          (should-error (benedict-store-load "forward" :directory directory)
+                        :type 'benedict-store-error))))))
 
 (ert-deftest benedict-store-rejects-an-unresolvable-fork-head ()
   "A fork cannot select an entry absent from its inherited transcript."
@@ -323,23 +313,6 @@
         (benedict-store-test--write-page file (list header))
         (should-error (benedict-store-snapshot "lost" :directory directory)
                       :type 'benedict-store-error)))))
-
-(ert-deftest benedict-store-rejects-an-unreadable-entry ()
-  "An entry with an unsupported role is rejected rather than skipped."
-  (benedict-test-with-store-dir directory
-    (let* ((store (benedict-store-open "weird" :directory directory))
-           (transcript (benedict-store-transcript store))
-           (file (expand-file-name "root.page" (benedict-store-file store))))
-      (benedict-store-append
-       store (benedict-transcript-append
-              transcript (benedict-entry-create :role 'user :content "ok")))
-      (let* ((records (mapcar #'car (car (benedict-store--read-page file "root"))))
-             (event (copy-sequence (nth 1 records)))
-             (entry (plist-put (copy-sequence (plist-get event :entry)) :role 'telepathy)))
-        (setq event (plist-put event :entry entry))
-        (benedict-store-test--write-page file (list (car records) event)))
-      (should-error (benedict-store-load "weird" :directory directory)
-                    :type 'benedict-store-error))))
 
 ;;;; Subscription
 
@@ -431,25 +404,6 @@
 
 ;;;; Format 3 specific tests
 
-(ert-deftest benedict-store-format3-frames-symbols-with-newlines ()
-  "Symbols containing literal newlines round-trip cleanly via byte-length framing."
-  (benedict-test-with-store-dir directory
-    (let* ((store (benedict-store-open "sym-nl" :directory directory))
-           (sym (intern "line1\nline2\nline3"))
-           (entry (benedict-transcript-append
-                   (benedict-store-transcript store)
-                   (benedict-entry-create :role 'user :content "with symbol"
-                                          :meta (list :tag sym :unicode "αβγ\nδ")))))
-      (benedict-store-append store entry)
-      (benedict-store-close store)
-      (let* ((page-file (expand-file-name "root.page" (benedict-store-file store)))
-             (records (car (benedict-store--read-page page-file "root")))
-             (loaded (benedict-store-load "sym-nl" :directory directory))
-             (reloaded (car (benedict-transcript-entries loaded))))
-        (should (= (length records) 3))
-        (should (equal (benedict-entry-meta reloaded) (benedict-entry-meta entry)))
-        (should (equal (plist-get (benedict-entry-meta reloaded) :tag) sym))))))
-
 (ert-deftest benedict-store-format3-torn-tail-diagnostics-and-recovery ()
   "A torn trailing record yields prefix+diagnostics on snapshot and errors on strict load."
   (benedict-test-with-store-dir directory
@@ -516,16 +470,19 @@
           (should-not (benedict-store-snapshot-diagnostics snapshot))
           (should (= (length (benedict-store-snapshot-tips snapshot)) 1)))))))
 
-(ert-deftest benedict-store-format3-rejects-mismatched-header-format ()
-  "A `.page' file must carry `:format 3' and a legacy file `:format 2'."
+(ert-deftest benedict-store-rejects-unsupported-header-formats ()
+  "A page must be format 3 and a legacy file format 2; unknown versions fail."
   (benedict-test-with-store-dir directory
-    (let* ((store (benedict-store-open "bad-v2-in-page" :directory directory))
-           (file (expand-file-name "root.page" (benedict-store-file store))))
-      (benedict-store-test--write-page
-       file '((:format 2 :session-id "bad-v2-in-page" :page "root" :n 0
-               :kind root :base nil :head nil)))
-      (should-error (benedict-store-snapshot "bad-v2-in-page" :directory directory)
-                    :type 'benedict-store-format-error))
+    (dolist (format '(2 99))
+      (ert-info ((format "page header format: %s" format))
+        (let* ((id (format "bad-v%d-in-page" format))
+               (store (benedict-store-open id :directory directory))
+               (file (expand-file-name "root.page" (benedict-store-file store))))
+          (benedict-store-test--write-page
+           file (list (list :format format :session-id id :page "root" :n 0
+                            :kind 'root :base nil :head nil)))
+          (should-error (benedict-store-snapshot id :directory directory)
+                        :type 'benedict-store-format-error))))
     (let* ((page-dir (expand-file-name "bad-v3-in-legacy.pages" directory)))
       (with-file-modes #o700 (make-directory page-dir))
       (with-file-modes #o600

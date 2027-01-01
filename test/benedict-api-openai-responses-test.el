@@ -170,48 +170,31 @@ The continuation fixture reports 468 input with 256 cached."
           (should (equal (plist-get json :text) '(:verbosity "medium"))))))))
 
 (ert-deftest benedict-api-openai-responses-build-round-trips-through-json ()
-  "The build output is valid JSON with the expected top-level keys.
-Round-trip through `json-serialize', not plist comparison."
-  (let* ((body (benedict-api-openai-responses--build
-                (list :entries (list (benedict-test-entry 'user "Hello"))
-                      :system-prompt "Be brief."
-                      :tools nil)
-                (benedict-api-openai-responses-test--model)))
-         (json (json-parse-string body
-                                  :object-type 'plist
-                                  :null-object nil :false-object nil)))
-    (should (equal (plist-get json :model) "deepseek/deepseek-v4-flash-0731"))
-    (should (equal (plist-get json :instructions) "Be brief."))
-    (should (eq (plist-get json :stream) t))
-    (should-not (plist-get json :store))))
-
-(ert-deftest benedict-api-openai-responses-build-omits-instructions-when-absent ()
-  "No `:instructions' key when the request carries no system prompt."
-  (let* ((body (benedict-api-openai-responses--build
-                (list :entries (list (benedict-test-entry 'user "Hi"))
-                      :tools nil)
-                (benedict-api-openai-responses-test--model)))
-         (json (json-parse-string body
-                                  :object-type 'plist
-                                  :null-object nil :false-object nil)))
-    (should-not (plist-member json :instructions))))
-
-(ert-deftest benedict-api-openai-responses-build-serializes-user-input-text ()
-  "A user entry serializes as a message item with `input_text' content."
-  (let* ((body (benedict-api-openai-responses--build
-                (list :entries (list (benedict-test-entry 'user "Hello world"))
-                      :tools nil)
-                (benedict-api-openai-responses-test--model)))
-         (json (json-parse-string body
-                                  :object-type 'plist
-                                  :null-object nil :false-object nil))
-         (input (append (plist-get json :input) nil))
-         (item (car input)))
-    (should (equal (plist-get item :type) "message"))
-    (should (equal (plist-get item :role) "user"))
-    (let ((content (append (plist-get item :content) nil)))
-      (should (equal (plist-get (car content) :type) "input_text"))
-      (should (equal (plist-get (car content) :text) "Hello world")))))
+  "Serialize user input and request controls with or without a system prompt."
+  (dolist (case '((with-prompt "Hello world" "Be brief.")
+                  (without-prompt "Hi" nil)))
+    (ert-info ((symbol-name (car case)))
+      (let* ((prompt (nth 2 case))
+             (body (benedict-api-openai-responses--build
+                    (append (list :entries (list (benedict-test-entry 'user (nth 1 case)))
+                                  :tools nil)
+                            (when prompt (list :system-prompt prompt)))
+                    (benedict-api-openai-responses-test--model)))
+             (json (json-parse-string body
+                                      :object-type 'plist
+                                      :null-object nil :false-object :false))
+             (item (car (append (plist-get json :input) nil)))
+             (content (car (append (plist-get item :content) nil))))
+        (should (equal (plist-get json :model) "deepseek/deepseek-v4-flash-0731"))
+        (if prompt
+            (should (equal (plist-get json :instructions) prompt))
+          (should-not (plist-member json :instructions)))
+        (should (eq (plist-get json :stream) t))
+        (should (eq :false (plist-get json :store)))
+        (should (equal (plist-get item :type) "message"))
+        (should (equal (plist-get item :role) "user"))
+        (should (equal (plist-get content :type) "input_text"))
+        (should (equal (plist-get content :text) (nth 1 case)))))))
 
 ;;;;; Reasoning continuity
 
@@ -398,24 +381,15 @@ synthetic `fc_'-prefixed id derived from a hash of the call id."
 
 ;;;; Parser robustness
 
-(ert-deftest benedict-api-openai-responses-parser-ignores-unknown-event-types ()
-  "An unknown event type produces no events rather than signalling."
-  (let ((parser (benedict-api-openai-responses--make-parser)))
-    (should-not (funcall parser
-                         (list :event "response.unknown_future_event"
-                               :data "{\"type\":\"response.unknown_future_event\"}")))))
-
-(ert-deftest benedict-api-openai-responses-parser-ignores-data-only-frame ()
-  "A data-only SSE frame (nil event type) produces nothing."
-  (let ((parser (benedict-api-openai-responses--make-parser)))
-    (should-not (funcall parser (list :event nil :data "[DONE]")))))
-
-(ert-deftest benedict-api-openai-responses-parser-ignores-malformed-json ()
-  "Malformed JSON data does not signal; the parser returns nil."
-  (let ((parser (benedict-api-openai-responses--make-parser)))
-    (should-not (funcall parser
-                         (list :event "response.created"
-                               :data "not json at all")))))
+(ert-deftest benedict-api-openai-responses-parser-ignores-unusable-frames ()
+  "Unknown, data-only and malformed frames produce no events or signals."
+  (dolist (case '((unknown-event :event "response.unknown_future_event"
+                                  :data "{\"type\":\"response.unknown_future_event\"}")
+                  (data-only :event nil :data "[DONE]")
+                  (malformed-json :event "response.created" :data "not json at all")))
+    (ert-info ((symbol-name (car case)))
+      (let ((parser (benedict-api-openai-responses--make-parser)))
+        (should-not (funcall parser (cdr case)))))))
 
 (ert-deftest benedict-api-openai-responses-maps-declared-model-controls ()
   "Canonical reasoning and output controls map to Responses request fields."

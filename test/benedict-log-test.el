@@ -14,7 +14,7 @@
 ;; The level macros do not evaluate their arguments when the level is off.  If
 ;; they did, a disabled trace would still cost a `format' of a payload, once
 ;; per frame, and the level would be a filter on output rather than on work.
-;; `benedict-log-costs-nothing-when-the-level-is-disabled' asserts it directly
+;; `benedict-log-level-gating-and-lazy-arguments' asserts it directly
 ;; by putting a side effect in an argument.
 ;;
 ;; The ring is bounded and says so.  A history that silently loses its old end
@@ -62,36 +62,21 @@ one changed would change what the next test means."
 
 ;;;; Level gating
 
-(ert-deftest benedict-log-drops-records-below-its-level ()
-  (benedict-log-test--with-log
-    (let ((benedict-log-level 'warn))
-      (benedict-log-error "kept")
-      (benedict-log-warn "kept too")
-      (benedict-log-info "dropped")
-      (benedict-log-trace "dropped too"))
-    (should (equal (benedict-log-test--messages) '("kept" "kept too")))))
-
-(ert-deftest benedict-log-records-nothing-when-its-level-is-nil ()
-  "Nil is off, not `error' -- there is no floor that always records."
-  (benedict-log-test--with-log
-    (let ((benedict-log-level nil))
-      (benedict-log-error "gone"))
-    (should-not (benedict-log-history))))
-
-(ert-deftest benedict-log-costs-nothing-when-the-level-is-disabled ()
-  "A disabled level must not evaluate its arguments.
-This is why the level entry points are macros: a trace that formats its
-payload before discovering it is disabled is a trace nobody can afford to
-leave enabled."
-  (benedict-log-test--with-log
-    (let ((evaluated 0))
-      (let ((benedict-log-level 'warn)
-            (benedict-log-echo-level nil))
-        (benedict-log-trace "%d" (cl-incf evaluated)))
-      (should (= evaluated 0))
-      (let ((benedict-log-level 'trace))
-        (benedict-log-trace "%d" (cl-incf evaluated)))
-      (should (= evaluated 1)))))
+(ert-deftest benedict-log-level-gating-and-lazy-arguments ()
+  "Nil disables all records; filtered levels do not evaluate their arguments."
+  (dolist (case '((warn warn ("error" "warning") 0)
+                  (disabled nil nil 0)
+                  (trace trace ("error" "warning" "info" "trace 1") 1)))
+    (ert-info ((symbol-name (car case)))
+      (benedict-log-test--with-log
+        (let ((benedict-log-level (nth 1 case))
+              (evaluated 0))
+          (benedict-log-error "error")
+          (benedict-log-warn "warning")
+          (benedict-log-info "info")
+          (benedict-log-trace "trace %d" (cl-incf evaluated))
+          (should (equal (benedict-log-test--messages) (nth 2 case)))
+          (should (= evaluated (nth 3 case))))))))
 
 (ert-deftest benedict-log-signals-on-an-unknown-level ()
   "An unknown level is a programming error and says so."
@@ -99,39 +84,27 @@ leave enabled."
 
 ;;;; The ring
 
-(ert-deftest benedict-log-drops-its-oldest-records-past-the-limit ()
+(ert-deftest benedict-log-ring-retains-filters-and-clears ()
+  "History is chronological and bounded; filtering and clear preserve its contract."
   (benedict-log-test--with-log
     (let ((benedict-log-limit 3))
       (dotimes (index 5)
         (benedict-log-info "record %d" index))
-      (should (equal (benedict-log-test--messages)
-                     '("record 2" "record 3" "record 4")))
-      (should (= (benedict-log-dropped) 2)))))
-
-(ert-deftest benedict-log-history-reads-oldest-first ()
-  "The ring is newest-first internally; readers get chronological order."
-  (benedict-log-test--with-log
-    (benedict-log-info "first")
-    (benedict-log-info "second")
-    (should (equal (benedict-log-test--messages) '("first" "second")))))
-
-(ert-deftest benedict-log-history-filters-by-level ()
-  (benedict-log-test--with-log
-    (benedict-log-error "bad")
-    (benedict-log-debug "chatty")
-    (should (equal (mapcar (lambda (record) (plist-get record :message))
-                           (benedict-log-history 'warn))
-                   '("bad")))))
-
-(ert-deftest benedict-log-clear-empties-the-ring-and-the-drop-count ()
-  (benedict-log-test--with-log
-    (let ((benedict-log-limit 1))
-      (benedict-log-info "a")
-      (benedict-log-info "b")
-      (should (= (benedict-log-dropped) 1))
-      (benedict-log-clear)
-      (should-not (benedict-log-history))
-      (should (= (benedict-log-dropped) 0)))))
+      (ert-info ("bounded chronological history")
+        (should (equal (benedict-log-test--messages)
+                       '("record 2" "record 3" "record 4")))
+        (should (= (benedict-log-dropped) 2)))
+      (benedict-log-error "bad")
+      (benedict-log-debug "chatty")
+      (ert-info ("history filter")
+        (should (equal (mapcar (lambda (record) (plist-get record :message))
+                               (benedict-log-history 'warn))
+                       '("bad"))))
+      (ert-info ("clear")
+        (should (= (benedict-log-dropped) 4))
+        (benedict-log-clear)
+        (should-not (benedict-log-history))
+        (should (= (benedict-log-dropped) 0))))))
 
 (ert-deftest benedict-log-lines-are-readable ()
   "`benedict-log-lines' is for a human or an agent, not for a parser."

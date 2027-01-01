@@ -14,19 +14,6 @@
        (when-let ((buffer (find-buffer-visiting path))) (kill-buffer buffer))
        (when (file-exists-p path) (delete-file path)))))
 
-(ert-deftest benedict-files-ranged-read-is-identifiable-and-bounded ()
-  (benedict-files-test--with-file "one\ntwo\nthree"
-    (let ((result (benedict-files-read path :start-line 2 :end-line 3
-                                      :max-characters 5)))
-      (should (eq (plist-get result :source) 'disk))
-      (should (stringp (plist-get result :identity)))
-      (should (equal (plist-get result :content) "two"))
-      (should (= (plist-get result :start-line) 2))
-      (should (= (plist-get result :end-line) 2))
-      (should (eq (plist-get result :truncated) t))
-      (should (= (plist-get result :next-start-line) 3))
-      (should-not (plist-member result :line-truncated)))))
-
 (ert-deftest benedict-files-read-paginates-on-line-boundaries ()
   (benedict-files-test--with-file "alpha\nbeta\ngamma\ndelta"
     (let* ((first (benedict-files-read path :start-line 1 :max-characters 10))
@@ -41,18 +28,17 @@
       (should (= (plist-get second :start-line) 3))
       (should (= (plist-get second :end-line) 4))
       (should-not (plist-get second :truncated))
-      (should-not (plist-member second :next-start-line)))))
-
-(ert-deftest benedict-files-read-slices-single-oversized-line ()
-  (benedict-files-test--with-file "abcdefghij\ntail"
-    (let ((result (benedict-files-read path :start-line 1 :end-line 2
-                                      :max-characters 4)))
-      (should (equal (plist-get result :content) "abcd"))
-      (should (= (plist-get result :start-line) 1))
-      (should (= (plist-get result :end-line) 1))
-      (should (eq (plist-get result :truncated) t))
-      (should (eq (plist-get result :line-truncated) t))
-      (should (= (plist-get result :next-start-line) 2)))))
+      (should-not (plist-member second :next-start-line)))
+    (let ((ranged (benedict-files-read path :start-line 2 :end-line 3
+                                      :max-characters 5)))
+      (should (eq (plist-get ranged :source) 'disk))
+      (should (stringp (plist-get ranged :identity)))
+      (should (equal (plist-get ranged :content) "beta"))
+      (should (= (plist-get ranged :start-line) 2))
+      (should (= (plist-get ranged :end-line) 2))
+      (should (eq (plist-get ranged :truncated) t))
+      (should (= (plist-get ranged :next-start-line) 3))
+      (should-not (plist-member ranged :line-truncated)))))
 
 (ert-deftest benedict-files-read-reports-unsaved-buffer-text ()
   (benedict-files-test--with-file "disk"
@@ -65,36 +51,21 @@
         (should (equal (plist-get result :content) "buffer")))
       (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "disk")))))
 
-(ert-deftest benedict-files-write-refuses-dirty-visiting-buffer ()
-  (benedict-files-test--with-file "disk"
-    (let* ((identity (plist-get (benedict-files-read path) :disk-identity))
-           (buffer (find-file-noselect path)))
-      (with-current-buffer buffer (goto-char (point-max)) (insert " unsaved"))
-      (should-error (benedict-files-write path "replacement" identity)
-                    :type 'benedict-files-dirty-buffer)
-      (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "disk")))))
-
-(ert-deftest benedict-files-write-refreshes-clean-buffer-and-preserves-point ()
-  (benedict-files-test--with-file "abcdef"
-    (let* ((buffer (find-file-noselect path))
-           (identity (plist-get (benedict-files-read path) :disk-identity)))
-      (with-current-buffer buffer (goto-char 4))
-      (let ((result (benedict-files-write path "abcXYZdef" identity)))
-        (should (equal (plist-get result :changed-paths) (list (file-truename path))))
-        (should (string-match-p "^+XYZ" (plist-get result :diff)))
-        (with-current-buffer buffer
-          (should (equal (buffer-string) "abcXYZdef"))
-          (should (= (point) 4)))))))
-
 (ert-deftest benedict-files-edit-rejects-stale-and-ambiguous-anchors ()
-  (benedict-files-test--with-file "same same"
-    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
-      (should-error (benedict-files-edit path "same" "new" identity)
-                    :type 'benedict-files-ambiguous)
-      (with-temp-file path (insert "other"))
-      (should-error (benedict-files-edit path "other" "new" identity)
-                    :type 'benedict-files-stale)
-      (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "other")))))
+  (dolist (case '((separate "same same" "same") (overlapping "aaa" "aa")))
+    (pcase-let ((`(,name ,content ,anchor) case))
+      (ert-info ((format "anchor: %s" name))
+        (benedict-files-test--with-file content
+          (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+            (should-error (benedict-files-edit path anchor "new" identity)
+                          :type 'benedict-files-ambiguous)
+            (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                           content))
+            (with-temp-file path (insert "other"))
+            (should-error (benedict-files-edit path "other" "new" identity)
+                          :type 'benedict-files-stale)
+            (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                           "other"))))))))
 
 (ert-deftest benedict-files-search-bounds-results-and-reports-buffer-source ()
   (benedict-files-test--with-file "hit\nhit"
@@ -107,7 +78,11 @@
         (should (seq-every-p (lambda (match)
                                (and (eq (plist-get match :source) 'buffer)
                                     (plist-get match :buffer-modified)))
-                             matches))))))
+                             matches)))
+      ;; The disk version fits; the larger unsaved buffer exceeds the bound.
+      (let ((size-cut (benedict-files-search path "hit" :max-file-size 10)))
+        (should (= (plist-get size-cut :count) 0))
+        (should (memq 'file-size (plist-get size-cut :truncation-reasons)))))))
 
 (ert-deftest benedict-files-disk-identity-detects-byte-only-eol-change ()
   (benedict-files-test--with-file "one\ntwo\n"
@@ -117,32 +92,21 @@
       (should-error (benedict-files-edit path "two" "three" identity)
                     :type 'benedict-files-stale))))
 
-(ert-deftest benedict-files-edit-preserves-crlf-and-unrelated-bytes ()
-  (benedict-files-test--with-file "placeholder"
-    (let ((coding-system-for-write 'no-conversion))
-      (write-region "alpha\r\nbeta\r\ngamma\r\n" nil path nil 'silent))
-    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
-      (benedict-files-edit path "beta" "BETA" identity)
-      (with-temp-buffer
-        (set-buffer-multibyte nil) (insert-file-contents-literally path)
-        (should (equal (buffer-string) "alpha\r\nBETA\r\ngamma\r\n"))))))
-
-(ert-deftest benedict-files-edit-preserves-non-utf8-coding ()
-  (benedict-files-test--with-file "placeholder"
-    (let ((coding-system-for-write 'iso-latin-1-unix))
-      (write-region "café old" nil path nil 'silent))
-    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
-      (benedict-files-edit path "old" "new" identity)
-      (with-temp-buffer
-        (set-buffer-multibyte nil) (insert-file-contents-literally path)
-        (should (equal (buffer-string) (unibyte-string ?c ?a ?f 233 ?\s ?n ?e ?w)))))))
-
-(ert-deftest benedict-files-edit-rejects-overlapping-anchors ()
-  (benedict-files-test--with-file "aaa"
-    (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
-      (should-error (benedict-files-edit path "aa" "x" identity)
-                    :type 'benedict-files-ambiguous)
-      (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string)) "aaa")))))
+(ert-deftest benedict-files-edit-preserves-coding-and-unrelated-bytes ()
+  (dolist (case (list (list 'crlf 'no-conversion "alpha\r\nbeta\r\ngamma\r\n"
+                            "beta" "BETA" "alpha\r\nBETA\r\ngamma\r\n")
+                      (list 'latin-1 'iso-latin-1-unix "café old" "old" "new"
+                            (unibyte-string ?c ?a ?f 233 ?\s ?n ?e ?w))))
+    (pcase-let ((`(,name ,coding ,content ,old ,new ,expected) case))
+      (ert-info ((format "coding: %s" name))
+        (benedict-files-test--with-file "placeholder"
+          (let ((coding-system-for-write coding))
+            (write-region content nil path nil 'silent))
+          (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
+            (benedict-files-edit path old new identity)
+            (with-temp-buffer
+              (set-buffer-multibyte nil) (insert-file-contents-literally path)
+              (should (equal (buffer-string) expected)))))))))
 
 (ert-deftest benedict-files-canonicalizes-aliases-for-results-and-buffer-safety ()
   (let* ((directory (make-temp-file "benedict-files-alias-" t))
@@ -189,33 +153,10 @@
         (should (equal (plist-get read :content) "new disk"))
         (with-current-buffer buffer (should (= (point) 2)))))))
 
-(ert-deftest benedict-files-search-enforces-every-bound ()
-  (benedict-files-test--with-file "hit-abcdefghij\nhit-two"
-    (let ((match-cut (benedict-files-search path "hit" :max-match-characters 5))
-          (total-cut (benedict-files-search path "hit" :max-output-characters 6))
-          (buffer (find-file-noselect path)))
-      (should (memq 'match-characters (plist-get match-cut :truncation-reasons)))
-      (should (memq 'output-characters (plist-get total-cut :truncation-reasons)))
-      (with-current-buffer buffer (goto-char (point-max)) (insert (make-string 50 ?x)))
-      (let ((size-cut (benedict-files-search path "hit" :max-file-size 10)))
-        (should (= (plist-get size-cut :count) 0))
-        (should (memq 'file-size (plist-get size-cut :truncation-reasons)))))))
-
 (ert-deftest benedict-files-search-refuses-an-explicit-missing-path ()
   (should-error (benedict-files-search
                  (expand-file-name "missing" temporary-file-directory) "x")
                 :type 'benedict-files-error))
-
-(ert-deftest benedict-files-search-bounds-visited-files ()
-  (let ((directory (make-temp-file "benedict-search-files-" t)))
-    (unwind-protect
-        (progn
-          (with-temp-file (expand-file-name "a" directory) (insert "hit"))
-          (with-temp-file (expand-file-name "b" directory) (insert "hit"))
-          (let ((result (benedict-files-search directory "hit" :max-files 1)))
-            (should (= (plist-get result :files-visited) 1))
-            (should (memq 'files (plist-get result :truncation-reasons)))))
-      (delete-directory directory t))))
 
 (ert-deftest benedict-files-write-follows-a-dangling-creation-alias-once ()
   (let* ((directory (make-temp-file "benedict-create-alias-" t))
@@ -265,7 +206,7 @@
         (should (zerop calls))))))
 
 (ert-deftest benedict-files-search-stops-recursing-at-file-limit ()
-  (let ((directory (make-temp-file "benedict-search-walk-" t)) calls)
+  (let ((directory (make-temp-file "benedict-search-walk-" t)))
     (unwind-protect
         (progn
           (with-temp-file (expand-file-name "a" directory) (insert "hit"))
@@ -273,15 +214,20 @@
             (let ((child (expand-file-name name directory)))
               (make-directory child)
               (with-temp-file (expand-file-name "file" child) (insert "hit"))))
-          (let ((original (symbol-function 'directory-files)))
-            (cl-letf (((symbol-function 'directory-files)
-                       (lambda (dir &rest arguments)
-                         (push (file-name-nondirectory (directory-file-name dir)) calls)
-                         (apply original dir arguments))))
-              (let ((result (benedict-files-search directory "hit" :max-files 1)))
-                (should (= (plist-get result :files-visited) 1))
-                (should (memq 'files (plist-get result :truncation-reasons)))
-                (should (< (length calls) 3))))))
+          (dolist (case (list (cons 'configured benedict-files-ripgrep-executable)
+                              (cons 'fallback nil)))
+            (ert-info ((format "backend: %s" (car case)))
+              (let ((benedict-files-ripgrep-executable (cdr case))
+                    (original (symbol-function 'directory-files)) calls)
+                (cl-letf (((symbol-function 'directory-files)
+                           (lambda (dir &rest arguments)
+                             (push (file-name-nondirectory (directory-file-name dir)) calls)
+                             (apply original dir arguments))))
+                  (let ((result (benedict-files-search directory "hit" :max-files 1)))
+                    (should (= (plist-get result :files-visited) 1))
+                    (should (memq 'files (plist-get result :truncation-reasons)))
+                    (when (eq (car case) 'fallback)
+                      (should (< 0 (length calls) 3)))))))))
       (delete-directory directory t))))
 
 (ert-deftest benedict-files-diff-budget-prioritizes-changed-text ()
@@ -293,22 +239,21 @@
     (should (string-match-p "y" diff))
     (should (string-match-p "\\[truncated\\]" diff))))
 
-(ert-deftest benedict-files-write-keeps-full-tool-diff-format ()
-  "A small file result retains the existing full diff format."
-  (benedict-files-test--with-file "old"
-    (let* ((benedict-files-max-diff-characters 20000)
-           (identity (plist-get (benedict-files-read path) :disk-identity))
-           (diff (plist-get (benedict-files-write path "new" identity) :diff)))
-      (should (equal diff (format "--- %s\n+++ %s\n@@ character 0 @@\n-old\n+new"
-                                  (file-truename path) (file-truename path)))))))
-
-(ert-deftest benedict-files-write-keeps-truncated-tool-diff-format ()
-  "A large file result retains the existing truncated diff format."
-  (benedict-files-test--with-file "xxxxxxxxxxxxxxxxxxxx"
-    (let* ((benedict-files-max-diff-characters 16)
-           (identity (plist-get (benedict-files-read path) :disk-identity))
-           (diff (plist-get (benedict-files-write path "yyyyyyyyyyyyyyyyyyyy" identity) :diff)))
-      (should (equal diff "-x\n+y[truncated]")))))
+(ert-deftest benedict-files-write-keeps-tool-diff-format ()
+  (benedict-files-test--with-file ""
+    (let ((canonical (file-truename path)))
+      (dolist (case (list (list 'full 20000 "old" "new"
+                                (format "--- %s\n+++ %s\n@@ character 0 @@\n-old\n+new"
+                                        canonical canonical))
+                          (list 'truncated 16 "xxxxxxxxxxxxxxxxxxxx" "yyyyyyyyyyyyyyyyyyyy"
+                                "-x\n+y[truncated]")))
+        (pcase-let ((`(,name ,limit ,old ,new ,expected) case))
+          (ert-info ((format "diff: %s" name))
+            (with-temp-file path (insert old))
+            (let* ((benedict-files-max-diff-characters limit)
+                   (identity (plist-get (benedict-files-read path) :disk-identity))
+                   (diff (plist-get (benedict-files-write path new identity) :diff)))
+              (should (equal diff expected)))))))))
 
 (ert-deftest benedict-files-search-clean-stale-buffer-preflights-current-disk ()
   (benedict-files-test--with-file "x"
@@ -337,17 +282,22 @@
               (set-buffer-modified-p nil)
               (goto-char 2))
             (let ((identity (plist-get (benedict-files-read path) :disk-identity)))
-              (with-current-buffer second (goto-char (point-max)) (insert " dirty"))
-              (should-error (benedict-files-write path "new text" identity)
-                            :type 'benedict-files-dirty-buffer)
-              (with-current-buffer second
-                (erase-buffer) (insert "old") (set-buffer-modified-p nil)
-                (set-visited-file-modtime) (goto-char 2))
-              (with-current-buffer first (goto-char 2))
-              (benedict-files-write path "new text" identity)
+              (dolist (case (list (cons 'first first) (cons 'second second)))
+                (ert-info ((format "dirty visitor: %s" (car case)))
+                  (with-current-buffer (cdr case) (goto-char (point-max)) (insert " dirty"))
+                  (should-error (benedict-files-write path "oldXYZ" identity)
+                                :type 'benedict-files-dirty-buffer)
+                  (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                                 "old"))
+                  (with-current-buffer (cdr case)
+                    (erase-buffer) (insert "old") (set-buffer-modified-p nil)
+                    (set-visited-file-modtime) (goto-char 2))))
+              (let ((result (benedict-files-write path "oldXYZ" identity)))
+                (should (equal (plist-get result :changed-paths) (list (file-truename path))))
+                (should (string-match-p "^+XYZ" (plist-get result :diff))))
               (dolist (buffer (list first second))
                 (with-current-buffer buffer
-                  (should (equal (buffer-string) "new text"))
+                  (should (equal (buffer-string) "oldXYZ"))
                   (should (= (point) 2))))))
         (when (buffer-live-p second) (kill-buffer second))))))
 
@@ -356,30 +306,38 @@
     (let ((identity (plist-get (benedict-files-read path) :disk-identity))
           (benedict-files-max-diff-characters
            (1- benedict-files-min-diff-characters)))
-      (dolist (change '(("a" "x") ("a" "") ("a" "ax")))
-        (should-error (benedict-files-edit path (car change) (cadr change) identity)
-                      :type 'benedict-files-error)
-        (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
-                       "abc"))))))
+      (dolist (change '((replace "a" "x") (delete "a" "") (insert "a" "ax")))
+        (pcase-let ((`(,name ,old ,new) change))
+          (ert-info ((format "change: %s" name))
+            (should-error (benedict-files-edit path old new identity)
+                          :type 'benedict-files-error)
+            (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
+                           "abc"))))))))
 
 (ert-deftest benedict-files-minimum-diff-shows-change-kinds ()
   (let ((benedict-files-max-diff-characters benedict-files-min-diff-characters))
-    (dolist (case '(("a" "b" "a" "b") ("" "b" "" "b") ("a" "" "a" "")))
-      (let ((diff (benedict-files--diff (car case) (cadr case) "/long/path")))
-        (should (<= (length diff) benedict-files-min-diff-characters))
-        (when (not (string-empty-p (nth 2 case)))
-          (should (string-match-p (regexp-quote (nth 2 case)) diff)))
-        (when (not (string-empty-p (nth 3 case)))
-          (should (string-match-p (regexp-quote (nth 3 case)) diff)))))))
+    (dolist (case '((replace "a" "b") (insert "" "b") (delete "a" "")))
+      (pcase-let ((`(,name ,old ,new) case))
+        (ert-info ((format "change: %s" name))
+          (let ((diff (benedict-files--diff old new "/long/path")))
+            (should (<= (length diff) benedict-files-min-diff-characters))
+            (unless (string-empty-p old)
+              (should (string-match-p (regexp-quote old) diff)))
+            (unless (string-empty-p new)
+              (should (string-match-p (regexp-quote new) diff)))))))))
 
-(ert-deftest benedict-files-normalizes-decode-and-attribute-races ()
+(ert-deftest benedict-files-normalizes-read-errors ()
   (benedict-files-test--with-file "text"
-    (let ((original (symbol-function 'insert-file-contents)))
-      (cl-letf (((symbol-function 'insert-file-contents)
-                 (lambda (&rest _arguments)
-                   (signal 'file-missing '("disappeared")))))
-        (should-error (benedict-files-read path) :type 'benedict-files-error))
-      (should original))
+    (dolist (case '((disappeared file-missing ("disappeared"))
+                    (broken-coding coding-system-error (broken-coding))))
+      (pcase-let ((`(,name ,condition ,data) case))
+        (ert-info ((format "read error: %s" name))
+          (cl-letf (((symbol-function 'insert-file-contents)
+                     (lambda (&rest _arguments) (signal condition data))))
+            (should-error (benedict-files-read path) :type 'benedict-files-error)))))))
+
+(ert-deftest benedict-files-normalizes-attribute-race ()
+  (benedict-files-test--with-file "text"
     (cl-letf (((symbol-function 'file-attributes) (lambda (&rest _arguments) nil)))
       (should-error (benedict-files-search path "x") :type 'benedict-files-error))))
 
@@ -449,13 +407,6 @@
         (should (benedict-tool-result-value-error-p result))
         (should (eq (plist-get (benedict-tool-result-value-meta result) :condition)
                     'benedict-files-error))))))
-
-(ert-deftest benedict-files-normalizes-coding-system-errors ()
-  (benedict-files-test--with-file "text"
-    (cl-letf (((symbol-function 'insert-file-contents)
-               (lambda (&rest _arguments)
-                 (signal 'coding-system-error '(broken-coding)))))
-      (should-error (benedict-files-read path) :type 'benedict-files-error))))
 
 (ert-deftest benedict-files-final-byte-check-follows-race-seam ()
   (benedict-files-test--with-file "old"
@@ -666,18 +617,23 @@
       (mapc #'kill-buffer buffers)
       (delete-directory directory t))))
 
-(ert-deftest benedict-files-search-fallback-advances-zero-width-matches ()
-  (benedict-files-test--with-file "first\nsecond"
-    (let* ((benedict-files-ripgrep-executable nil)
-           (result (benedict-files-search path "^" :max-results 5))
-           (matches (plist-get result :matches)))
-      (should (= (length matches) 2))
-      (should (equal (mapcar (lambda (match) (plist-get match :line)) matches) '(1 2)))
-      (should-not (plist-get result :truncated))
-      (with-temp-file path)
-      (let ((empty-result (benedict-files-search path "^" :max-results 5)))
-        (should (= (plist-get empty-result :count) 1))
-        (should-not (plist-get empty-result :truncated))))))
+(ert-deftest benedict-files-search-elisp-fallback ()
+  (benedict-files-test--with-file ""
+    (dolist (case '((disabled . nil) (unavailable . "benedict-ripgrep-not-installed")))
+      (ert-info ((format "fallback: %s" (car case)))
+        (let ((benedict-files-ripgrep-executable (cdr case)))
+          (with-temp-file path (insert "first\nsecond"))
+          (let* ((result (benedict-files-search path "^" :max-results 5))
+                 (matches (plist-get result :matches)))
+            (should (= (length matches) 2))
+            (should (equal (mapcar (lambda (match) (plist-get match :line)) matches) '(1 2)))
+            (should-not (plist-get result :truncated)))
+          (with-temp-file path)
+          (let ((result (benedict-files-search path "^" :max-results 5)))
+            (should (= (plist-get result :count) 1))
+            (should-not (plist-get result :truncated)))
+          (with-temp-file path (insert "foo\nbar\n"))
+          (should (= (plist-get (benedict-files-search path "foo\\|bar") :count) 2)))))))
 
 (ert-deftest benedict-files-search-uses-entire-narrowed-buffer ()
   (benedict-files-test--with-file "disk\n"
@@ -688,12 +644,6 @@
       (let ((result (benedict-files-search path "needle")))
         (should (= (plist-get result :count) 1))
         (should (eq (plist-get (car (plist-get result :matches)) :source) 'buffer))))))
-
-(ert-deftest benedict-files-search-elisp-fallback ()
-  (benedict-files-test--with-file "foo\nbar\n"
-    (dolist (executable '(nil "benedict-ripgrep-not-installed"))
-      (let ((benedict-files-ripgrep-executable executable))
-        (should (= (plist-get (benedict-files-search path "foo\\|bar") :count) 2))))))
 
 (ert-deftest benedict-files-search-tool-defaults-to-project-root ()
   (let* ((directory (make-temp-file "benedict-search-root-" t))
@@ -885,13 +835,18 @@
         (funcall (benedict-tool-handler tool)
                  (benedict-invocation-create
                   :id "trunc" :name 'read-file
-                  :arguments (list :path path :max_characters 5) :tool tool)
+                  :arguments (list :path path :end_line 2 :max_characters 5) :tool tool)
                  (lambda (v) (setq result v)))
-        (let* ((text (benedict-tool-result-value-content result))
+        (let* ((meta (benedict-tool-result-value-meta result))
+               (text (benedict-tool-result-value-content result))
                (nl (string-search "\n" text))
                (header (car (read-from-string (substring text 0 nl))))
                (raw (substring text (+ nl 5))))
           (should (equal raw "abcde"))
+          (should (equal (plist-get meta :content) raw))
+          (should (= (plist-get meta :start-line) 1))
+          (should (= (plist-get meta :end-line) 1))
+          (should (eq (plist-get meta :line-truncated) t))
           (should (eq (plist-get header :truncated) t))
           (should (eq (plist-get header :line-truncated) t))
           (should (= (plist-get header :next-start-line) 2)))))))

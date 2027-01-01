@@ -6,44 +6,43 @@
 
 (ert-deftest benedict-chat-composition-current-session-and-live-reuse ()
   "Chat returns the store session and reuses its buffer without configuration."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-test-with-store-dir store
-        (let* ((root (make-temp-file "benedict-chat-project-" t))
-               (model (benedict-test-model)) (configured 0) session buffer)
-          (unwind-protect
-              (progn
-                (setq session (benedict-chat-new-project-session
-                               root model (lambda (_) (cl-incf configured)))
-                      buffer (benedict-chat-buffer-for-session session))
-                (should (benedict-session-p session))
-                (should (buffer-live-p buffer))
-                (with-current-buffer buffer
-                  (let ((inhibit-read-only t)) (goto-char (point-max)) (insert "DRAFT")))
-                (should (eq session (benedict-chat-resume-project-session
-                                     (benedict-session-id session))))
-                (should (eq buffer (benedict-chat-buffer-for-session session)))
-                (let ((default-directory store))
-                  (cl-letf (((symbol-function 'completing-read)
-                             (lambda (&rest _) (benedict-session-id session)))
-                            ((symbol-function 'benedict-models-read)
-                             (lambda (&rest _) (error "Live reuse prompted for a model")))
-                            ((symbol-function 'pop-to-buffer) (lambda (b &rest _) b)))
-                    (should (eq session (call-interactively #'benedict-chat-resume-project-session))))
-                  (should (equal (buffer-local-value 'default-directory buffer)
-                                 (benedict-project-root root))))
-                (should (= configured 1))
-                (with-current-buffer buffer (should (string-search "DRAFT" (buffer-string))))
-                (kill-buffer buffer)
-                (setq buffer (benedict-chat-for-session session))
-                (should (eq session (buffer-local-value 'benedict-chat--session buffer)))
-                (benedict-store-close-session session)
-                (with-current-buffer buffer
-                  (should-error (benedict-chat-send "closed") :type 'user-error)))
-            (when (and session (benedict-session-p session))
-              (ignore-errors (benedict-store-close-session session)))
-            (when (buffer-live-p buffer) (kill-buffer buffer))
-            (delete-directory root t)))))))
+  (benedict-test-with-run
+    (benedict-test-with-store-dir store
+      (let* ((root (make-temp-file "benedict-chat-project-" t))
+             (model (benedict-test-model)) (configured 0) session buffer)
+        (unwind-protect
+            (progn
+              (setq session (benedict-chat-new-project-session
+                             root model (lambda (_) (cl-incf configured)))
+                    buffer (benedict-chat-buffer-for-session session))
+              (should (benedict-session-p session))
+              (should (buffer-live-p buffer))
+              (with-current-buffer buffer
+                (let ((inhibit-read-only t)) (goto-char (point-max)) (insert "DRAFT")))
+              (should (eq session (benedict-chat-resume-project-session
+                                   (benedict-session-id session))))
+              (should (eq buffer (benedict-chat-buffer-for-session session)))
+              (let ((default-directory store))
+                (cl-letf (((symbol-function 'completing-read)
+                           (lambda (&rest _) (benedict-session-id session)))
+                          ((symbol-function 'benedict-models-read)
+                           (lambda (&rest _) (error "Live reuse prompted for a model")))
+                          ((symbol-function 'pop-to-buffer) (lambda (b &rest _) b)))
+                  (should (eq session (call-interactively #'benedict-chat-resume-project-session))))
+                (should (equal (buffer-local-value 'default-directory buffer)
+                               (benedict-project-root root))))
+              (should (= configured 1))
+              (with-current-buffer buffer (should (string-search "DRAFT" (buffer-string))))
+              (kill-buffer buffer)
+              (setq buffer (benedict-chat-for-session session))
+              (should (eq session (buffer-local-value 'benedict-chat--session buffer)))
+              (benedict-store-close-session session)
+              (with-current-buffer buffer
+                (should-error (benedict-chat-send "closed") :type 'user-error)))
+          (when (and session (benedict-session-p session))
+            (ignore-errors (benedict-store-close-session session)))
+          (when (buffer-live-p buffer) (kill-buffer buffer))
+          (delete-directory root t))))))
 
 (defconst benedict-chat-composition-test--tools (benedict-tool-list))
 

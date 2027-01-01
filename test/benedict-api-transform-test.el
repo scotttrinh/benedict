@@ -83,7 +83,7 @@ treat neighbouring entries differently."
       (benedict-api-lower entries gpt (lambda (id _model _entry) (concat "n-" id)))
       (should (equal (benedict-entry-content (car entries)) before)))))
 
-;;;; The degradation table, same origin
+;;;; Same-origin signatures and thinking degradation
 
 (ert-deftest benedict-api-transform-keeps-same-origin-signatures ()
   "Same origin preserves everything verbatim, which is the whole point of
@@ -101,84 +101,43 @@ recording origin on every assistant entry."
       ;; what is under test here.
       (should (equal (benedict-entry-content (nth 0 lowered)) content)))))
 
-(ert-deftest benedict-api-transform-keeps-same-origin-redacted-thinking ()
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,_) (benedict-api-transform-test--models))
-                 (block (benedict-block-thinking "" :signature "t" :redacted t))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-test--assistant gpt (list block)))
-                           gpt)))
-      (should (equal (benedict-api-transform-test--content lowered) (list block))))))
+(ert-deftest benedict-api-transform-lowers-thinking-by-origin ()
+  "Keep replayable same-origin thinking; degrade foreign or empty thinking.
+Signed empty thinking is replayable only by its issuer; foreign redacted
+thinking is ciphertext that must not be sent to another provider."
+  (dolist (case `((same-origin-redacted same
+                   (,(benedict-block-thinking "" :signature "t" :redacted t))
+                   (,(benedict-block-thinking "" :signature "t" :redacted t)))
+                  (same-origin-signed-empty same
+                   (,(benedict-block-thinking "" :signature "rs_123"))
+                   (,(benedict-block-thinking "" :signature "rs_123")))
+                  (same-origin-unsigned-empty same
+                   (,(benedict-block-thinking "   ") ,(benedict-block-text "answer"))
+                   (,(benedict-block-text "answer")))
+                  (foreign-redacted foreign
+                   (,(benedict-block-thinking "secret" :signature "t" :redacted t)
+                    ,(benedict-block-text "answer"))
+                   (,(benedict-block-text "answer")))
+                  (foreign-thinking foreign
+                   (,(benedict-block-thinking "step one" :signature "t"))
+                   (,(benedict-block-text "step one")))
+                  (foreign-signed-empty foreign
+                   (,(benedict-block-thinking "" :signature "rs_1")
+                    ,(benedict-block-text "answer"))
+                   (,(benedict-block-text "answer")))))
+    (pcase-let ((`(,name ,origin ,content ,expected) case))
+      (ert-info ((format "%s" name))
+        (benedict-test-with-clean-registries
+          (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-test--models))
+                       (source (if (eq origin 'same) gpt claude))
+                       (lowered (benedict-api-lower
+                                 (list (benedict-api-transform-test--assistant
+                                        source content))
+                                 gpt)))
+            (should (equal (benedict-api-transform-test--content lowered)
+                           expected))))))))
 
-(ert-deftest benedict-api-transform-keeps-signed-empty-thinking-same-origin ()
-  "A provider returning encrypted reasoning sends a signature and no text.
-Dropping the block breaks replay continuity, so the signature outranks
-the emptiness rule."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,_) (benedict-api-transform-test--models))
-                 (block (benedict-block-thinking "" :signature "rs_123"))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-test--assistant gpt (list block)))
-                           gpt)))
-      (should (equal (benedict-api-transform-test--content lowered) (list block))))))
-
-(ert-deftest benedict-api-transform-drops-unsigned-empty-thinking-same-origin ()
-  "Emptiness only survives when a signature justifies it."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,_) (benedict-api-transform-test--models))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-test--assistant
-                                  gpt (list (benedict-block-thinking "   ")
-                                            (benedict-block-text "answer"))))
-                           gpt)))
-      (should (equal (benedict-api-transform-test--content lowered)
-                     (list (benedict-block-text "answer")))))))
-
-;;;; The degradation table, foreign origin
-
-(ert-deftest benedict-api-transform-drops-foreign-redacted-thinking ()
-  "Redacted thinking is ciphertext only its issuer can decrypt, so it is
-dropped rather than converted -- sending it on is at best rejected."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-test--models))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-test--assistant
-                                  claude
-                                  (list (benedict-block-thinking "secret"
-                                                                :signature "t"
-                                                                :redacted t)
-                                        (benedict-block-text "answer"))))
-                           gpt)))
-      (should (equal (benedict-api-transform-test--content lowered)
-                     (list (benedict-block-text "answer")))))))
-
-(ert-deftest benedict-api-transform-converts-foreign-thinking-to-text ()
-  "The reasoning still has value to the new model; only the protocol
-artifact of a signature it did not issue has to go."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-test--models))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-test--assistant
-                                  claude
-                                  (list (benedict-block-thinking "step one"
-                                                                :signature "t"))))
-                           gpt)))
-      (should (equal (benedict-api-transform-test--content lowered)
-                     (list (benedict-block-text "step one")))))))
-
-(ert-deftest benedict-api-transform-drops-foreign-signed-empty-thinking ()
-  "The keep-if-signed rule is same-origin only: an empty foreign thinking
-block would convert to an empty text block, which is worse than nothing."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-test--models))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-test--assistant
-                                  claude
-                                  (list (benedict-block-thinking "" :signature "rs_1")
-                                        (benedict-block-text "answer"))))
-                           gpt)))
-      (should (equal (benedict-api-transform-test--content lowered)
-                     (list (benedict-block-text "answer")))))))
+;;;; Foreign-origin signatures
 
 (ert-deftest benedict-api-transform-strips-foreign-text-signatures ()
   "The signature key must be absent, not present and nil: adapters serialize

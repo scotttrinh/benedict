@@ -19,12 +19,12 @@
 ;; Three assertions correspond to specific defects in the transport that
 ;; preceded the reset, and each is written to fail if that defect returns:
 ;;
-;;   `benedict-http-ignores-unknown-sse-fields' -- the predecessor's field
+;;   `benedict-http-sse-field-grammar' -- the predecessor's field
 ;;   parser ended in a fallback that swept any unrecognized line into the data
 ;;   payload.  A server that also sends `id:' lines, which the SSE grammar
 ;;   explicitly allows, would have produced JSON that does not parse.
 ;;
-;;   `benedict-http-reports-the-status-it-was-given' -- the predecessor
+;;   `benedict-http-outcome-represents-headers-and-body' -- the predecessor
 ;;   reported a hardcoded 200 whenever curl exited zero, which cannot tell a
 ;;   200 from a 204 and cannot see a redirect at all.
 ;;
@@ -85,12 +85,11 @@ prefix of one."
 
 ;;;; Exit criterion: a recorded stream frames identically at any chunking
 
-(ert-deftest benedict-http-frames-a-recorded-stream-into-parsable-events ()
-  "Every recorded fixture yields one event per `data:' line, all valid JSON.
+(ert-deftest benedict-http-frames-recorded-streams ()
+  "Recorded fixtures yield valid JSON events regardless of chunk boundaries.
 
-The JSON assertion is the one that catches a field-handling bug: a framer
-that folds an unknown field into the payload still produces the right
-NUMBER of events, and produces them corrupted."
+Checking JSON catches unknown fields folded into otherwise correctly counted
+payloads.  Every chunking must yield the same events as a whole stream."
   (dolist (fixture benedict-http-test-fixtures)
     (ert-info (fixture)
       (let* ((text (benedict-test-fixture-contents fixture))
@@ -99,106 +98,46 @@ NUMBER of events, and produces them corrupted."
         (should (equal (car (car events)) "response.created"))
         (should (equal (car (car (last events))) "response.completed"))
         (dolist (event events)
-          ;; Signals rather than returning nil on malformed input, which is
-          ;; the assertion: the payload survived framing intact.
-          (should (json-parse-string (cdr event))))))))
-
-(ert-deftest benedict-http-splits-frames-across-chunk-boundaries ()
-  "A recorded stream must frame identically however its bytes arrive."
-  (dolist (fixture benedict-http-test-fixtures)
-    (let* ((text (benedict-test-fixture-contents fixture))
-           (expected (benedict-http-test--replay text)))
-      (dolist (size benedict-http-test-chunk-sizes)
-        (ert-info ((format "%s at %d bytes" fixture size))
-          (should (equal (benedict-http-test--replay text size) expected)))))))
+          (should (json-parse-string (cdr event))))
+        (dolist (size benedict-http-test-chunk-sizes)
+          (ert-info ((format "%d-byte chunks" size))
+            (should (equal (benedict-http-test--replay text size) events))))))))
 
 ;;;; SSE field handling
 
-(ert-deftest benedict-http-ignores-unknown-sse-fields ()
-  "`id:', `retry:', comments, and unknown fields never reach the payload.
+(ert-deftest benedict-http-sse-field-grammar ()
+  "Frame known fields, line endings, and incomplete events per the SSE grammar."
+  (dolist (case '((unknown-fields
+                   ": a comment\nid: 42\nretry: 3000\nx-vendor: whatever\nevent: tick\ndata: {\"n\":1}\n\n"
+                   (("tick" . "{\"n\":1}")))
+                  (joined-data "data: one\ndata: two\ndata:\n\n" ((nil . "one\ntwo\n")))
+                  (one-space "data:  padded\n\n" ((nil . " padded")))
+                  (no-space "data:tight\n\n" ((nil . "tight")))
+                  (crlf "event: tick\r\ndata: {\"n\":1}\r\n\r\n" (("tick" . "{\"n\":1}")))
+                  (cr "event: tick\rdata: {\"n\":1}\r\r" (("tick" . "{\"n\":1}")))
+                  (lf "event: tick\ndata: {\"n\":1}\n\n" (("tick" . "{\"n\":1}")))
+                  (event-without-data "event: ping\n\n" nil)
+                  (comment-only ": keepalive\n\n" nil)
+                  (empty-data "data:\n\n" nil)
+                  (partial "data: whole\n\ndata: partial\n" ((nil . "whole")))
+                  (missing-event "data: bare\n\n" ((nil . "bare")))))
+    (ert-info ((symbol-name (car case)))
+      (should (equal (benedict-http-test--replay (nth 1 case)) (nth 2 case))))))
 
-The SSE grammar allows all of them; a parser that treats anything it does
-not recognize as data corrupts every payload in a stream that uses one."
-  (should (equal (benedict-http-test--replay
-                  (concat ": a comment\n"
-                          "id: 42\n"
-                          "retry: 3000\n"
-                          "x-vendor: whatever\n"
-                          "event: tick\n"
-                          "data: {\"n\":1}\n"
-                          "\n"))
-                 '(("tick" . "{\"n\":1}")))))
-
-(ert-deftest benedict-http-joins-multiple-data-lines-with-newlines ()
-  "Several `data:' lines are one payload, joined with newlines, per the grammar."
-  (should (equal (benedict-http-test--replay "data: one\ndata: two\ndata:\n\n")
-                 '((nil . "one\ntwo\n")))))
-
-(ert-deftest benedict-http-strips-exactly-one-leading-space ()
-  "A payload may begin with whitespace of its own, so trimming is wrong."
-  (should (equal (benedict-http-test--replay "data:  padded\n\n")
-                 '((nil . " padded"))))
-  (should (equal (benedict-http-test--replay "data:tight\n\n")
-                 '((nil . "tight")))))
-
-(ert-deftest benedict-http-accepts-every-line-ending-the-grammar-allows ()
-  "CRLF, LF, and a lone CR all end a line; two in a row end an event."
-  (let ((expected '(("tick" . "{\"n\":1}"))))
-    (should (equal (benedict-http-test--replay
-                    "event: tick\r\ndata: {\"n\":1}\r\n\r\n")
-                   expected))
-    (should (equal (benedict-http-test--replay
-                    "event: tick\rdata: {\"n\":1}\r\r")
-                   expected))
-    (should (equal (benedict-http-test--replay
-                    "event: tick\ndata: {\"n\":1}\n\n")
-                   expected))))
-
-(ert-deftest benedict-http-holds-back-a-trailing-carriage-return ()
-  "A CRLF split across two chunks is one line ending, not two.
-
-Without the hold-back the CR ends a line, the LF that follows ends
-another, and the empty line between them dispatches the event one frame
-early -- with half its data."
-  (let* ((events nil)
-         (parser (benedict-http-sse-parser
-                  (lambda (type data) (push (cons type data) events)))))
-    (funcall parser "data: one\r")
-    (funcall parser "\ndata: two\r\n\r\n")
-    (should (equal (nreverse events) '((nil . "one\ntwo"))))))
-
-(ert-deftest benedict-http-holds-a-bare-carriage-return-until-the-flush ()
-  "A trailing CR is ambiguous until the body ends, and only then resolves.
-
-While bytes may still arrive, a final CR could be half a CRLF, so the
-event it would close is held.  The flush is what says no more bytes are
-coming -- which is why the transport calls the parser with nil in its
-sentinel rather than letting the process exit speak for itself."
-  (let* ((events nil)
-         (parser (benedict-http-sse-parser
-                  (lambda (type data) (push (cons type data) events)))))
-    (funcall parser "event: tick\rdata: {\"n\":1}\r\r")
-    (should-not events)
-    (funcall parser nil)
-    (should (equal events '(("tick" . "{\"n\":1}"))))))
-
-(ert-deftest benedict-http-does-not-dispatch-an-event-without-data ()
-  "An event with no data is not dispatched, per the grammar.
-A lone `data:' is a keep-alive, not a payload of zero bytes, and a
-comment is not an event at all."
-  (should-not (benedict-http-test--replay "event: ping\n\n"))
-  (should-not (benedict-http-test--replay ": keepalive\n\n"))
-  (should-not (benedict-http-test--replay "data:\n\n")))
-
-(ert-deftest benedict-http-discards-a-trailing-partial-event ()
-  "Bytes with no closing blank line are held, not guessed at."
-  (should (equal (benedict-http-test--replay "data: whole\n\ndata: partial\n")
-                 '((nil . "whole")))))
-
-(ert-deftest benedict-http-reports-a-missing-event-field-as-nil ()
-  "A stream with no `event:' lines is legal; the type is nil, not empty."
-  (should (equal (benedict-http-test--replay "data: bare\n\n")
-                 '((nil . "bare")))))
+(ert-deftest benedict-http-defers-ambiguous-trailing-carriage-returns ()
+  "A trailing CR waits for a possible LF or for the transport's flush."
+  (dolist (case '((split-crlf "data: one\r" "\ndata: two\r\n\r\n"
+                   ((nil . "one\ntwo")))
+                  (bare-cr-flush "event: tick\rdata: {\"n\":1}\r\r" nil
+                   (("tick" . "{\"n\":1}")))))
+    (ert-info ((symbol-name (car case)))
+      (let* ((events nil)
+             (parser (benedict-http-sse-parser
+                      (lambda (type data) (push (cons type data) events)))))
+        (funcall parser (nth 1 case))
+        (should-not events)
+        (funcall parser (nth 2 case))
+        (should (equal (nreverse events) (nth 3 case)))))))
 
 ;;;; What curl is asked to do
 
@@ -371,46 +310,27 @@ EXIT is curl's exit status and SSE marks the request as streaming."
       (delete-file header-file)
       (delete-file stderr-file))))
 
-(ert-deftest benedict-http-reports-the-status-it-was-given ()
-  "The status comes from the dumped headers, never from the exit code.
-
-Reporting 200 because curl exited zero cannot distinguish a 200 from a
-204, and cannot see a 404 that arrived with a body at all."
-  (let ((result (benedict-http-test--outcome
-                 0 "" "HTTP/2 204 \r\ncontent-length: 0\r\n\r\n")))
-    (should (equal (plist-get result :status) 204)))
-  (let ((result (benedict-http-test--outcome
-                 22 "{\"error\":\"nope\"}"
-                 "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\r\n")))
-    (should (equal (plist-get result :status) 404))
-    (should (equal (plist-get result :body) "{\"error\":\"nope\"}"))))
-
-(ert-deftest benedict-http-downcases-header-names ()
-  (let ((result (benedict-http-test--outcome
-                 0 "" "HTTP/2 429 \r\nRetry-After: 30\r\n\r\n")))
-    (should (equal (alist-get "retry-after" (plist-get result :headers)
-                              nil nil #'equal)
-                   "30"))))
-
-(ert-deftest benedict-http-reads-the-last-header-block ()
-  "A 100 Continue or a redirect leaves an earlier block that is not the answer."
-  (let ((result (benedict-http-test--outcome
-                 0 ""
-                 (concat "HTTP/1.1 100 Continue\r\n\r\n"
-                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n"))))
-    (should (equal (plist-get result :status) 200))
-    (should (equal (plist-get result :headers)
-                   '(("content-type" . "text/event-stream"))))))
-
-(ert-deftest benedict-http-omits-the-body-from-a-successful-stream ()
-  "A 2xx stream's bytes were delivered as events; repeating them is noise.
-Every other status carries its body, which is where an error message is."
-  (let ((success (benedict-http-test--outcome 0 "ignored" "HTTP/2 200 \r\n\r\n"
-                                              nil t))
-        (failure (benedict-http-test--outcome 22 "{\"error\":1}"
-                                              "HTTP/2 500 \r\n\r\n" nil t)))
-    (should-not (plist-member success :body))
-    (should (equal (plist-get failure :body) "{\"error\":1}"))))
+(ert-deftest benedict-http-outcome-represents-headers-and-body ()
+  "Report the final status, normalized headers and appropriate response body."
+  (dolist (case '((no-content 0 "" "HTTP/2 204 \r\ncontent-length: 0\r\n\r\n" nil
+                   (:status 204 :headers (("content-length" . "0")) :body ""))
+                  (http-error 22 "{\"error\":\"nope\"}"
+                   "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\r\n" nil
+                   (:status 404 :headers (("content-type" . "application/json"))
+                    :body "{\"error\":\"nope\"}"))
+                  (header-case 0 "" "HTTP/2 429 \r\nRetry-After: 30\r\n\r\n" nil
+                   (:status 429 :headers (("retry-after" . "30")) :body ""))
+                  (last-header-block 0 ""
+                   "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n" nil
+                   (:status 200 :headers (("content-type" . "text/event-stream")) :body ""))
+                  (stream-success 0 "ignored" "HTTP/2 200 \r\n\r\n" t
+                   (:status 200 :headers nil))
+                  (stream-error 22 "{\"error\":1}" "HTTP/2 500 \r\n\r\n" t
+                   (:status 500 :headers nil :body "{\"error\":1}"))))
+    (ert-info ((symbol-name (car case)))
+      (should (equal (benedict-http-test--outcome
+                      (nth 1 case) (nth 2 case) (nth 3 case) nil (nth 4 case))
+                     (nth 5 case))))))
 
 (ert-deftest benedict-http-reports-a-transport-failure-with-curls-reason ()
   "With no status line there was no response, so curl's own message is all there is."
@@ -437,18 +357,19 @@ Every other status carries its body, which is where an error message is."
   "Streaming and ordinary requests deliver the first failure without a timer."
   (dolist (send '(benedict-http-stream benedict-http-request))
     (dolist (failure '((:status 503) (:error "connection failed" :reason process :exit 7)))
-      (let ((benedict-http-result-filter-functions nil)
-            delivered)
-        (cl-letf (((symbol-function 'benedict-http-available-p) (lambda () t))
-                  ((symbol-function 'benedict-http--start)
-                   (lambda (request) (benedict-http--sentinel request 'curl)))
-                  ((symbol-function 'process-status) (lambda (_) 'exit))
-                  ((symbol-function 'process-exit-status) (lambda (_) 7))
-                  ((symbol-function 'benedict-http--outcome) (lambda (&rest _) failure))
-                  ((symbol-function 'run-at-time) (lambda (&rest _) (ert-fail "Unexpected timer"))))
-          (funcall send "https://example.invalid/"
-                   :on-end (lambda (result) (push result delivered)))
-          (should (equal delivered (list failure))))))))
+      (ert-info ((format "%s: %S" send failure))
+        (let ((benedict-http-result-filter-functions nil)
+              delivered)
+          (cl-letf (((symbol-function 'benedict-http-available-p) (lambda () t))
+                    ((symbol-function 'benedict-http--start)
+                     (lambda (request) (benedict-http--sentinel request 'curl)))
+                    ((symbol-function 'process-status) (lambda (_) 'exit))
+                    ((symbol-function 'process-exit-status) (lambda (_) 7))
+                    ((symbol-function 'benedict-http--outcome) (lambda (&rest _) failure))
+                    ((symbol-function 'run-at-time) (lambda (&rest _) (ert-fail "Unexpected timer"))))
+            (funcall send "https://example.invalid/"
+                     :on-end (lambda (result) (push result delivered)))
+            (should (equal delivered (list failure)))))))))
 
 (ert-deftest benedict-http-does-not-rearm-timeout-after-synchronous-completion ()
   "The sentinel can finish a request while Emacs is writing the body."

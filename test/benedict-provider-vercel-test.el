@@ -290,14 +290,14 @@
 
 (ert-deftest benedict-provider-vercel-bad-refresh-does-not-replace-cache ()
   "Reject empty, non-2xx, malformed, and wholly unusable responses."
-  (dolist (reply '((:status 200 :body "{\"data\":[]}")
-                   (:status 200 :body "{\"data\":{\"secret\":true}}")
-                   (:status 200 :body "{secret-invalid-json")
-                   (:status 200 :body "{\"data\":[{\"type\":\"language\",\"id\":\"bad\",\"max_tokens\":0}]}")
-                   (:status 503 :body "{\"data\":[{\"type\":\"language\",\"id\":\"secret-valid-looking\"}]}")
-                   (:body "{\"data\":[{\"type\":\"language\",\"id\":\"secret-valid-looking\"}]}")))
-    (ert-info ((format "Fixture status %S" (plist-get reply :status)))
-      (benedict-provider-vercel-test--with-reply reply 1
+  (dolist (case '((empty :status 200 :body "{\"data\":[]}")
+                  (wrong-shape :status 200 :body "{\"data\":{\"secret\":true}}")
+                  (malformed-json :status 200 :body "{secret-invalid-json")
+                  (unusable-model :status 200 :body "{\"data\":[{\"type\":\"language\",\"id\":\"bad\",\"max_tokens\":0}]}")
+                  (error-status :status 503 :body "{\"data\":[{\"type\":\"language\",\"id\":\"secret-valid-looking\"}]}")
+                  (missing-status :body "{\"data\":[{\"type\":\"language\",\"id\":\"secret-valid-looking\"}]}")))
+    (ert-info ((symbol-name (car case)))
+      (benedict-provider-vercel-test--with-reply (cdr case) 1
         (let* ((valid (benedict-provider-vercel-test--cached-model "cache-only"))
                (bytes (benedict-provider-vercel-test--seed-cache (float-time) (list valid)))
                (diagnostics nil)

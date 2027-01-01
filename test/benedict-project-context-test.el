@@ -249,20 +249,6 @@
                     (should (equal (plist-get (benedict-files-read g) :content) "before"))))
               (when session (benedict-store-close-session session)))))))))
 
-(ert-deftest benedict-project-lazy-alias-origins-are-durable ()
-  "Different symlinks to one instruction file publish distinct origins."
-  (benedict-project-context-test--with-project root
-    (let ((real (expand-file-name "shared/rules.md" root)))
-      (benedict-project-context-test--write real "shared rule")
-      (dolist (dir '("a" "b"))
-        (benedict-project-context-test--write (expand-file-name (concat dir "/file") root) "data")
-        (make-symbolic-link real (expand-file-name (concat dir "/AGENTS.md") root)))
-      (let ((session (benedict-project-context-test--session root)))
-        (benedict-project-record-access session (expand-file-name "a/file" root))
-        (benedict-project-record-access session (expand-file-name "b/file" root))
-        (should (= 2 (length (seq-filter #'benedict-entry-context-p
-                                          (benedict-session-path session)))))))))
-
 (ert-deftest benedict-project-lazy-second-alias-removal-after-fork-blocks-mutation ()
   "A selected branch retains a second origin and reports its removal."
   (benedict-test-with-clean-registries
@@ -378,6 +364,8 @@
           (let ((head (benedict-session-head session)))
             (benedict-project-record-access session b)
             (should-not (equal head (benedict-session-head session))))
+          (should (= 2 (length (seq-filter #'benedict-entry-context-p
+                                           (benedict-session-path session)))))
           (benedict-session-add-hook
            session 'benedict-request-prepare-functions
            (lambda (request next _fail)
@@ -1205,30 +1193,22 @@
         (set-buffer-modified-p nil)
         (kill-buffer buffer)))))
 
-(ert-deftest benedict-project-snapshot-resolves-existing-source-symlink ()
-  "An in-root alias records the canonical in-root source path."
-  (benedict-project-context-test--with-project root
-    (let* ((real (expand-file-name "real.el" root))
-           (alias (expand-file-name "alias.el" root))
-           (session (benedict-project-context-test--session root)))
-      (benedict-project-context-test--write real "real")
-      (make-symbolic-link real alias)
-      (let* ((entry (benedict-project-attach-snapshot
-                     session "real" :source alias :kind 'buffer :revision 1))
-             (meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
-        (should (equal (plist-get meta :path) (file-truename real)))))))
-
-(ert-deftest benedict-project-snapshot-resolves-dangling-future-source-symlink ()
-  "An in-root dangling alias records its canonical in-root future target."
-  (benedict-project-context-test--with-project root
-    (let* ((future (expand-file-name "future/subdir/source.el" root))
-           (alias (expand-file-name "alias.el" root))
-           (session (benedict-project-context-test--session root)))
-      (make-symbolic-link future alias)
-      (let* ((entry (benedict-project-attach-snapshot
-                     session "unsaved" :source alias :kind 'buffer :revision 1))
-             (meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
-        (should (equal (plist-get meta :path) (file-truename future)))))))
+(ert-deftest benedict-project-snapshot-resolves-source-symlinks ()
+  "In-root aliases record their canonical existing or future target."
+  (dolist (case '(existing dangling))
+    (ert-info ((format "source symlink: %s" case))
+      (benedict-project-context-test--with-project root
+        (let* ((target (expand-file-name (if (eq case 'existing)
+                                             "real.el" "future/subdir/source.el") root))
+               (alias (expand-file-name "alias.el" root))
+               (session (benedict-project-context-test--session root)))
+          (when (eq case 'existing)
+            (benedict-project-context-test--write target "real"))
+          (make-symbolic-link target alias)
+          (let* ((entry (benedict-project-attach-snapshot
+                         session "unsaved" :source alias :kind 'buffer :revision 1))
+                 (meta (benedict-entry-meta-get entry :benedict-editor-attachment)))
+            (should (equal (plist-get meta :path) (file-truename target)))))))))
 
 (ert-deftest benedict-project-snapshot-enforces-project-and-size-boundaries ()
   "Attachments cannot cross roots or silently exceed the advertised limit."

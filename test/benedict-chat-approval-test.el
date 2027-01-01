@@ -80,37 +80,36 @@
 
 (ert-deftest benedict-chat-approval-denied-routed-process-does-not-start ()
   "The real process tool cannot create a job or file after UI denial."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((root (make-temp-file "benedict-chat-process-" t))
-             (output (expand-file-name "output" root))
-             (shell "printf PRIVATE-PROCESS > output")
-             (harmless (benedict-tool-create :id 'harmless :parameters nil :sync t
-                                             :handler (lambda (_) (error "wrong tool"))))
-             (session (benedict-test-session '(((:tool-call harmless nil)) ((:text "done")))
-                                             :tools (list harmless)))
-             (processes (process-list)) chat review)
-        (unwind-protect
-            (progn
-              (benedict-session-add-hook
-               session 'benedict-tool-dispatch-functions
-               (lambda (invocation next)
-                 (funcall next (benedict-invocation-with
-                                invocation :tool benedict-chat-approval-test--process-tool
-                                :arguments (list :cwd root :shell shell)))) 10)
-              (benedict-approvals-attach session root)
-              (setq chat (benedict-chat-for-session session))
-              (benedict-session-submit session "go") (benedict-test-drain)
-              (setq review (benedict-chat-approval-test--review chat))
-              (with-current-buffer review (should (string-search shell (buffer-string))))
-              (benedict-chat-approval-test--click chat "Deny")
-              (benedict-test-drain)
-              (should-not (file-exists-p output))
-              (should (equal processes (process-list)))
-              (should-not (benedict-process--session-jobs session)))
-          (when (buffer-live-p chat) (kill-buffer chat))
-          (when (buffer-live-p review) (kill-buffer review))
-          (delete-directory root t))))))
+  (benedict-test-with-run
+    (let* ((root (make-temp-file "benedict-chat-process-" t))
+           (output (expand-file-name "output" root))
+           (shell "printf PRIVATE-PROCESS > output")
+           (harmless (benedict-tool-create :id 'harmless :parameters nil :sync t
+                                           :handler (lambda (_) (error "wrong tool"))))
+           (session (benedict-test-session '(((:tool-call harmless nil)) ((:text "done")))
+                                           :tools (list harmless)))
+           (processes (process-list)) chat review)
+      (unwind-protect
+          (progn
+            (benedict-session-add-hook
+             session 'benedict-tool-dispatch-functions
+             (lambda (invocation next)
+               (funcall next (benedict-invocation-with
+                              invocation :tool benedict-chat-approval-test--process-tool
+                              :arguments (list :cwd root :shell shell)))) 10)
+            (benedict-approvals-attach session root)
+            (setq chat (benedict-chat-for-session session))
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (setq review (benedict-chat-approval-test--review chat))
+            (with-current-buffer review (should (string-search shell (buffer-string))))
+            (benedict-chat-approval-test--click chat "Deny")
+            (benedict-test-drain)
+            (should-not (file-exists-p output))
+            (should (equal processes (process-list)))
+            (should-not (benedict-process--session-jobs session)))
+        (when (buffer-live-p chat) (kill-buffer chat))
+        (when (buffer-live-p review) (kill-buffer review))
+        (delete-directory root t)))))
 
 (ert-deftest benedict-chat-approval-routed-file-deny-stale-and-fresh ()
   "A routed file review is complete, denial and stale approval cannot write."
@@ -290,33 +289,32 @@
 
 (ert-deftest benedict-chat-approval-strips-untrusted-display-properties ()
   "Private text is shown literally, without supplied display properties."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((form (propertize "(message \"visible\")" 'display "HIDDEN"))
-             (tool (benedict-tool-create :id 'eval-elisp :parameters nil :sync t
-                                         :handler (lambda (_) (error "must not run"))))
-             (harmless (benedict-tool-create :id 'harmless :parameters nil :sync t
-                                             :handler (lambda (_) (error "wrong tool"))))
-             (session (benedict-test-session '(((:tool-call harmless nil))) :tools (list harmless)))
-             chat review)
-        (unwind-protect
-            (progn
-              (benedict-session-add-hook
-               session 'benedict-tool-dispatch-functions
-               (lambda (invocation next)
-                 (funcall next (benedict-invocation-with invocation :tool tool
-                                                        :arguments (list :form form)))) 10)
-              (benedict-approvals-attach session temporary-file-directory)
-              (setq chat (benedict-chat-for-session session))
-              (benedict-session-submit session "go") (benedict-test-drain)
-              (setq review (benedict-chat-approval-test--review chat))
-              (with-current-buffer review
-                (goto-char (point-min))
-                (should (search-forward "visible" nil t))
-                (should-not (get-text-property (match-beginning 0) 'display)))
-              (benedict-chat-approval-test--click chat "Deny"))
-          (when (buffer-live-p chat) (kill-buffer chat))
-          (when (buffer-live-p review) (kill-buffer review)))))))
+  (benedict-test-with-run
+    (let* ((form (propertize "(message \"visible\")" 'display "HIDDEN"))
+           (tool (benedict-tool-create :id 'eval-elisp :parameters nil :sync t
+                                       :handler (lambda (_) (error "must not run"))))
+           (harmless (benedict-tool-create :id 'harmless :parameters nil :sync t
+                                           :handler (lambda (_) (error "wrong tool"))))
+           (session (benedict-test-session '(((:tool-call harmless nil))) :tools (list harmless)))
+           chat review)
+      (unwind-protect
+          (progn
+            (benedict-session-add-hook
+             session 'benedict-tool-dispatch-functions
+             (lambda (invocation next)
+               (funcall next (benedict-invocation-with invocation :tool tool
+                                                      :arguments (list :form form)))) 10)
+            (benedict-approvals-attach session temporary-file-directory)
+            (setq chat (benedict-chat-for-session session))
+            (benedict-session-submit session "go") (benedict-test-drain)
+            (setq review (benedict-chat-approval-test--review chat))
+            (with-current-buffer review
+              (goto-char (point-min))
+              (should (search-forward "visible" nil t))
+              (should-not (get-text-property (match-beginning 0) 'display)))
+            (benedict-chat-approval-test--click chat "Deny"))
+        (when (buffer-live-p chat) (kill-buffer chat))
+        (when (buffer-live-p review) (kill-buffer review))))))
 
 (provide 'benedict-chat-approval-test)
 ;;; benedict-chat-approval-test.el ends here

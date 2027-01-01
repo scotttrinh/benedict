@@ -24,12 +24,9 @@
 (defmacro benedict-chat-header-test--with-chat (session-form &rest body)
   "Run BODY in BUFFER, the chat for SESSION from SESSION-FORM."
   (declare (indent 1) (debug t))
-  `(benedict-test-with-clean-registries
-     (benedict-test-with-manual-defer
-       (let* ((session ,session-form)
-              (buffer (benedict-chat-for-session session)))
-         (unwind-protect (with-current-buffer buffer ,@body)
-           (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+  `(benedict-test-with-run
+     (benedict-test-with-chat (session buffer ,session-form)
+       (with-current-buffer buffer ,@body))))
 
 (defmacro benedict-chat-header-test--with-stored (turns &rest body)
   "Run BODY in BUFFER, the chat for a stored SESSION replaying TURNS."
@@ -224,16 +221,6 @@ then the same for the header line."
           (should (= (car result) (+ mode-at mode-width)))
           (should (= (car result) (+ header-at header-width))))))))
 
-(ert-deftest benedict-chat-header-idle-status ()
-  "An idle session shows a quiet, inert status glyph."
-  (benedict-chat-header-test--with-chat (benedict-test-session nil)
-    (let ((status (benedict-chat-header-test--status)))
-      (should (equal "○" status))
-      (should (equal "Idle" (benedict-chat-header-test--help status)))
-      (should (eq 'benedict-chat-status-idle (benedict-chat-header-test--face status)))
-      (should-not (benedict-chat-header-test--binding status))
-      (should-not (benedict-chat-header-test--prop status 'display)))))
-
 (defun benedict-chat-header-test--working-tool ()
   "Register an asynchronous tool that never finishes."
   (benedict-deftool header-tool :description "Wait" :sync nil
@@ -257,6 +244,12 @@ then the same for the header line."
                                     :id "steady" :tools '(header-tool)))
     (let ((column (string-search "steady" (benedict-test-header)))
           seen)
+      (let ((status (benedict-chat-header-test--status)))
+        (should (equal "○" status))
+        (should (equal "Idle" (benedict-chat-header-test--help status)))
+        (should (eq 'benedict-chat-status-idle (benedict-chat-header-test--face status)))
+        (should-not (benedict-chat-header-test--binding status))
+        (should-not (benedict-chat-header-test--prop status 'display)))
       (benedict-session-add-hook
        session 'benedict-state-change-functions
        (lambda (_session _old new)
@@ -395,29 +388,6 @@ then the same for the header line."
     (button-activate (button-at (match-beginning 0)))
     (should-not (string-search "⚠" (benedict-test-header)))))
 
-(ert-deftest benedict-chat-header-queue-badge ()
-  "The queue badge counts steer and follow-up messages without quoting them."
-  (benedict-chat-header-test--with-chat (benedict-test-session '(((:text "ok"))))
-    (benedict-chat-send "go")
-    (should-not (string-search "⇥" (benedict-test-header)))
-    (benedict-session-follow-up session "PRIVATE-FOLLOW")
-    (benedict-chat-send "PRIVATE-STEER")
-    (benedict-chat-send "PRIVATE-STEER-2")
-    (let ((badge (benedict-chat-header-test--find "steer")))
-      (should (equal "⇥ 3" badge))
-      (should (eq 'benedict-chat-badge-queue (benedict-chat-header-test--face badge)))
-      (should (equal "Queued: 2 steer, 1 follow-up — click to edit queue"
-                     (benedict-chat-header-test--help badge)))
-      (should-not (string-search "PRIVATE" (benedict-test-header-help)))
-      (should (eq 'benedict-chat-edit-queue (benedict-chat-header-test--binding badge)))
-      (save-window-excursion
-        (benedict-chat-header-test--click badge)
-        (let ((editor (current-buffer)))
-          (unwind-protect
-              (progn (should (eq 'benedict-chat-queue-mode major-mode))
-                     (should (string-search "PRIVATE-FOLLOW" (buffer-string))))
-            (when (eq major-mode 'benedict-chat-queue-mode) (kill-buffer editor))))))))
-
 (defun benedict-chat-header-test--queue-badge ()
   "Return the queue badge's text and counted tooltip, or nil when hidden."
   (when-let* ((badge (benedict-chat-header-test--find "\\`Queued:")))
@@ -426,8 +396,8 @@ then the same for the header line."
                                 (benedict-chat-header-test--help badge)))))
 
 (ert-deftest benedict-chat-header-queue-badge-follows-queue-changes ()
-  "Enqueueing, editing, joining, dropping, and discarding redraw the badge."
-  (benedict-chat-header-test--with-chat (benedict-test-session nil)
+  "Queue changes redraw the private badge and its click opens the editor."
+  (benedict-chat-header-test--with-chat (benedict-test-session '(((:text "ok"))))
     (with-temp-buffer (benedict-session-steer session "a"))
     (should (equal '("⇥ 1" "Queued: 1 steer, 0 follow-up")
                    (benedict-chat-header-test--queue-badge)))
@@ -448,7 +418,26 @@ then the same for the header line."
       (should (equal '("⇥ 1" "Queued: 0 steer, 1 follow-up")
                      (benedict-chat-header-test--queue-badge))))
     (benedict-session-abort session t)
-    (should-not (benedict-chat-header-test--queue-badge))))
+    (should-not (benedict-chat-header-test--queue-badge))
+    (benedict-chat-send "go")
+    (should-not (string-search "⇥" (benedict-test-header)))
+    (benedict-session-follow-up session "PRIVATE-FOLLOW")
+    (benedict-chat-send "PRIVATE-STEER")
+    (benedict-chat-send "PRIVATE-STEER-2")
+    (let ((badge (benedict-chat-header-test--find "steer")))
+      (should (equal "⇥ 3" badge))
+      (should (eq 'benedict-chat-badge-queue (benedict-chat-header-test--face badge)))
+      (should (equal "Queued: 2 steer, 1 follow-up — click to edit queue"
+                     (benedict-chat-header-test--help badge)))
+      (should-not (string-search "PRIVATE" (benedict-test-header-help)))
+      (should (eq 'benedict-chat-edit-queue (benedict-chat-header-test--binding badge)))
+      (save-window-excursion
+        (benedict-chat-header-test--click badge)
+        (let ((editor (current-buffer)))
+          (unwind-protect
+              (progn (should (eq 'benedict-chat-queue-mode major-mode))
+                     (should (string-search "PRIVATE-FOLLOW" (buffer-string))))
+            (when (eq major-mode 'benedict-chat-queue-mode) (kill-buffer editor))))))))
 
 (ert-deftest benedict-chat-header-queue-badge-follows-drain ()
   "The drain notification itself redraws the badge."
@@ -469,11 +458,7 @@ then the same for the header line."
          (push (with-current-buffer buffer (car (benedict-chat-header-test--queue-badge)))
                seen)))
       (benedict-test-drain)
-      (should (equal '("⇥ 1" nil) (reverse seen))))))
-
-(ert-deftest benedict-chat-header-uninstall-stops-following-queue ()
-  "The queue handler is subscribed once and removed on uninstall."
-  (benedict-chat-header-test--with-chat (benedict-test-session nil)
+      (should (equal '("⇥ 1" nil) (reverse seen))))
     (benedict-chat-install)
     (should (equal '(benedict-chat-on-queue-change) benedict-queue-change-functions))
     (should-not (benedict-chat-on-queue-change (benedict-session-create)))
@@ -484,28 +469,28 @@ then the same for the header line."
 
 ;;;; Model and effort
 
-(ert-deftest benedict-chat-header-model-segment ()
-  "The model segment names the model and switches it on click."
-  (benedict-chat-header-test--with-chat (benedict-test-session nil)
-    (let ((model (benedict-chat-header-test--find "\\`fake/fake-model\\'")))
-      (should (equal "fake-model" model))
-      (should (eq 'benedict-chat-switch-model (benedict-chat-header-test--binding model)))
-      (let ((other (benedict-test-model :id "other-model")))
-        (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) other)))
-          (benedict-chat-header-test--click model)))
-      (should (string-search "other-model" (benedict-test-header))))))
-
-(ert-deftest benedict-chat-header-without-model ()
-  "A session with no model omits the model and effort segments."
-  (benedict-chat-header-test--with-chat (benedict-session-create :id "bare")
-    (should (= 3 (length (benedict-test-header-segments))))
-    (should (benedict-chat-header-test--context))))
-
-(ert-deftest benedict-chat-header-effort-hidden-without-controls ()
-  "Models without reasoning controls show no effort indicator."
-  (benedict-chat-header-test--with-chat (benedict-test-session nil)
-    (should-not (benedict-chat-header-test--effort))
-    (should-not (string-match-p "[–○◔◑◕●☀]R" (benedict-test-header)))))
+(ert-deftest benedict-chat-header-model-segment-and-missing-controls ()
+  "A model can be switched; missing reasoning controls leave effort hidden."
+  (dolist (case '(no-model no-controls))
+    (ert-info ((format "model case: %s" case))
+      (benedict-chat-header-test--with-chat
+          (if (eq case 'no-model)
+              (benedict-session-create :id "bare")
+            (benedict-test-session nil))
+        (when (eq case 'no-model)
+          (should (= 3 (length (benedict-test-header-segments))))
+          (should (benedict-chat-header-test--context)))
+        (should-not (benedict-chat-header-test--effort))
+        (should-not (string-match-p "[–○◔◑◕●☀]R" (benedict-test-header)))
+        (when (eq case 'no-controls)
+          (let ((model (benedict-chat-header-test--find "\\`fake/fake-model\\'")))
+            (should (equal "fake-model" model))
+            (should (eq 'benedict-chat-switch-model
+                        (benedict-chat-header-test--binding model)))
+            (let ((other (benedict-test-model :id "other-model")))
+              (cl-letf (((symbol-function 'benedict-models-read) (lambda (&rest _) other)))
+                (benedict-chat-header-test--click model)))
+            (should (string-search "other-model" (benedict-test-header)))))))))
 
 (ert-deftest benedict-chat-header-effort-levels-in-tty ()
   "Each reasoning level has its glyph and is redrawn as soon as it is set."
@@ -526,11 +511,7 @@ then the same for the header line."
         (should (equal (cadr case) effort))
         (should (eq (nth 2 case) (benedict-chat-header-test--face effort)))
         (should (equal (format "Reasoning effort: %s (click to change)" (car case))
-                       (benedict-chat-header-test--help effort)))))))
-
-(ert-deftest benedict-chat-header-effort-click-asks-only-for-level ()
-  "Clicking the effort indicator prompts once, for a reasoning level."
-  (benedict-chat-header-test--with-chat (benedict-chat-header-test--reasoning-session)
+                       (benedict-chat-header-test--help effort)))))
     (let (offered)
       (cl-letf (((symbol-function 'completing-read)
                  (lambda (_prompt collection &rest _)
@@ -544,27 +525,25 @@ then the same for the header line."
 
 ;;;; Context
 
-(ert-deftest benedict-chat-header-context-glyphs-in-tty ()
-  "The context glyph fills as usage approaches the window."
+(ert-deftest benedict-chat-header-context-glyphs-and-threshold-faces ()
+  "Context glyphs fill with usage and faces follow the warning thresholds."
   (benedict-chat-header-test--with-chat (benedict-chat-header-test--window-session 1000)
     (dolist (case '((0 . "○C") (250 . "◔C") (500 . "◑C") (750 . "◕C")
                     (1000 . "●C") (4000 . "●C")))
-      (benedict-chat-header-test--usage session :input (car case))
-      (should (equal (cdr case) (benedict-chat-header-test--context))))))
-
-(ert-deftest benedict-chat-header-context-threshold-faces ()
-  "The context face follows the soft threshold and the 90% mark."
-  (benedict-chat-header-test--with-chat (benedict-chat-header-test--window-session 1000)
+      (ert-info ((format "context glyph: %S" case))
+        (benedict-chat-header-test--usage session :input (car case))
+        (should (equal (cdr case) (benedict-chat-header-test--context)))))
     (dolist (case '((0.7 699 benedict-chat-context-ok)
                     (0.7 700 benedict-chat-context-warn)
                     (0.7 899 benedict-chat-context-warn)
                     (0.7 900 benedict-chat-context-high)
                     (300 299 benedict-chat-context-ok)
                     (300 300 benedict-chat-context-warn)))
-      (let ((benedict-budget-soft-ratio (car case)))
-        (benedict-chat-header-test--usage session :input (cadr case))
-        (should (eq (nth 2 case) (benedict-chat-header-test--face
-                                  (benedict-chat-header-test--context))))))))
+      (ert-info ((format "context threshold: %S" case))
+        (let ((benedict-budget-soft-ratio (car case)))
+          (benedict-chat-header-test--usage session :input (cadr case))
+          (should (eq (nth 2 case) (benedict-chat-header-test--face
+                                    (benedict-chat-header-test--context)))))))))
 
 (ert-deftest benedict-chat-header-context-tooltip ()
   "The context tooltip breaks down usage, totals, cost, and tool turns."

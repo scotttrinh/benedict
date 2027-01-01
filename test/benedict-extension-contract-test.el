@@ -128,37 +128,36 @@
 
 (ert-deftest benedict-extension-contract-approval-covers-final-routed-operation ()
   "A cooperating policy composes routing before approval of one snapshot."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((executed nil)
-             (source (benedict-tool-create
-                      :id 'contract-source :parameters nil :sync t
-                      :handler (lambda (_invocation)
-                                 (setq executed 'source)
-                                 (benedict-tool-result :content "source"))))
-             (routed (benedict-tool-create
-                      :id 'contract-routed :parameters nil :sync t
-                      :handler (lambda (_invocation)
-                                 (setq executed 'routed)
-                                 (benedict-tool-result :content "routed"))))
-             (session (benedict-test-session
-                       '(((:tool-call contract-source nil)) ((:text "done")))
-                       :tools (list source))))
-        (benedict-session-put
-         session :contract-route
-         (lambda (invocation)
-           (benedict-invocation-with invocation :tool routed)))
-        (benedict-session-add-hook
-         session 'benedict-tool-dispatch-functions
-         #'benedict-contract-client-final-operation-gate)
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (let ((approved (benedict-session-get
-                         session :contract-approved-operation)))
-          (should (eq (benedict-invocation-tool approved) routed)))
-        (funcall (benedict-session-get session :contract-final-approval) t)
-        (benedict-test-drain)
-        (should (eq executed 'routed))))))
+  (benedict-test-with-run
+    (let* ((executed nil)
+           (source (benedict-tool-create
+                    :id 'contract-source :parameters nil :sync t
+                    :handler (lambda (_invocation)
+                               (setq executed 'source)
+                               (benedict-tool-result :content "source"))))
+           (routed (benedict-tool-create
+                    :id 'contract-routed :parameters nil :sync t
+                    :handler (lambda (_invocation)
+                               (setq executed 'routed)
+                               (benedict-tool-result :content "routed"))))
+           (session (benedict-test-session
+                     '(((:tool-call contract-source nil)) ((:text "done")))
+                     :tools (list source))))
+      (benedict-session-put
+       session :contract-route
+       (lambda (invocation)
+         (benedict-invocation-with invocation :tool routed)))
+      (benedict-session-add-hook
+       session 'benedict-tool-dispatch-functions
+       #'benedict-contract-client-final-operation-gate)
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (let ((approved (benedict-session-get
+                       session :contract-approved-operation)))
+        (should (eq (benedict-invocation-tool approved) routed)))
+      (funcall (benedict-session-get session :contract-final-approval) t)
+      (benedict-test-drain)
+      (should (eq executed 'routed)))))
 
 (defun benedict-contract-client-on-state (session _old new)
   "Cancel SESSION's test-owned work when NEW is stopping."
@@ -298,7 +297,8 @@
     (benedict-test-with-manual-defer
       (let ((seen nil)
             (session (benedict-test-session
-                      '(((:tool-call benedict-contract-shape-tool nil)))
+                      '(((:tool-call benedict-contract-shape-tool nil))
+                        ((:text "done")))
                       :tools '(benedict-contract-shape-tool))))
         (benedict-session-add-hook session 'benedict-tool-result-filter-functions
                                    #'benedict-contract-client-shape-result)
@@ -324,8 +324,17 @@
                  (benedict-entry-content result))))
           (should (equal (plist-get result-block :id)
                          (plist-get call :id)))
+          (should (equal (plist-get result-block :content) "long"))
           (should (= 1 (length (seq-filter #'benedict-entry-tool-result-p
-                                           (benedict-session-path session))))))))))
+                                           (benedict-session-path session)))))
+          (let* ((script (benedict-provider-fake-script-of (benedict-session-model session)))
+                 (requests (benedict-provider-fake-requests script))
+                 (entries (plist-get (nth 1 requests) :entries))
+                 (sent (seq-find #'benedict-entry-tool-result-p entries))
+                 (sent-block (car (benedict-entry-tool-results sent))))
+            (should (= (length requests) 2))
+            (should (equal (plist-get sent-block :id) (plist-get call :id)))
+            (should (equal (plist-get sent-block :content) "long"))))))))
 
 (ert-deftest benedict-extension-contract-model-change-retains-origin ()
   "A restored model change keeps origin, selects its provider, and appends."
@@ -469,95 +478,93 @@
 
 (ert-deftest benedict-extension-contract-skills-are-session-local ()
   "Two sessions compose distinct skills through request and tool hooks."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((script-a
-              (benedict-provider-fake-script
-               '(((:tool-call benedict-contract-read-a nil :id "call-a"))
-                 ((:text "a")))))
-             (script-b
-              (benedict-provider-fake-script
-               '(((:tool-call benedict-contract-read-b nil :id "call-b"))
-                 ((:text "b")))))
-             (tool-a (benedict-tool-create
-                      :id 'benedict-contract-read-a :parameters nil :sync t
-                      :handler #'benedict-contract-client-read-skill))
-             (tool-b (benedict-tool-create
-                      :id 'benedict-contract-read-b :parameters nil :sync t
-                      :handler #'benedict-contract-client-read-skill))
-             (a (benedict-session-create
-                 :model (benedict-provider-fake-model script-a :id "a")
-                 :system-prompt "base" :tools (list tool-a)))
-             (b (benedict-session-create
-                 :model (benedict-provider-fake-model script-b :id "b")
-                 :system-prompt "base" :tools (list tool-b))))
-        (benedict-session-put a :contract-skill "skill-a")
-        (benedict-session-put b :contract-skill "skill-b")
-        (benedict-session-add-hook
-         a 'benedict-request-filter-functions #'benedict-contract-client-skill-request)
-        (benedict-session-add-hook
-         b 'benedict-request-filter-functions #'benedict-contract-client-skill-request)
-        (should (equal (mapcar #'benedict-tool-id
-                               (benedict-session-tool-list a))
-                       '(benedict-contract-read-a)))
-        (should (equal (mapcar #'benedict-tool-id
-                               (benedict-session-tool-list b))
-                       '(benedict-contract-read-b)))
-        (benedict-session-submit a "go")
-        (benedict-session-submit b "go")
-        (benedict-test-drain)
-        (should (equal
-                 (plist-get (benedict-provider-fake-last-request script-a)
-                            :system-prompt)
-                 "base\nskill-a"))
-        (should (equal
-                 (plist-get (benedict-provider-fake-last-request script-b)
-                            :system-prompt)
-                 "base\nskill-b"))
-        (let* ((result-a
-                (seq-find #'benedict-entry-tool-result-p
-                          (benedict-session-path a)))
-               (result-b
-                (seq-find #'benedict-entry-tool-result-p
-                          (benedict-session-path b))))
-          (should (equal (plist-get (car (benedict-entry-content result-a))
-                                    :content)
-                         "skill-a"))
-          (should (equal (plist-get (car (benedict-entry-content result-b))
-                                    :content)
-                         "skill-b")))
-        (should (equal (benedict-session-system-prompt a) "base"))
-        (should (equal (benedict-session-system-prompt b) "base"))
-        (dolist (session (list a b))
-          (should-not
-           (seq-some (lambda (entry)
-                       (member (benedict-entry-text entry)
-                               '("skill-a" "skill-b")))
-                     (benedict-session-path session))))))))
+  (benedict-test-with-run
+    (let* ((script-a
+            (benedict-provider-fake-script
+             '(((:tool-call benedict-contract-read-a nil :id "call-a"))
+               ((:text "a")))))
+           (script-b
+            (benedict-provider-fake-script
+             '(((:tool-call benedict-contract-read-b nil :id "call-b"))
+               ((:text "b")))))
+           (tool-a (benedict-tool-create
+                    :id 'benedict-contract-read-a :parameters nil :sync t
+                    :handler #'benedict-contract-client-read-skill))
+           (tool-b (benedict-tool-create
+                    :id 'benedict-contract-read-b :parameters nil :sync t
+                    :handler #'benedict-contract-client-read-skill))
+           (a (benedict-session-create
+               :model (benedict-provider-fake-model script-a :id "a")
+               :system-prompt "base" :tools (list tool-a)))
+           (b (benedict-session-create
+               :model (benedict-provider-fake-model script-b :id "b")
+               :system-prompt "base" :tools (list tool-b))))
+      (benedict-session-put a :contract-skill "skill-a")
+      (benedict-session-put b :contract-skill "skill-b")
+      (benedict-session-add-hook
+       a 'benedict-request-filter-functions #'benedict-contract-client-skill-request)
+      (benedict-session-add-hook
+       b 'benedict-request-filter-functions #'benedict-contract-client-skill-request)
+      (should (equal (mapcar #'benedict-tool-id
+                             (benedict-session-tool-list a))
+                     '(benedict-contract-read-a)))
+      (should (equal (mapcar #'benedict-tool-id
+                             (benedict-session-tool-list b))
+                     '(benedict-contract-read-b)))
+      (benedict-session-submit a "go")
+      (benedict-session-submit b "go")
+      (benedict-test-drain)
+      (should (equal
+               (plist-get (benedict-provider-fake-last-request script-a)
+                          :system-prompt)
+               "base\nskill-a"))
+      (should (equal
+               (plist-get (benedict-provider-fake-last-request script-b)
+                          :system-prompt)
+               "base\nskill-b"))
+      (let* ((result-a
+              (seq-find #'benedict-entry-tool-result-p
+                        (benedict-session-path a)))
+             (result-b
+              (seq-find #'benedict-entry-tool-result-p
+                        (benedict-session-path b))))
+        (should (equal (plist-get (car (benedict-entry-content result-a))
+                                  :content)
+                       "skill-a"))
+        (should (equal (plist-get (car (benedict-entry-content result-b))
+                                  :content)
+                       "skill-b")))
+      (should (equal (benedict-session-system-prompt a) "base"))
+      (should (equal (benedict-session-system-prompt b) "base"))
+      (dolist (session (list a b))
+        (should-not
+         (seq-some (lambda (entry)
+                     (member (benedict-entry-text entry)
+                             '("skill-a" "skill-b")))
+                   (benedict-session-path session)))))))
 
 (ert-deftest benedict-extension-contract-project-root-is-captured ()
   "A lexical project tool survives ambient context changes in a run."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((root "/captured/project")
-             (tool (benedict-tool-create
-                    :id 'benedict-contract-root-tool :parameters nil :sync t
-                    :handler (benedict-contract-client-root-tool root)))
-             (session (benedict-test-session
-                       '(((:tool-call benedict-contract-root-tool nil))
-                         ((:text "done")))
-                       :tools (list tool))))
-        (benedict-session-submit session "go")
-        (with-temp-buffer
-          (setq default-directory "/other/")
-          (benedict-test-drain))
-        (let ((result (car (last
-                            (seq-filter #'benedict-entry-tool-result-p
-                                        (benedict-session-path session))))))
-          (should (equal
-                   (plist-get (car (benedict-entry-content result)) :content)
-                   "/captured/project")))
-        (should (benedict-session-path session))))))
+  (benedict-test-with-run
+    (let* ((root "/captured/project")
+           (tool (benedict-tool-create
+                  :id 'benedict-contract-root-tool :parameters nil :sync t
+                  :handler (benedict-contract-client-root-tool root)))
+           (session (benedict-test-session
+                     '(((:tool-call benedict-contract-root-tool nil))
+                       ((:text "done")))
+                     :tools (list tool))))
+      (benedict-session-submit session "go")
+      (with-temp-buffer
+        (setq default-directory "/other/")
+        (benedict-test-drain))
+      (let ((result (car (last
+                          (seq-filter #'benedict-entry-tool-result-p
+                                      (benedict-session-path session))))))
+        (should (equal
+                 (plist-get (car (benedict-entry-content result)) :content)
+                 "/captured/project")))
+      (should (benedict-session-path session)))))
 (ert-deftest benedict-extension-contract-adapter-composes-public-accessors ()
   "An adapter delegates public slots and leaves its base registration unchanged."
   (benedict-test-with-clean-registries

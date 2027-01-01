@@ -417,6 +417,34 @@ hooks."
          (set 'benedict-retry-http--installed
               benedict-test--retry-http-installed)))))
 
+(defmacro benedict-test-with-run (&rest body)
+  "Evaluate BODY with clean registries and manually stepped deferred work."
+  (declare (indent 0) (debug body))
+  `(benedict-test-with-clean-registries
+     (benedict-test-with-manual-defer
+       ,@body)))
+
+(cl-defmacro benedict-test-with-stored-session ((session directory &rest options) &rest body)
+  "Run BODY with SESSION stored in fresh DIRECTORY, then close and remove it.
+OPTIONS are passed to `benedict-store-new-session'.  Drain deferred work
+before exit: closing a busy session signals an error."
+  (declare (indent 1) (debug ((symbolp symbolp &rest form) body)))
+  `(benedict-test-with-run
+     (benedict-test-with-store-dir ,directory
+       (let ((,session (benedict-store-new-session :directory ,directory ,@options)))
+         (unwind-protect (progn ,@body)
+           (benedict-store-close-session ,session))))))
+
+(cl-defmacro benedict-test-with-chat ((session buffer session-form) &rest body)
+  "Bind SESSION and BUFFER to an attached chat from SESSION-FORM during BODY.
+Detach the session and kill its chat buffer afterwards, even on a signal."
+  (declare (indent 1) (debug ((symbolp symbolp form) body)))
+  `(let* ((,session ,session-form)
+          (,buffer (benedict-chat-for-session ,session)))
+     (unwind-protect (progn ,@body)
+       (benedict-chat-detach ,session)
+       (when (buffer-live-p ,buffer) (kill-buffer ,buffer)))))
+
 ;;;; Chat header line
 
 (defun benedict-test--flatten-header (construct)

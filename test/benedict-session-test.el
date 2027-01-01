@@ -165,32 +165,6 @@
       (should (null (benedict-session-hook-functions a 'benedict-run-start-functions)))
       (should-not (benedict-session-remove-hook a 'benedict-run-start-functions fn)))))
 
-(ert-deftest benedict-session-adding-a-hook-twice-moves-it ()
-  "Re-adding a function changes its depth rather than duplicating it."
-  (benedict-test-with-clean-registries
-    (let ((session (benedict-session-create))
-          (early (lambda (&rest _) 'early))
-          (late (lambda (&rest _) 'late)))
-      (benedict-session-add-hook session 'benedict-run-start-functions late 10)
-      (benedict-session-add-hook session 'benedict-run-start-functions early 20)
-      (benedict-session-add-hook session 'benedict-run-start-functions early -10)
-      (should (equal (benedict-session-hook-functions session
-                                                      'benedict-run-start-functions)
-                     (list early late))))))
-
-(ert-deftest benedict-session-hook-functions-puts-global-first ()
-  "The combined list is global then local, and drops `add-hook''s t marker."
-  (benedict-test-with-clean-registries
-    (let ((session (benedict-session-create))
-          (global (lambda (&rest _) 'global))
-          (local (lambda (&rest _) 'local)))
-      (add-hook 'benedict-run-start-functions global)
-      (setq benedict-run-start-functions (append benedict-run-start-functions '(t)))
-      (benedict-session-add-hook session 'benedict-run-start-functions local)
-      (should (equal (benedict-session-hook-functions session
-                                                      'benedict-run-start-functions)
-                     (list global local))))))
-
 (defun benedict-session-test--global-tie-first (&rest _)
   "Named no-op hook function used to observe Emacs global tie order."
   nil)
@@ -207,21 +181,6 @@
 (defun benedict-session-test--local-tie-second (&rest _)
   "Named no-op hook function used to observe local tie order."
   nil)
-(ert-deftest benedict-session-hook-functions-accepts-singleton-global-value ()
-  "A singleton default global hook value still runs for a session.
-
-This locks the legal `run-hooks' value shape where a global hook variable
-holds one function rather than a list; session-local scope still composes
-after it."
-  (benedict-test-with-clean-registries
-    (let* ((seen nil)
-           (function (lambda (&rest _)
-                       (setq seen t)))
-           (session (benedict-session-create)))
-      (setq-default benedict-run-start-functions function)
-      (benedict-hook-run session 'benedict-run-start-functions)
-      (should seen))))
-
 (ert-deftest benedict-session-hook-order-is-global-then-local ()
   "Global hooks precede local hooks, regardless of their relative depths.
 
@@ -241,41 +200,30 @@ session-local approval function at depth -90."
                                  local-observation -90)
       (benedict-session-add-hook session 'benedict-run-start-functions
                                  local-approval 0)
+      (setq benedict-run-start-functions (append benedict-run-start-functions '(t)))
+      (should (equal (benedict-session-hook-functions session 'benedict-run-start-functions)
+                     (list global-approval global-routing local-observation local-approval)))
       (benedict-hook-run session 'benedict-run-start-functions)
       (should (equal (nreverse seen)
                      '(global-approval global-routing
-                       local-observation local-approval))))))
+                       local-observation local-approval)))
+      (setq seen nil)
+      (setq-default benedict-run-start-functions global-approval)
+      (benedict-hook-run session 'benedict-run-start-functions)
+      (should (equal (nreverse seen)
+                     '(global-approval local-observation local-approval))))))
 
-(ert-deftest benedict-session-global-hook-keeps-emacs-tie-and-registration-behavior ()
-  "Global equal-depth ties retain Emacs ordering and named registration rules.
-
-This locks the contract without claiming that global `add-hook' ties are
-insertion-ordered: repeated named registration stays deduplicated, and the
-observed equal-depth order remains the order supplied by Emacs."
+(ert-deftest benedict-session-hook-ties-and-reregistration ()
+  "Global ties follow Emacs; local ties preserve insertion and updated depths."
   (benedict-test-with-clean-registries
-    (add-hook 'benedict-run-start-functions
-              #'benedict-session-test--global-tie-first 0)
-    (add-hook 'benedict-run-start-functions
-              #'benedict-session-test--global-tie-second 0)
-    (add-hook 'benedict-run-start-functions
-              #'benedict-session-test--global-tie-first 0)
-    (let ((functions (benedict-session-hook-functions
-                      nil 'benedict-run-start-functions)))
-      (should (= (cl-count #'benedict-session-test--global-tie-first functions)
-                 1))
-      (should (= (cl-count #'benedict-session-test--global-tie-second functions)
-                 1))
-      (should (equal functions
-                     (list #'benedict-session-test--global-tie-second
-                           #'benedict-session-test--global-tie-first))))))
-
-(ert-deftest benedict-session-local-equal-depth-is-insertion-ordered ()
-  "Session-local equal depths preserve insertion order after sorting.
-
-This locks the session scope's tie behavior independently of Emacs global
-hook ties: named re-registration replaces and re-inserts rather than
-duplicating the function."
-  (benedict-test-with-clean-registries
+    (add-hook 'benedict-run-start-functions #'benedict-session-test--global-tie-first 0)
+    (add-hook 'benedict-run-start-functions #'benedict-session-test--global-tie-second 0)
+    (add-hook 'benedict-run-start-functions #'benedict-session-test--global-tie-first 0)
+    (let ((functions (benedict-session-hook-functions nil 'benedict-run-start-functions)))
+      (should (= (cl-count #'benedict-session-test--global-tie-first functions) 1))
+      (should (= (cl-count #'benedict-session-test--global-tie-second functions) 1))
+      (should (equal functions (list #'benedict-session-test--global-tie-second
+                                     #'benedict-session-test--global-tie-first))))
     (let* ((session (benedict-session-create))
            (first #'benedict-session-test--local-tie-first)
            (second #'benedict-session-test--local-tie-second))
@@ -287,7 +235,16 @@ duplicating the function."
       (benedict-session-add-hook session 'benedict-run-start-functions first 0)
       (should (equal (benedict-session-local-hook-functions
                       session 'benedict-run-start-functions)
-                     (list second first))))))
+                     (list second first)))
+      (benedict-session-add-hook session 'benedict-run-start-functions first 20)
+      (benedict-session-add-hook session 'benedict-run-start-functions second 10)
+      (should (equal (benedict-session-local-hook-functions
+                      session 'benedict-run-start-functions)
+                     (list second first)))
+      (benedict-session-add-hook session 'benedict-run-start-functions first -10)
+      (should (equal (benedict-session-local-hook-functions
+                      session 'benedict-run-start-functions)
+                     (list first second))))))
 
 (ert-deftest benedict-session-hooks-ignore-buffer-local-values ()
   "Hook collection uses the default global list, not the active buffer.
@@ -395,7 +352,10 @@ offered, not which structs."
       (should (eq first (benedict-tool-get 'benedict-test-a)))
       (let ((replacement (benedict-session-test--deftool 'benedict-test-a)))
         (should-not (eq first replacement))
-        (should (eq (car (benedict-session-tool-list session)) replacement))))))
+        (should (eq (car (benedict-session-tool-list session)) replacement)))
+      (benedict-tool-unregister 'benedict-test-a)
+      (should-error (benedict-session-tool-list session)
+                    :type 'benedict-tool-unknown))))
 
 (ert-deftest benedict-session-tool-list-follows-a-function-selection ()
   "A function selection is called per resolution, so later registrations appear.
@@ -404,28 +364,24 @@ Asserted as a delta rather than against the whole registry, which also
 holds whatever tools the image loaded -- `eval-elisp' among them."
   (benedict-test-with-clean-registries
     (benedict-session-test--deftool 'benedict-test-a)
-    (let* ((session (benedict-session-create
-                     :tools (lambda (_session) (benedict-tool-list))))
-           (before (mapcar #'benedict-tool-id (benedict-session-tool-list session))))
-      (should (memq 'benedict-test-a before))
-      (should-not (memq 'benedict-test-b before))
-      (benedict-session-test--deftool 'benedict-test-b)
-      (let ((after (mapcar #'benedict-tool-id (benedict-session-tool-list session))))
-        (should (memq 'benedict-test-b after))
-        (should (equal (seq-difference after before) '(benedict-test-b)))))))
-
-(ert-deftest benedict-session-tool-list-passes-the-session-to-a-selection ()
-  "A selection function receives its session, so it can read session state."
-  (benedict-test-with-clean-registries
-    (benedict-session-test--deftool 'benedict-test-a)
-    (let ((session (benedict-session-create
-                    :tools (lambda (session)
-                             (and (benedict-session-get session :allowed)
-                                  '(benedict-test-a))))))
+    (let* ((calls 0)
+           (session (benedict-session-create
+                     :tools (lambda (session)
+                              (cl-incf calls)
+                              (and (benedict-session-get session :allowed)
+                                   (benedict-tool-list))))))
+      (should (= calls 0))
       (should-not (benedict-session-tool-list session))
       (benedict-session-put session :allowed t)
-      (should (equal (mapcar #'benedict-tool-id (benedict-session-tool-list session))
-                     '(benedict-test-a))))))
+      (let ((before (mapcar #'benedict-tool-id (benedict-session-tool-list session))))
+        (should (= calls 2))
+        (should (memq 'benedict-test-a before))
+        (should-not (memq 'benedict-test-b before))
+        (benedict-session-test--deftool 'benedict-test-b)
+        (let ((after (mapcar #'benedict-tool-id (benedict-session-tool-list session))))
+          (should (= calls 3))
+          (should (memq 'benedict-test-b after))
+          (should (equal (seq-difference after before) '(benedict-test-b))))))))
 
 (ert-deftest benedict-session-tool-list-offers-an-unregistered-tool ()
   "A selection may carry a tool struct that was never registered.
@@ -439,23 +395,6 @@ tool that must reach one session only stays out of it."
            (session (benedict-session-create :tools (list scoped))))
       (should (equal (benedict-session-tool-list session) (list scoped)))
       (should-not (benedict-tool-get 'benedict-test-scoped)))))
-
-(ert-deftest benedict-session-tool-list-signals-for-an-id-that-went-away ()
-  "Unregistering a selected tool signals rather than silently shortening the list."
-  (benedict-test-with-clean-registries
-    (benedict-session-test--deftool 'benedict-test-a)
-    (let ((session (benedict-session-create :tools '(benedict-test-a))))
-      (should (benedict-session-tool-list session))
-      (benedict-tool-unregister 'benedict-test-a)
-      (should-error (benedict-session-tool-list session)
-                    :type 'benedict-tool-unknown))))
-
-(ert-deftest benedict-session-create-does-not-call-a-selection-function ()
-  "A function selection is not validated at creation; there is no session yet."
-  (benedict-test-with-clean-registries
-    (let ((called nil))
-      (benedict-session-create :tools (lambda (_session) (setq called t) nil))
-      (should-not called))))
 
 ;;;; Transcript delegation and forking
 
@@ -509,73 +448,30 @@ tool that must reach one session only stays out of it."
 
 ;;;; Queues
 
-(ert-deftest benedict-session-steering-drains-one-message-per-boundary ()
-  "The default drain mode injects a single queued message at a time."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session
-                      '(((:text "1")) ((:text "2")) ((:text "3"))))))
-        (benedict-session-steer session "second")
-        (benedict-session-steer session "third")
-        (benedict-session-submit session "first")
-        (benedict-test-drain)
-        (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
-                       '("first" "1" "second" "2" "third" "3")))))))
-
-(ert-deftest benedict-session-drain-mode-all-drains-one-kind-per-boundary ()
-  "`all' drains all steering together, then all follow-ups at the next boundary."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((benedict-queue-drain-mode 'all)
-            (session (benedict-test-session '(((:text "1")) ((:text "2")) ((:text "3"))))))
-        (benedict-session-follow-up session "fourth")
-        (benedict-session-steer session "second")
-        (benedict-session-follow-up session "fifth")
-        (benedict-session-steer session "third")
-        (benedict-session-submit session "first")
-        (benedict-test-drain)
-        (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
-                       '("first" "1" "second" "third" "2" "fourth" "fifth" "3")))))))
-
-(ert-deftest benedict-session-steering-drains-before-follow-ups ()
-  "Steering is taken first; a follow-up waits for the next boundary."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session
-                      '(((:text "1")) ((:text "2")) ((:text "3"))))))
-        (benedict-session-follow-up session "later")
-        (benedict-session-steer session "sooner")
-        (benedict-session-submit session "first")
-        (benedict-test-drain)
-        (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
-                       '("first" "1" "sooner" "2" "later" "3")))))))
-
 (ert-deftest benedict-session-queued-message-outranks-a-veto ()
   "A predicate veto stops the model's own momentum, not a human's message."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session '(((:text "1")) ((:text "2"))))))
-        (benedict-session-add-hook session 'benedict-continue-predicate-functions
-                                   (lambda (_session) 'enough))
-        (benedict-session-follow-up session "one more thing")
-        (benedict-session-submit session "hi")
-        (benedict-test-drain)
-        (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
-                       '("hi" "1" "one more thing" "2")))
-        (should (eq (benedict-session-state session) 'idle))))))
+  (benedict-test-with-run
+    (let ((session (benedict-test-session '(((:text "1")) ((:text "2"))))))
+      (benedict-session-add-hook session 'benedict-continue-predicate-functions
+                                 (lambda (_session) 'enough))
+      (benedict-session-follow-up session "one more thing")
+      (benedict-session-submit session "hi")
+      (benedict-test-drain)
+      (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
+                     '("hi" "1" "one more thing" "2")))
+      (should (eq (benedict-session-state session) 'idle)))))
 
 (ert-deftest benedict-session-submit-during-a-run-steers ()
   "Submitting while busy queues rather than starting a second run."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session '(((:text "1")) ((:text "2"))))))
-        (benedict-session-submit session "first")
-        (should (benedict-test-run-until
-                 (lambda () (benedict-session-streaming-entry session))))
-        (should (eq (benedict-session-submit session "interrupting") 'steered))
-        (benedict-test-drain)
-        (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
-                       '("first" "1" "interrupting" "2")))))))
+  (benedict-test-with-run
+    (let ((session (benedict-test-session '(((:text "1")) ((:text "2"))))))
+      (benedict-session-submit session "first")
+      (should (benedict-test-run-until
+               (lambda () (benedict-session-streaming-entry session))))
+      (should (eq (benedict-session-submit session "interrupting") 'steered))
+      (benedict-test-drain)
+      (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
+                     '("first" "1" "interrupting" "2"))))))
 
 ;;;; Queue inspection and editing
 
@@ -627,46 +523,26 @@ tool that must reach one session only stays out of it."
 
 (ert-deftest benedict-session-queue-ids-survive-enqueue-and-drain ()
   "An item keeps its id as others arrive and drain, and ids are never reused."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session nil :exhausted-action 'stop))
-            (same "same"))
-        (benedict-session-steer session same)
-        (benedict-session-steer session same)
-        (benedict-session-follow-up session same)
-        (pcase-let ((`(,a ,b ,c) (benedict-session-test--ids session)))
-          (benedict-session-follow-up session "later")
-          (let ((d (nth 3 (benedict-session-test--ids session))))
-            (should (equal (list a b c d) (benedict-session-test--ids session)))
-            (benedict-session-submit session "go")
-            (dolist (left (list (list b c d) (list c d) (list d) nil))
-              (should (benedict-test-run-until
-                       (lambda () (= (length left)
-                                     (length (benedict-session-queue-list session))))))
-              (should (equal left (benedict-session-test--ids session))))
-            (benedict-test-drain)
-            (benedict-session-steer session same)
-            (should-not (member (car (benedict-session-test--ids session))
-                                (list a b c d)))))))))
-
-(ert-deftest benedict-session-queue-apply-updates-moves-and-drops ()
-  "Edits replace content in place, move items between kinds, and drop them."
-  (let ((session (benedict-session-test--queued
-                  '(steer "a") '(steer "b") '(steer "c") '(follow-up "d"))))
-    (pcase-let ((`(,a ,b ,c ,d) (benedict-session-test--ids session)))
-      (should (equal (benedict-session-queue-apply
-                      session
-                      `((:op update :id ,b :content "B")
-                        (:op update :id ,a :content "A" :kind follow-up)
-                        (:op update :id ,d :content "D" :kind follow-up)
-                        (:op drop :id ,c)))
-                     '(:applied 4 :skipped-drained nil)))
-      (should (equal (benedict-session-test--queue session)
-                     '((steer "B") (follow-up "D") (follow-up "A"))))
-      (should (equal (benedict-session-test--ids session) (list b d a)))
-      (benedict-session-queue-apply
-       session `((:op update :id ,a :content "A" :kind steer)))
-      (should (equal (benedict-session-test--ids session) (list b a d))))))
+  (benedict-test-with-run
+    (let ((session (benedict-test-session nil :exhausted-action 'stop))
+          (same "same"))
+      (benedict-session-steer session same)
+      (benedict-session-steer session same)
+      (benedict-session-follow-up session same)
+      (pcase-let ((`(,a ,b ,c) (benedict-session-test--ids session)))
+        (benedict-session-follow-up session "later")
+        (let ((d (nth 3 (benedict-session-test--ids session))))
+          (should (equal (list a b c d) (benedict-session-test--ids session)))
+          (benedict-session-submit session "go")
+          (dolist (left (list (list b c d) (list c d) (list d) nil))
+            (should (benedict-test-run-until
+                     (lambda () (= (length left)
+                                   (length (benedict-session-queue-list session))))))
+            (should (equal left (benedict-session-test--ids session))))
+          (benedict-test-drain)
+          (benedict-session-steer session same)
+          (should-not (member (car (benedict-session-test--ids session))
+                              (list a b c d))))))))
 
 (ert-deftest benedict-session-queue-apply-joins ()
   "A join keeps the first survivor's id and place unless a kind moves it."
@@ -729,8 +605,8 @@ tool that must reach one session only stays out of it."
                     :type 'wrong-type-argument)
       (should (equal (benedict-session-test--queue session) '((steer "a")))))))
 
-(ert-deftest benedict-session-queue-change-hook ()
-  "Observers hear once per enqueue and once per batch that changed the queue."
+(ert-deftest benedict-session-queue-edits-and-change-hook ()
+  "Queue edits preserve identities and announce each changed batch once."
   (benedict-test-with-clean-registries
     (let ((session (benedict-session-create)) seen)
       (add-hook 'benedict-queue-change-functions
@@ -742,17 +618,38 @@ tool that must reach one session only stays out of it."
                         seen)
                   'ignored))
       (should (equal "a" (benedict-session-steer session "a")))
-      (benedict-session-follow-up session "b")
-      (benedict-session-follow-up session "c")
+      (benedict-session-steer session "b")
+      (benedict-session-steer session "c")
+      (benedict-session-follow-up session "d")
       (should (equal (reverse seen)
                      '(((steer "a"))
-                       ((steer "a") (follow-up "b"))
-                       ((steer "a") (follow-up "b") (follow-up "c")))))
-      (pcase-let ((`(,a ,b ,c) (benedict-session-test--ids session)))
-        (dolist (edits `(((:op update :id ,a :content "A"))
-                         ((:op update :id ,a :content "A" :kind follow-up))
-                         ((:op join :ids (,b ,c) :content "bc"))
-                         ((:op update :id ,b :content "BC") (:op drop :id ,a))))
+                       ((steer "a") (steer "b"))
+                       ((steer "a") (steer "b") (steer "c"))
+                       ((steer "a") (steer "b") (steer "c") (follow-up "d")))))
+      (pcase-let ((`(,a ,b ,c ,d) (benedict-session-test--ids session)))
+        (setq seen nil)
+        (should (equal (benedict-session-queue-apply
+                        session `((:op update :id ,b :content "B")
+                                  (:op update :id ,a :content "A" :kind follow-up)
+                                  (:op update :id ,d :content "D" :kind follow-up)
+                                  (:op drop :id ,c)))
+                       '(:applied 4 :skipped-drained nil)))
+        (should (equal (benedict-session-test--queue session)
+                       '((steer "B") (follow-up "D") (follow-up "A"))))
+        (should (equal (benedict-session-test--ids session) (list b d a)))
+        (should (equal seen (list (benedict-session-test--queue session))))
+        (setq seen nil)
+        (benedict-session-queue-apply session `((:op update :id ,a :content "A" :kind steer)))
+        (should (equal (benedict-session-test--ids session) (list b a d)))
+        (should (equal seen (list (benedict-session-test--queue session))))
+        (setq seen nil)
+        (should (equal (benedict-session-queue-apply
+                        session `((:op update :id ,b :content "B2")))
+                       '(:applied 1 :skipped-drained nil)))
+        (should (equal (benedict-session-test--ids session) (list b a d)))
+        (should (equal seen '(((steer "B2") (steer "A") (follow-up "D")))))
+        (dolist (edits `(((:op join :ids (,b ,a) :content "ba"))
+                         ((:op update :id ,b :content "BC") (:op drop :id ,d))))
           (setq seen nil)
           (benedict-session-queue-apply session edits)
           (should (equal seen (list (benedict-session-test--queue session)))))
@@ -818,17 +715,27 @@ tool that must reach one session only stays out of it."
 (ert-deftest benedict-session-title-set-update-and-clear ()
   "Titles are trimmed, replaceable, and cleared by nil or blank input."
   (benedict-test-with-clean-registries
-    (let ((session (benedict-session-create)))
+    (let ((session (benedict-session-create)) announced)
+      (benedict-session-add-hook session 'benedict-entry-end-functions
+                                 (lambda (_session entry) (push entry announced)))
       (should-not (benedict-session-title session))
       (should (equal "First title" (benedict-session-set-title session "  First title\n")))
       (should (equal "First title" (benedict-session-title session)))
       (should (equal "First title" (benedict-session-get session :benedict-title)))
+      (should (equal '(:title "First title")
+                     (benedict-entry-meta-get (car announced) :benedict-session-title)))
       (benedict-session-set-title session "Second title")
       (should (equal "Second title" (benedict-session-title session)))
       (dolist (blank '("" "  \t\n" nil))
         (benedict-session-set-title session "Again")
         (should-not (benedict-session-set-title session blank))
-        (should-not (benedict-session-title session))))))
+        (should-not (benedict-session-title session)))
+      (should (= 8 (length announced)))
+      (dolist (entry announced)
+        (should (benedict-entry-note-p entry))
+        (should-not (benedict-entry-context-p entry)))
+      (should (equal '(:title nil)
+                     (benedict-entry-meta-get (car announced) :benedict-session-title))))))
 
 (ert-deftest benedict-session-title-rejects-non-strings ()
   "An invalid title signals and leaves the session untouched."
@@ -841,23 +748,6 @@ tool that must reach one session only stays out of it."
                         :type 'wrong-type-argument))
         (should (equal "Kept" (benedict-session-title session)))
         (should (equal head (benedict-session-head session)))))))
-
-(ert-deftest benedict-session-title-is-announced-as-a-non-context-note ()
-  "Each title change reaches entry observers as a note outside model context."
-  (benedict-test-with-clean-registries
-    (let ((session (benedict-session-create)) announced)
-      (benedict-session-add-hook session 'benedict-entry-end-functions
-                                 (lambda (_session entry) (push entry announced)))
-      (benedict-session-set-title session " Recorded ")
-      (benedict-session-set-title session nil)
-      (should (= 2 (length announced)))
-      (dolist (entry announced)
-        (should (benedict-entry-note-p entry))
-        (should-not (benedict-entry-context-p entry)))
-      (should (equal '(:title "Recorded")
-                     (benedict-entry-meta-get (cadr announced) :benedict-session-title)))
-      (should (equal '(:title nil)
-                     (benedict-entry-meta-get (car announced) :benedict-session-title))))))
 
 (ert-deftest benedict-session-title-survives-failed-announcement ()
   "A title that could not be appended does not replace the current one."
@@ -880,18 +770,13 @@ tool that must reach one session only stays out of it."
         (benedict-session-set-title session "New")
         (benedict-session-note session "unrelated")
         (should (equal "New" (benedict-session-title (funcall adopt))))
+        (let ((adopted (funcall adopt)))
+          (benedict-session-put adopted :benedict-title nil)
+          (should-not (benedict-session-title adopted)))
         (benedict-session-set-title session nil)
         (should-not (benedict-session-title (funcall adopt)))
         (benedict-session-fork session old)
         (should (equal "Old" (benedict-session-title (funcall adopt))))))))
-
-(ert-deftest benedict-session-title-property-takes-precedence ()
-  "A present title property wins over history, even when explicitly nil."
-  (benedict-test-with-clean-registries
-    (let ((session (benedict-session-create)))
-      (benedict-session-set-title session "Recorded")
-      (benedict-session-put session :benedict-title nil)
-      (should-not (benedict-session-title session)))))
 
 (ert-deftest benedict-session-title-survives-store-resume ()
   "Set and cleared titles persist across closing and resuming a stored session."
@@ -937,32 +822,31 @@ tool that must reach one session only stays out of it."
 (ert-deftest benedict-session-title-survives-live-compaction-after-resume ()
   "Compacting a resumed session keeps the title it recovered."
   (require 'benedict-compact)
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-test-with-store-dir directory
-        (let* ((model (benedict-provider-fake-model
-                       (benedict-provider-fake-script '(((:text "summary"))))
-                       :context-window 100000))
-               (benedict-compact-preserve-entries 1)
-               (session (benedict-store-new-session :directory directory :model model))
-               (id (benedict-session-id session))
-               status)
-          (benedict-session-set-title session "Recovered")
-          (dolist (text '("old conversation" "recent conversation"))
-            (benedict-store-append
-             (benedict-store-for-session session)
-             (benedict-session-append session (benedict-test-entry 'user text))))
-          (benedict-store-close-session session)
-          (setq session (benedict-store-resume-session
-                         id :directory directory :model model
-                         :setup #'benedict-compact-attach))
-          (should (equal "Recovered" (benedict-session-title session)))
-          (benedict-compact-start session (lambda (value) (setq status value)))
-          (benedict-test-drain)
-          (should (eq 'success (car status)))
-          (should-not (benedict-session-history-title (benedict-session-path session)))
-          (should (equal "Recovered" (benedict-session-title session)))
-          (benedict-store-close-session session))))))
+  (benedict-test-with-run
+    (benedict-test-with-store-dir directory
+      (let* ((model (benedict-provider-fake-model
+                     (benedict-provider-fake-script '(((:text "summary"))))
+                     :context-window 100000))
+             (benedict-compact-preserve-entries 1)
+             (session (benedict-store-new-session :directory directory :model model))
+             (id (benedict-session-id session))
+             status)
+        (benedict-session-set-title session "Recovered")
+        (dolist (text '("old conversation" "recent conversation"))
+          (benedict-store-append
+           (benedict-store-for-session session)
+           (benedict-session-append session (benedict-test-entry 'user text))))
+        (benedict-store-close-session session)
+        (setq session (benedict-store-resume-session
+                       id :directory directory :model model
+                       :setup #'benedict-compact-attach))
+        (should (equal "Recovered" (benedict-session-title session)))
+        (benedict-compact-start session (lambda (value) (setq status value)))
+        (benedict-test-drain)
+        (should (eq 'success (car status)))
+        (should-not (benedict-session-history-title (benedict-session-path session)))
+        (should (equal "Recovered" (benedict-session-title session)))
+        (benedict-store-close-session session)))))
 
 ;;;; Usage
 
@@ -988,10 +872,16 @@ tool that must reach one session only stays out of it."
   (let* ((model (benedict-model-create
                  :id "m" :context-window 1000000
                  :cost '(:input 2 :output 10 :cache-read 0.5 :cache-write 4)))
-         (session (benedict-session-test--usage-session
-                   model
-                   '(:input 100000 :output 20000 :cache-read 300000 :cache-write 40000)
-                   '(:input 200000 :output 100000 :cache-read 150000 :cache-write 50000))))
+         (session (benedict-session-create :model model)))
+    (should (equal (benedict-session-test--pick
+                    (benedict-session-usage session)
+                    :used :window :ratio :input :cache-read :cache-write :output
+                    :extras :total-input :total-output :total-cache-read
+                    :total-cache-write :cost)
+                   '(nil 1000000 nil nil nil nil nil nil 0 0 0 0 0.0)))
+    (dolist (usage '((:input 100000 :output 20000 :cache-read 300000 :cache-write 40000)
+                     (:input 200000 :output 100000 :cache-read 150000 :cache-write 50000)))
+      (benedict-session-append session (benedict-session-test--usage-entry usage)))
     (benedict-session-append session (benedict-test-entry 'assistant "unmeasured"))
     (benedict-session-append
      session (benedict-session-test--usage-entry '(:input 7 :output 7) 'user))
@@ -1004,18 +894,6 @@ tool that must reach one session only stays out of it."
                        300000 120000 450000 90000)))
       (should (floatp (plist-get usage :cost)))
       (should (< (abs (- (plist-get usage :cost) 2.385)) 1e-9)))))
-
-(ert-deftest benedict-session-usage-without-provider-usage ()
-  "Without usable usage, occupancy is nil and totals are zero."
-  (let ((session (benedict-session-create
-                  :model (benedict-model-create :id "m" :context-window 1000
-                                                :cost '(:input 1)))))
-    (should (equal (benedict-session-test--pick
-                    (benedict-session-usage session)
-                    :used :window :ratio :input :cache-read :cache-write :output
-                    :extras :total-input :total-output :total-cache-read
-                    :total-cache-write :cost)
-                   '(nil 1000 nil nil nil nil nil nil 0 0 0 0 0.0)))))
 
 (ert-deftest benedict-session-usage-accepts-subsets ()
   "Omitted token fields count as 0, and a lone total is a fallback."

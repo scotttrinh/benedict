@@ -94,49 +94,30 @@
      (:type "object"
       :properties (:limit (:type "integer" :minimum 1 :maximum 100)
                    :name (:type "string" :minLength 3)))
-     "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"name\":{\"type\":\"string\",\"minLength\":3}}}"))
+     "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"name\":{\"type\":\"string\",\"minLength\":3}}}")
+
+    ("eval-elisp required argument"
+     ((form :type string :required t :description "A single Emacs Lisp form."))
+     (:type "object" :properties (:form (:type "string" :description "A single Emacs Lisp form."))
+      :required ["form"])
+     "{\"type\":\"object\",\"properties\":{\"form\":{\"type\":\"string\",\"description\":\"A single Emacs Lisp form.\"}},\"required\":[\"form\"]}")
+
+    ("boolean defaults"
+     ((strict :type boolean :default :false) (loose :type boolean :default t))
+     (:type "object" :properties (:strict (:type "boolean" :default :false)
+                                  :loose (:type "boolean" :default t)))
+     "{\"type\":\"object\",\"properties\":{\"strict\":{\"type\":\"boolean\",\"default\":false},\"loose\":{\"type\":\"boolean\",\"default\":true}}}"))
   "Fixtures of (LABEL PARAMETERS EXPECTED-PLIST EXPECTED-JSON).")
 
-(ert-deftest benedict-schema-compiles-the-fixture-table ()
-  (pcase-dolist (`(,label ,parameters ,expected ,_json) benedict-schema-test-cases)
+(ert-deftest benedict-schema-compiles-and-serializes-fixtures ()
+  "Each compiled plist has the expected shape and JSON representation."
+  (pcase-dolist (`(,label ,parameters ,expected ,json) benedict-schema-test-cases)
     (ert-info (label)
-      (should (equal (benedict-schema-compile parameters) expected)))))
-
-(ert-deftest benedict-schema-fixtures-serialize-to-the-expected-json ()
-  "The compiled plist must survive `json-serialize' unchanged in meaning."
-  (pcase-dolist (`(,label ,parameters ,_expected ,json) benedict-schema-test-cases)
-    (ert-info (label)
-      (let ((serialized (benedict-schema-serialize
-                         (benedict-schema-compile parameters))))
+      (let* ((schema (benedict-schema-compile parameters))
+             (serialized (benedict-schema-serialize schema)))
+        (should (equal schema expected))
         (should (equal serialized json))
-        ;; And it parses back to something with the same shape.
         (should (json-parse-string serialized))))))
-
-(ert-deftest benedict-schema-the-eval-elisp-golden-case ()
-  "Check the compiled schema for the required `eval-elisp' form argument."
-  (should (equal (benedict-schema-serialize
-                  (benedict-schema-compile
-                   '((form :type string :required t
-                           :description "A single Emacs Lisp form."))))
-                 (concat "{\"type\":\"object\",\"properties\":{\"form\":"
-                         "{\"type\":\"string\",\"description\":"
-                         "\"A single Emacs Lisp form.\"}},\"required\":[\"form\"]}"))))
-
-(ert-deftest benedict-schema-omits-required-rather-than-emitting-nil ()
-  "An emitted nil would serialize to \"required\":{}, which is invalid."
-  (let ((schema (benedict-schema-compile '((path :type string)))))
-    ;; plist-get cannot tell these apart; plist-member can, which is the point.
-    (should-not (plist-member schema :required))
-    (should (plist-member schema :properties))))
-
-(ert-deftest benedict-schema-booleans-use-the-json-representations ()
-  (let ((schema (benedict-schema-compile
-                 '((strict :type boolean :default :false)
-                   (loose :type boolean :default t)))))
-    (should (equal (benedict-schema-serialize schema)
-                   (concat "{\"type\":\"object\",\"properties\":"
-                           "{\"strict\":{\"type\":\"boolean\",\"default\":false},"
-                           "\"loose\":{\"type\":\"boolean\",\"default\":true}}}")))))
 
 (ert-deftest benedict-schema-fragment-compiles-a-bare-node ()
   (should (equal (benedict-schema-compile-fragment '(:type string))
@@ -147,37 +128,21 @@
 
 ;;;; Rejected input
 
-(ert-deftest benedict-schema-rejects-a-missing-or-unknown-type ()
-  (should-error (benedict-schema-compile '((a :description "no type")))
-                :type 'benedict-schema-error)
-  (should-error (benedict-schema-compile '((a :type int)))
-                :type 'benedict-schema-error)
-  (should-error (benedict-schema-compile '((a :type "string")))
-                :type 'benedict-schema-error))
-
-(ert-deftest benedict-schema-rejects-malformed-parameter-lists ()
-  (should-error (benedict-schema-compile 'not-a-list)
-                :type 'benedict-schema-error)
-  (should-error (benedict-schema-compile '("name" :type string))
-                :type 'benedict-schema-error)
-  (should-error (benedict-schema-compile '((a :type string :required)))
-                :type 'benedict-schema-error))
-
-(ert-deftest benedict-schema-rejects-an-array-without-items ()
-  (should-error (benedict-schema-compile '((tags :type array)))
-                :type 'benedict-schema-error))
-
-(ert-deftest benedict-schema-rejects-misplaced-keys ()
-  (should-error (benedict-schema-compile '((a :type string :items (:type string))))
-                :type 'benedict-schema-error)
-  (should-error (benedict-schema-compile '((a :type string :properties ((b :type string)))))
-                :type 'benedict-schema-error))
-
-(ert-deftest benedict-schema-rejects-uncoercible-enum-members ()
-  (should-error (benedict-schema-compile '((a :type string :enum (nil))))
-                :type 'benedict-schema-error)
-  (should-error (benedict-schema-compile '((a :type string :enum ((nested list)))))
-                :type 'benedict-schema-error))
+(ert-deftest benedict-schema-rejects-invalid-parameters ()
+  (pcase-dolist (`(,label ,parameters)
+                 '(("missing type" ((a :description "no type")))
+                   ("unknown type" ((a :type int)))
+                   ("string type" ((a :type "string")))
+                   ("not a list" not-a-list)
+                   ("malformed parameter" ("name" :type string))
+                   ("missing value" ((a :type string :required)))
+                   ("array without items" ((tags :type array)))
+                   ("items on string" ((a :type string :items (:type string))))
+                   ("properties on string" ((a :type string :properties ((b :type string)))))
+                   ("nil enum" ((a :type string :enum (nil))))
+                   ("nested enum" ((a :type string :enum ((nested list)))))))
+    (ert-info (label)
+      (should-error (benedict-schema-compile parameters) :type 'benedict-schema-error))))
 
 (provide 'benedict-schema-test)
 

@@ -40,63 +40,34 @@
                              "\"limit\":{\"type\":\"integer\",\"minimum\":1}},"
                              "\"required\":[\"form\"]}"))))))
 
-(ert-deftest benedict-tool-label-defaults-to-the-id ()
-  (benedict-tool-test--with-tools
-    (let ((tool (benedict-deftool benedict-test-a
-                  :description "d"
-                  :parameters nil
-                  :sync t
-                  :handler #'ignore)))
-      (should (equal (benedict-tool-label tool) "benedict-test-a")))))
-
-(ert-deftest benedict-tool-a-malformed-dsl-fails-at-definition ()
-  "A bad parameter spec signals when the tool is defined, not at request time."
-  (benedict-tool-test--with-tools
-    (should-error (benedict-tool-create :id 'benedict-test-a
-                                        :parameters '((x :type notatype))
-                                        :handler #'ignore)
-                  :type 'benedict-schema-error)
-    ;; A missing :type is an error, not an open schema.
-    (should-error (benedict-tool-create :id 'benedict-test-a
-                                        :parameters '((x :description "no type"))
-                                        :handler #'ignore)
-                  :type 'benedict-schema-error)))
-
-(ert-deftest benedict-tool-create-rejects-a-non-function-handler ()
-  (should-error (benedict-tool-create :id 'benedict-test-a :handler "nope")
-                :type 'benedict-tool-error))
+(ert-deftest benedict-tool-create-rejects-invalid-definitions ()
+  "Bad parameters and handlers fail at definition, not execution."
+  (pcase-dolist (`(,label ,parameters ,handler ,condition)
+                 '(("unknown type" ((x :type notatype)) ignore benedict-schema-error)
+                   ("missing type" ((x :description "no type")) ignore benedict-schema-error)
+                   ("non-function handler" nil "nope" benedict-tool-error)))
+    (ert-info (label)
+      (should-error (benedict-tool-create :id 'benedict-test-a
+                                          :parameters parameters :handler handler)
+                    :type condition))))
 
 ;;;; The registry
 
 (ert-deftest benedict-tool-registration-is-idempotent ()
   "Re-defining a tool replaces it, which is what makes `load-file' the reload."
   (benedict-tool-test--with-tools
+    (benedict-deftool benedict-test-b
+      :description "b" :parameters nil :sync t :handler #'ignore)
     (benedict-deftool benedict-test-a
       :description "first" :parameters nil :sync t :handler #'ignore)
     (benedict-deftool benedict-test-a
       :description "second" :parameters nil :sync t :handler #'ignore)
-    (should (equal (benedict-tool-description (benedict-tool-get 'benedict-test-a))
-                   "second"))
-    (should (equal (length (seq-filter
-                            (lambda (tool) (eq (benedict-tool-id tool) 'benedict-test-a))
-                            (benedict-tool-list)))
-                   1))))
-
-(ert-deftest benedict-tool-list-is-sorted-by-id ()
-  "A stable order keeps a provider's prompt cache warm across restarts."
-  (benedict-tool-test--with-tools
-    (benedict-deftool benedict-test-b
-      :description "b" :parameters nil :sync t :handler #'ignore)
-    (benedict-deftool benedict-test-a
-      :description "a" :parameters nil :sync t :handler #'ignore)
-    (let ((ids (seq-filter (lambda (id) (memq id '(benedict-test-a benedict-test-b)))
+    (let ((tool (benedict-tool-get 'benedict-test-a))
+          (ids (seq-filter (lambda (id) (memq id '(benedict-test-a benedict-test-b)))
                            (mapcar #'benedict-tool-id (benedict-tool-list)))))
-      (should (equal ids '(benedict-test-a benedict-test-b))))))
-
-(ert-deftest benedict-tool-resolve-mixes-ids-and-structs ()
-  (benedict-tool-test--with-tools
-    (let ((tool (benedict-deftool benedict-test-a
-                  :description "a" :parameters nil :sync t :handler #'ignore)))
+      (should (equal (benedict-tool-description tool) "second"))
+      (should (equal (benedict-tool-label tool) "benedict-test-a"))
+      (should (equal ids '(benedict-test-a benedict-test-b)))
       (should (equal (benedict-tool-resolve (list 'benedict-test-a tool))
                      (list tool tool)))
       (should-error (benedict-tool-resolve '(benedict-test-absent))
@@ -116,36 +87,21 @@
       (should (eq (benedict-invocation-tool invocation)
                   (benedict-tool-get 'benedict-test-a)))
       (should (equal (benedict-tool-arg invocation :text) "hi"))
-      (should (eq (benedict-tool-arg invocation :missing 'fallback) 'fallback)))))
-
-(ert-deftest benedict-tool-invocation-explicit-nil-stays-unresolved ()
-  "Explicit nil prevents a registered definition from being selected."
-  (benedict-tool-test--with-tools
-    (benedict-deftool benedict-test-a
-      :description "a" :parameters nil :sync t :handler #'ignore)
-    (should-not
-     (benedict-invocation-tool
-      (benedict-invocation-create :name 'benedict-test-a :tool nil)))))
-
-(ert-deftest benedict-tool-invocation-with-does-not-mutate ()
-  "Rewriting an invocation copies it, so filters that already ran are unaffected."
-  (let* ((original (benedict-invocation-create :id "a" :name 'x :arguments '(:v 1)))
-         (rewritten (benedict-invocation-with original :arguments '(:v 2))))
-    (should (equal (benedict-invocation-arguments original) '(:v 1)))
-    (should (equal (benedict-invocation-arguments rewritten) '(:v 2)))
-    (should (equal (benedict-invocation-id rewritten) "a"))
-    (should-error (benedict-invocation-with original :nonsense 1)
-                  :type 'benedict-tool-error)
-    (should-error (benedict-invocation-with original :id)
-                  :type 'benedict-tool-error)))
-
-(ert-deftest benedict-tool-blocked-returns-a-copy ()
-  (let ((original (benedict-invocation-create :id "a" :name 'x)))
-    (should-not (benedict-invocation-blocked-p original))
-    (let ((blocked (benedict-tool-blocked original "because")))
-      (should (benedict-invocation-blocked-p blocked))
-      (should (equal (benedict-invocation-blocked-reason blocked) "because"))
-      (should-not (benedict-invocation-blocked-p original)))))
+      (should (eq (benedict-tool-arg invocation :missing 'fallback) 'fallback))
+      (should-not (benedict-invocation-tool
+                   (benedict-invocation-create :name 'benedict-test-a :tool nil)))
+      (let ((rewritten (benedict-invocation-with invocation :arguments '(:text "changed")))
+            (blocked (benedict-tool-blocked invocation "because")))
+        (should (equal (benedict-invocation-arguments invocation) '(:text "hi")))
+        (should (equal (benedict-invocation-arguments rewritten) '(:text "changed")))
+        (should (equal (benedict-invocation-id rewritten) "call_1"))
+        (should (benedict-invocation-blocked-p blocked))
+        (should (equal (benedict-invocation-blocked-reason blocked) "because"))
+        (should-not (benedict-invocation-blocked-p invocation)))
+      (should-error (benedict-invocation-with invocation :nonsense 1)
+                    :type 'benedict-tool-error)
+      (should-error (benedict-invocation-with invocation :id)
+                    :type 'benedict-tool-error))))
 
 ;;;; Execution
 
@@ -250,90 +206,50 @@ routing failure wedged the run instead of reaching the model."
       (should (string-match-p "Transport is down"
                               (benedict-tool-result-value-content result))))))
 
-(ert-deftest benedict-tool-execute-rejects-unknown-arguments ()
-  "Constrained object schemas reject undeclared arguments without calling the handler."
-  (benedict-tool-test--with-tools
-    (let ((called nil))
-      (benedict-deftool benedict-test-a
-        :description "a"
-        :parameters '((yield_ms :type integer)
-                      (argv :type array :items (:type string))
-                      (cwd :type string)
-                      (shell :type boolean))
-        :sync t
-        :handler (lambda (invocation)
-                   (setq called t)
-                   (benedict-tool-result
-                    :content (format "%s" (benedict-tool-arg invocation :cwd)))))
-      (let ((result nil))
-        (benedict-tool-execute
-         (benedict-invocation-create :id "1" :name 'benedict-test-a
-                                     :arguments '(:yield_time_ms 5000))
-         (lambda (value) (setq result value)))
-        (should-not called)
-        (should (benedict-tool-result-value-error-p result))
-        (should (equal (benedict-tool-result-value-content result)
-                       "Unknown argument(s) for benedict-test-a: yield_time_ms (allowed: argv, cwd, shell, yield_ms)")))
-      (let ((result nil))
-        (benedict-tool-execute
-         (benedict-invocation-create :id "2" :name 'benedict-test-a
-                                     :arguments '(:cwd "/tmp"))
-         (lambda (value) (setq result value)))
-        (should called)
-        (should-not (benedict-tool-result-value-error-p result))
-        (should (equal (benedict-tool-result-value-content result) "/tmp"))))))
-
-(ert-deftest benedict-tool-execute-rejects-any-arg-when-additional-properties-false ()
-  "Empty `:properties' with `:additionalProperties :false' reports `(none)'."
-  (benedict-tool-test--with-tools
-    (let ((tool (benedict-tool-create :id 'benedict-test-a
-                                      :parameters nil
-                                      :sync t
-                                      :handler (lambda (_inv) (benedict-tool-result :content "ok")))))
-      (setf (benedict-tool-schema tool)
-            '(:type "object" :properties nil :additionalProperties :false))
-      (let ((result nil))
-        (benedict-tool-execute
-         (benedict-invocation-create :id "1" :name 'benedict-test-a
-                                     :tool tool
-                                     :arguments '(:extra 1))
-         (lambda (value) (setq result value)))
-        (should (benedict-tool-result-value-error-p result))
-        (should (equal (benedict-tool-result-value-content result)
-                       "Unknown argument(s) for benedict-test-a: extra (allowed: (none))"))))))
-
-(ert-deftest benedict-tool-execute-allows-unconstrained-schemas ()
-  "Tools with nil parameters or `:additionalProperties t' accept extra arguments."
-  (benedict-tool-test--with-tools
-    (let ((open (benedict-tool-create
-                 :id 'benedict-test-a
-                 :parameters '((known :type string))
-                 :sync t
-                 :handler (lambda (inv)
-                            (benedict-tool-result
-                             :content (format "%s" (benedict-tool-arg inv :extra)))))))
-      (setf (benedict-tool-schema open)
-            (plist-put (benedict-tool-schema open) :additionalProperties t))
-      (let ((result nil))
-        (benedict-tool-execute
-         (benedict-invocation-create :id "1" :name 'benedict-test-a
-                                     :tool open
-                                     :arguments '(:known "a" :extra 42))
-         (lambda (value) (setq result value)))
-        (should-not (benedict-tool-result-value-error-p result))
-        (should (equal (benedict-tool-result-value-content result) "42"))))
-    (benedict-deftool benedict-test-b
-      :description "b" :parameters nil :sync t
-      :handler (lambda (inv)
-                 (benedict-tool-result
-                  :content (format "%s" (benedict-tool-arg inv :anything)))))
-    (let ((result nil))
-      (benedict-tool-execute
-       (benedict-invocation-create :id "2" :name 'benedict-test-b
-                                   :arguments '(:anything "ok"))
-       (lambda (value) (setq result value)))
-      (should-not (benedict-tool-result-value-error-p result))
-      (should (equal (benedict-tool-result-value-content result) "ok")))))
+(ert-deftest benedict-tool-execute-argument-schema-cases ()
+  "Constrained and open schemas validate before invoking the handler."
+  (pcase-dolist
+      (`(,label ,parameters ,schema ,arguments ,key ,error-p ,content)
+       '(("unknown argument" ((yield_ms :type integer) (argv :type array :items (:type string))
+                               (cwd :type string) (shell :type boolean))
+          compiled (:yield_time_ms 5000) :cwd t
+          "Unknown argument(s) for benedict-test-a: yield_time_ms (allowed: argv, cwd, shell, yield_ms)")
+         ("known argument" ((yield_ms :type integer) (argv :type array :items (:type string))
+                             (cwd :type string) (shell :type boolean))
+          compiled (:cwd "/tmp") :cwd nil "/tmp")
+         ("empty closed properties" nil
+          (:type "object" :properties nil :additionalProperties :false)
+          (:extra 1) :extra t
+          "Unknown argument(s) for benedict-test-a: extra (allowed: (none))")
+         ("explicitly open properties" ((known :type string)) open
+          (:known "a" :extra 42) :extra nil "42")
+         ("unconstrained parameters" nil compiled (:anything "ok") :anything nil "ok")))
+    (ert-info (label)
+      (benedict-tool-test--with-tools
+        (let* ((called nil)
+               (tool (benedict-tool-create
+                      :id 'benedict-test-a :parameters parameters :sync t
+                      :handler (lambda (invocation)
+                                 (setq called t)
+                                 (benedict-tool-result
+                                  :content (format "%s" (benedict-tool-arg invocation key))))))
+               (result nil))
+          (pcase schema
+            ('compiled nil)
+            ('open (setf (benedict-tool-schema tool)
+                         (plist-put (benedict-tool-schema tool) :additionalProperties t)))
+            (_ (setf (benedict-tool-schema tool) schema)))
+          (when (eq schema 'compiled)
+            (benedict-tool-register tool))
+          (benedict-tool-execute
+           (if (eq schema 'compiled)
+               (benedict-invocation-create :id "1" :name 'benedict-test-a :arguments arguments)
+             (benedict-invocation-create :id "1" :name 'benedict-test-a
+                                         :tool tool :arguments arguments))
+           (lambda (value) (setq result value)))
+          (should (eq (and called t) (not error-p)))
+          (should (eq (and (benedict-tool-result-value-error-p result) t) error-p))
+          (should (equal (benedict-tool-result-value-content result) content)))))))
 
 (ert-deftest benedict-tool-result-block-pairs-with-its-call ()
   "The result block carries the call's id, which is what pairs them on the wire."

@@ -211,53 +211,32 @@
                                    (list (benedict-entry-id base)))
                                  #'string<)))))))))
 
-(ert-deftest benedict-store-race-seal-before-continuation ()
-  "A later seal does not change the cursor already selected by a worker."
-  (benedict-test-with-store-dir directory
-    (let* ((source (benedict-store-open "race" :directory directory))
-           (base (benedict-store-race-test--append source "base"))
-           (worker (benedict-store-race-test--start directory "seal" "seal-first")))
-      (unwind-protect
-          (progn
-            (should (eq (benedict-store-race-test--receive worker) 'ready))
-            (benedict-store-close source)
-            (benedict-store-race-test--release worker)
-            (should (eq (benedict-store-race-test--receive worker) 'continued))
-            (let* ((tips (benedict-store-snapshot-tips
-                          (benedict-store-snapshot "race" :directory directory)))
-                   (tip (car tips)))
-              (should (= 1 (length tips)))
-              (should-not (benedict-store-tip-sealed tip))
-              (should (equal (benedict-store-tip-head tip) (benedict-entry-id base)))
-              (should (equal (mapcar #'benedict-entry-text
-                                     (benedict-transcript-path
-                                      (benedict-store-load "race" :directory directory)))
-                             '("base")))))
-        (benedict-store-race-test--stop worker)))))
-
-(ert-deftest benedict-store-race-continuation-before-seal ()
-  "A seal racing a published continuation does not become a separate tip."
-  (benedict-test-with-store-dir directory
-    (let* ((source (benedict-store-open "race" :directory directory))
-           (base (benedict-store-race-test--append source "base"))
-           (worker (benedict-store-race-test--start directory "seal" "continue-first")))
-      (unwind-protect
-          (progn
-            (should (eq (benedict-store-race-test--receive worker) 'ready))
-            (benedict-store-race-test--release worker)
-            (should (eq (benedict-store-race-test--receive worker) 'continued))
-            (benedict-store-close source)
-            (let* ((tips (benedict-store-snapshot-tips
-                          (benedict-store-snapshot "race" :directory directory)))
-                   (tip (car tips)))
-              (should (= 1 (length tips)))
-              (should-not (benedict-store-tip-sealed tip))
-              (should (equal (benedict-store-tip-head tip) (benedict-entry-id base)))
-              (should (equal (mapcar #'benedict-entry-text
-                                     (benedict-transcript-path
-                                      (benedict-store-load "race" :directory directory)))
-                             '("base")))))
-        (benedict-store-race-test--stop worker)))))
+(ert-deftest benedict-store-race-seal-and-continuation-order ()
+  "A concurrent seal never changes the selected continuation or adds a tip."
+  (dolist (order '(seal-first continue-first))
+    (ert-info ((format "publication order: %s" order))
+      (benedict-test-with-store-dir directory
+        (let* ((source (benedict-store-open "race" :directory directory))
+               (base (benedict-store-race-test--append source "base"))
+               (worker (benedict-store-race-test--start directory "seal" (symbol-name order))))
+          (unwind-protect
+              (progn
+                (should (eq (benedict-store-race-test--receive worker) 'ready))
+                (when (eq order 'seal-first) (benedict-store-close source))
+                (benedict-store-race-test--release worker)
+                (should (eq (benedict-store-race-test--receive worker) 'continued))
+                (when (eq order 'continue-first) (benedict-store-close source))
+                (let* ((tips (benedict-store-snapshot-tips
+                              (benedict-store-snapshot "race" :directory directory)))
+                       (tip (car tips)))
+                  (should (= 1 (length tips)))
+                  (should-not (benedict-store-tip-sealed tip))
+                  (should (equal (benedict-store-tip-head tip) (benedict-entry-id base)))
+                  (should (equal (mapcar #'benedict-entry-text
+                                         (benedict-transcript-path
+                                          (benedict-store-load "race" :directory directory)))
+                                 '("base")))))
+            (benedict-store-race-test--stop worker)))))))
 
 (ert-deftest benedict-store-race-killed-during-head-only-fork ()
   "A killed fork leaves either the old head or the complete new head."

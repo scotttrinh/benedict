@@ -54,23 +54,28 @@ the result is capped at 64 characters."
 
 ;;;; Tool call identifiers
 
-(ert-deftest benedict-api-transform-propagates-a-rewritten-id-to-its-result ()
-  "Rewriting a call id without rewriting its result produces an orphaned
-result and a rejected request, which is the failure this pass exists for."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-repair-test--models))
-                 (entries (list (benedict-api-transform-repair-test--assistant
-                                 gpt (list (benedict-block-tool-call
-                                            "call_abc|fc_def" 'do-thing '(:x 1))))
-                                (benedict-api-transform-repair-test--result
-                                 "call_abc|fc_def" 'do-thing "ok")))
-                 (lowered (benedict-api-lower
-                           entries claude
-                           #'benedict-api-transform-repair-test--underscore)))
-      (should (equal (plist-get (car (benedict-entry-content (car lowered))) :id)
-                     "call_abc_fc_def"))
-      (should (equal (benedict-api-transform-repair-test--result-ids lowered)
-                     '("call_abc_fc_def"))))))
+(ert-deftest benedict-api-transform-normalizes-call-and-result-ids ()
+  "Keep call and result ids paired, rewriting only foreign ids when required."
+  (dolist (case '((foreign-with-normalizer foreign t "call_abc_fc_def")
+                  (same-origin same t "call_abc|fc_def")
+                  (foreign-without-normalizer foreign nil "call_abc|fc_def")))
+    (pcase-let ((`(,name ,origin ,normalize ,expected) case))
+      (ert-info ((format "%s" name))
+        (benedict-test-with-clean-registries
+          (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-repair-test--models))
+                       (entries (list (benedict-api-transform-repair-test--assistant
+                                       gpt (list (benedict-block-tool-call
+                                                  "call_abc|fc_def" 'do-thing '(:x 1))))
+                                      (benedict-api-transform-repair-test--result
+                                       "call_abc|fc_def" 'do-thing "ok")))
+                       (lowered (benedict-api-lower
+                                 entries (if (eq origin 'same) gpt claude)
+                                 (when normalize
+                                   #'benedict-api-transform-repair-test--underscore))))
+            (should (equal (plist-get (car (benedict-entry-content (car lowered))) :id)
+                           expected))
+            (should (equal (benedict-api-transform-repair-test--result-ids lowered)
+                           (list expected)))))))))
 
 (ert-deftest benedict-api-transform-rewrites-a-result-that-precedes-its-call ()
   "The map is collected in its own pass, so a transcript whose entries are
@@ -91,39 +96,6 @@ not in the tidy order still remaps consistently."
                             #'benedict-api-transform-repair-test--underscore))))
       (should (equal (plist-get (car (benedict-entry-content lowered)) :id)
                      "call_a_b")))))
-
-(ert-deftest benedict-api-transform-never-renormalizes-a-same-origin-id ()
-  "A same-origin id is one this very model minted; rewriting it would break
-the continuity the origin test exists to protect."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,_) (benedict-api-transform-repair-test--models))
-                 (entries (list (benedict-api-transform-repair-test--assistant
-                                 gpt (list (benedict-block-tool-call
-                                            "call_abc|fc_def" 'do-thing '(:x 1))))
-                                (benedict-api-transform-repair-test--result
-                                 "call_abc|fc_def" 'do-thing "ok")))
-                 (lowered (benedict-api-lower
-                           entries gpt
-                           #'benedict-api-transform-repair-test--underscore)))
-      (should (equal (plist-get (car (benedict-entry-content (nth 0 lowered))) :id)
-                     "call_abc|fc_def"))
-      (should (equal (benedict-api-transform-repair-test--result-ids lowered)
-                     '("call_abc|fc_def"))))))
-
-(ert-deftest benedict-api-transform-leaves-ids-alone-without-a-normalizer ()
-  "An adapter whose API constrains nothing supplies no normalizer."
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,claude) (benedict-api-transform-repair-test--models))
-                 (entries (list (benedict-api-transform-repair-test--assistant
-                                 gpt (list (benedict-block-tool-call
-                                            "call_abc|fc_def" 'do-thing '(:x 1))))
-                                (benedict-api-transform-repair-test--result
-                                 "call_abc|fc_def" 'do-thing "ok")))
-                 (lowered (benedict-api-lower entries claude)))
-      (should (equal (plist-get (car (benedict-entry-content (nth 0 lowered))) :id)
-                     "call_abc|fc_def"))
-      (should (equal (benedict-api-transform-repair-test--result-ids lowered)
-                     '("call_abc|fc_def"))))))
 
 ;;;; Orphaned tool calls
 
@@ -148,32 +120,25 @@ Recoverability is the point: the next request has to be well-formed."
       (should-not (benedict-entry-id synthetic))
       (should-not (benedict-entry-parent synthetic)))))
 
-(ert-deftest benedict-api-transform-synthesizes-a-result-before-the-next-user ()
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,_) (benedict-api-transform-repair-test--models))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-repair-test--assistant
-                                  gpt (list (benedict-block-tool-call
-                                             "call_1" 'do-thing '(:x 1))))
-                                 (benedict-test-entry 'user "never mind"))
-                           gpt)))
-      (should (equal (mapcar #'benedict-entry-role lowered)
-                     '(assistant tool-result user)))
-      (should (equal (benedict-api-transform-repair-test--result-ids lowered)
-                     '("call_1"))))))
-
 (ert-deftest benedict-api-transform-synthesizes-a-result-before-the-next-turn ()
-  (benedict-test-with-clean-registries
-    (pcase-let* ((`(,gpt ,_) (benedict-api-transform-repair-test--models))
-                 (lowered (benedict-api-lower
-                           (list (benedict-api-transform-repair-test--assistant
-                                  gpt (list (benedict-block-tool-call
-                                             "call_1" 'do-thing '(:x 1))))
-                                 (benedict-api-transform-repair-test--assistant
-                                  gpt (list (benedict-block-text "moving on"))))
-                           gpt)))
-      (should (equal (mapcar #'benedict-entry-role lowered)
-                     '(assistant tool-result assistant))))))
+  (dolist (role '(user assistant))
+    (ert-info ((format "next role: %s" role))
+      (benedict-test-with-clean-registries
+        (pcase-let* ((`(,gpt ,_) (benedict-api-transform-repair-test--models))
+                     (next (if (eq role 'user)
+                               (benedict-test-entry 'user "never mind")
+                             (benedict-api-transform-repair-test--assistant
+                              gpt (list (benedict-block-text "moving on")))))
+                     (lowered (benedict-api-lower
+                               (list (benedict-api-transform-repair-test--assistant
+                                      gpt (list (benedict-block-tool-call
+                                                 "call_1" 'do-thing '(:x 1))))
+                                     next)
+                               gpt)))
+          (should (equal (mapcar #'benedict-entry-role lowered)
+                         (list 'assistant 'tool-result role)))
+          (should (equal (benedict-api-transform-repair-test--result-ids lowered)
+                         '("call_1"))))))))
 
 (ert-deftest benedict-api-transform-does-not-synthesize-over-a-real-result ()
   (benedict-test-with-clean-registries

@@ -69,20 +69,6 @@ into the next test or into the process that runs the suite."
 \"verified\":true,\"active\":false,\"revoked\":null}}}"
   "An untagged entry with several JSON types that must survive a write.")
 
-;;;; API key round trip
-
-(ert-deftest benedict-auth-stores-a-key-and-resolves-it ()
-  "Storing an API key and resolving the provider yields that key."
-  (benedict-auth-test--with-file
-    (benedict-auth-test--with-provider
-        (benedict-auth-env-api-key :name "Test key" :env '("BENEDICT_TEST_KEY"))
-      (benedict-auth-set-api-key 'benedict-test-auth-provider "sk-stored")
-      (should (equal (benedict-auth-credential-api-key
-                      (benedict-auth-read 'benedict-test-auth-provider))
-                     "sk-stored"))
-      (should (equal (benedict-auth-test--resolve 'benedict-test-auth-provider)
-                     '((:api-key "sk-stored") nil))))))
-
 ;;;; The file on disk
 
 (ert-deftest benedict-auth-writes-the-file-unreadable-to-anyone-else ()
@@ -92,11 +78,14 @@ into the next test or into the process that runs the suite."
     (should (equal (file-modes benedict-auth-file) #o600))
     (should (equal (file-modes (file-name-directory benedict-auth-file)) #o700))))
 
-(ert-deftest benedict-auth-modify-is-given-the-current-credential ()
-  "The read half of read-modify-write happens inside the lock, not before it."
+(ert-deftest benedict-auth-reads-current-credential-and-reports-set-key ()
+  "The set callback receives the new key and modify reads the current key."
   (benedict-auth-test--with-file
-    (let ((seen 'never-called))
-      (benedict-auth-set-api-key 'benedict-test-auth-provider "first")
+    (let ((seen 'never-called)
+          (received 'never-called))
+      (benedict-auth-set-api-key 'benedict-test-auth-provider "first"
+                                 (lambda (credential) (setq received credential)))
+      (should (equal (benedict-auth-credential-api-key received) "first"))
       (benedict-auth-modify 'benedict-test-auth-provider
                             (lambda (current)
                               (setq seen current)
@@ -105,13 +94,6 @@ into the next test or into the process that runs the suite."
       (should (equal (benedict-auth-credential-api-key
                       (benedict-auth-read 'benedict-test-auth-provider))
                      "second")))))
-
-(ert-deftest benedict-auth-modify-passes-the-new-credential-to-its-callback ()
-  (benedict-auth-test--with-file
-    (let ((received 'never-called))
-      (benedict-auth-set-api-key 'benedict-test-auth-provider "sk-1"
-                                 (lambda (credential) (setq received credential)))
-      (should (equal (benedict-auth-credential-api-key received) "sk-1")))))
 
 (ert-deftest benedict-auth-delete-removes-only-its-own-entry ()
   (benedict-auth-test--with-file
@@ -150,20 +132,13 @@ environment, and never signals."
     (benedict-auth-test--write benedict-auth-test-legacy-json)
     (should-not (benedict-auth-credential-type
                  (benedict-auth-read 'benedict-test-auth-provider)))
+    (should (equal (benedict-auth-list)
+                   '((:provider benedict-test-auth-provider :type nil))))
     (benedict-auth-test--with-provider
         (benedict-auth-env-api-key :name "Gemini key" :env '("BENEDICT_TEST_KEY"))
       (benedict-auth-test--with-environment '("BENEDICT_TEST_KEY=sk-env")
         (should (equal (benedict-auth-test--resolve 'benedict-test-auth-provider)
                        '((:api-key "sk-env") nil)))))))
-
-(ert-deftest benedict-auth-list-reports-what-it-cannot-read ()
-  "An entry with no recognizable type is listed with a nil type, not hidden.
-A credential the user believes is stored, and that nothing can use, is
-worth being able to see."
-  (benedict-auth-test--with-file
-    (benedict-auth-test--write benedict-auth-test-legacy-json)
-    (should (equal (benedict-auth-list)
-                   '((:provider benedict-test-auth-provider :type nil))))))
 
 ;;;; Listing leaks nothing
 
@@ -185,6 +160,9 @@ Its output is meant for a user, a frontend, or a model."
         (benedict-auth-env-api-key :name "Test key" :env '("BENEDICT_TEST_KEY"))
       (benedict-auth-test--with-environment '("BENEDICT_TEST_KEY=sk-env")
         (should (equal (benedict-auth-test--resolve 'benedict-test-auth-provider)
+                       '((:api-key "sk-env") nil)))
+        (should (equal (benedict-auth-test--resolve
+                        (benedict-provider-get 'benedict-test-auth-provider))
                        '((:api-key "sk-env") nil)))
         (benedict-auth-set-api-key 'benedict-test-auth-provider "sk-stored")
         (should (equal (benedict-auth-test--resolve 'benedict-test-auth-provider)
@@ -270,16 +248,6 @@ supply one."
       (should (equal (benedict-auth-test--resolve 'benedict-test-auth-provider)
                      '(nil nil))))))
 
-(ert-deftest benedict-auth-accepts-a-provider-struct-or-an-id ()
-  (benedict-auth-test--with-file
-    (benedict-auth-test--with-provider
-        (benedict-auth-env-api-key :name "Test key" :env '("BENEDICT_TEST_KEY"))
-      (benedict-auth-test--with-environment '("BENEDICT_TEST_KEY=sk-env")
-        (should (equal (benedict-auth-test--resolve
-                        (benedict-provider-get 'benedict-test-auth-provider))
-                       (benedict-auth-test--resolve
-                        'benedict-test-auth-provider)))))))
-
 (ert-deftest benedict-auth-signals-for-a-provider-that-is-not-registered ()
   "An unregistered provider is a programming error, not a credential problem."
   (benedict-auth-test--with-file
@@ -298,51 +266,50 @@ supply one."
 
 ;;;; Locking
 
-(ert-deftest benedict-auth-holds-the-lock-across-read-modify-write ()
-  "The lock is held while FUNCTION runs."
-  (benedict-auth-test--with-file
-    (let ((lock (concat benedict-auth-file ".lock"))
-          (held nil))
-      (benedict-auth-modify 'benedict-test-auth-provider
-                            (lambda (_current)
-                              (setq held (file-directory-p lock))
-                              (benedict-auth-api-key-credential "sk-1")))
-      (should held)
-      (should-not (file-exists-p lock)))))
+(ert-deftest benedict-auth-modify-holds-and-releases-lock ()
+  "The callback runs under the lock, which is released on success or error."
+  (dolist (case '(success error))
+    (ert-info ((symbol-name case))
+      (benedict-auth-test--with-file
+        (let ((lock (concat benedict-auth-file ".lock"))
+              held)
+          (if (eq case 'success)
+              (benedict-auth-modify
+               'benedict-test-auth-provider
+               (lambda (_current)
+                 (setq held (file-directory-p lock))
+                 (benedict-auth-api-key-credential "sk-1")))
+            (should-error
+             (benedict-auth-modify
+              'benedict-test-auth-provider
+              (lambda (_current)
+                (setq held (file-directory-p lock))
+                (error "Update failed")))
+             :type 'error)
+            (should-not (benedict-auth-read 'benedict-test-auth-provider)))
+          (should held)
+          (should-not (file-exists-p lock)))))))
 
-(ert-deftest benedict-auth-releases-the-lock-when-modify-signals ()
-  "A failed write must not leave the credentials permanently unwritable."
-  (benedict-auth-test--with-file
-    (let ((lock (concat benedict-auth-file ".lock")))
-      (should-error (benedict-auth-modify 'benedict-test-auth-provider
-                                          (lambda (_) (error "Update failed")))
-                    :type 'error)
-      (should-not (file-exists-p lock))
-      (should-not (benedict-auth-read 'benedict-test-auth-provider)))))
-
-(ert-deftest benedict-auth-signals-when-another-process-holds-the-lock ()
-  (benedict-auth-test--with-file
-    (let ((lock (concat benedict-auth-file ".lock"))
-          (benedict-auth-lock-timeout 0.1))
-      (make-directory lock t)
-      (unwind-protect
-          (should-error (benedict-auth-set-api-key 'benedict-test-auth-provider "x")
-                        :type 'benedict-auth-locked)
-        (delete-directory lock t)))))
-
-(ert-deftest benedict-auth-breaks-a-lock-that-was-abandoned ()
-  "An Emacs that died holding the lock must not wedge credentials forever."
-  (benedict-auth-test--with-file
-    (let ((lock (concat benedict-auth-file ".lock"))
-          (benedict-auth-lock-timeout 0.1)
-          (benedict-auth-lock-stale-seconds 60))
-      (make-directory lock t)
-      (set-file-times lock (time-subtract nil 3600))
-      (benedict-auth-set-api-key 'benedict-test-auth-provider "sk-after")
-      (should (equal (benedict-auth-credential-api-key
-                      (benedict-auth-read 'benedict-test-auth-provider))
-                     "sk-after"))
-      (should-not (file-exists-p lock)))))
+(ert-deftest benedict-auth-respects-live-locks-and-breaks-stale-locks ()
+  "An active lock blocks a writer; an abandoned lock can be recovered."
+  (dolist (case '(active stale))
+    (ert-info ((symbol-name case))
+      (benedict-auth-test--with-file
+        (let ((lock (concat benedict-auth-file ".lock"))
+              (benedict-auth-lock-timeout 0.1)
+              (benedict-auth-lock-stale-seconds 60))
+          (make-directory lock t)
+          (if (eq case 'active)
+              (progn
+                (should-error (benedict-auth-set-api-key 'benedict-test-auth-provider "x")
+                              :type 'benedict-auth-locked)
+                (should (file-directory-p lock)))
+            (set-file-times lock (time-subtract nil 3600))
+            (benedict-auth-set-api-key 'benedict-test-auth-provider "sk-after")
+            (should (equal (benedict-auth-credential-api-key
+                            (benedict-auth-read 'benedict-test-auth-provider))
+                           "sk-after"))
+            (should-not (file-exists-p lock))))))))
 
 (provide 'benedict-auth-test)
 

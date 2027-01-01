@@ -29,9 +29,15 @@ the stream between them.")
     (benedict-test-with-manual-defer
       (let* ((session (benedict-test-session benedict-core-abort-test--stream))
              (states (benedict-test-record-states session))
-             (ended nil))
+             (ended nil)
+             (run-ends 0)
+             (turn-ends 0))
         (benedict-session-add-hook session 'benedict-entry-end-functions
                                    (lambda (_session entry) (push entry ended)))
+        (benedict-session-add-hook session 'benedict-run-end-functions
+                                   (lambda (_session) (cl-incf run-ends)))
+        (benedict-session-add-hook session 'benedict-turn-end-functions
+                                   (lambda (&rest _) (cl-incf turn-ends)))
         (benedict-session-submit session "hi")
         (should (benedict-test-run-until
                  (lambda ()
@@ -46,6 +52,9 @@ the stream between them.")
         (should (eq (benedict-session-stop-reason session) 'aborted))
         (should (equal (benedict-test-states states)
                        '(provider-wait stopping idle)))
+        (should (= run-ends 1))
+        (should (= turn-ends 1))
+        (should (= (length (benedict-session-path session)) 2))
 
         (let ((entry (car (last (benedict-session-path session)))))
           (should (benedict-entry-assistant-p entry))
@@ -60,22 +69,6 @@ the stream between them.")
           ;; Appended exactly once, however many late events the provider sends.
           (should (equal (seq-count (lambda (candidate) (eq candidate entry)) ended)
                          1)))))))
-
-(ert-deftest benedict-core-abort-discards-later-stream-events ()
-  "Events arriving after an abort change nothing."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session benedict-core-abort-test--stream)))
-        (benedict-session-submit session "hi")
-        (should (benedict-test-run-until
-                 (lambda ()
-                   (when-let* ((partial (benedict-session-streaming-entry session)))
-                     (equal (benedict-entry-text partial) "Half ")))))
-        (benedict-session-abort session)
-        (benedict-test-drain)
-        (let ((entries (benedict-session-path session)))
-          (should (equal (length entries) 2))
-          (should (equal (benedict-entry-text (nth 1 entries)) "Half ")))))))
 
 (ert-deftest benedict-core-abort-cancels-the-provider-stream ()
   "The kernel calls the cancel thunk the provider returned."
@@ -112,11 +105,10 @@ the stream between them.")
 
 (ert-deftest benedict-core-abort-while-idle-does-nothing ()
   "Aborting a session with no run is a no-op, not an error."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session '(((:text "hi"))))))
-        (should (eq (benedict-session-abort session) 'idle))
-        (should (null benedict-test-defer-queue))))))
+  (benedict-test-with-run
+    (let ((session (benedict-test-session '(((:text "hi"))))))
+      (should (eq (benedict-session-abort session) 'idle))
+      (should (null benedict-test-defer-queue)))))
 
 (ert-deftest benedict-core-abort-between-turns-ends-the-run ()
   "An abort after a completed turn ends the run without inventing an entry."
@@ -150,71 +142,50 @@ the stream between them.")
 
 (ert-deftest benedict-core-aborting-twice-ends-the-run-once ()
   "A second abort must not schedule a second drain."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session benedict-core-abort-test--stream))
-            (ends 0))
-        (benedict-session-add-hook session 'benedict-run-end-functions
-                                   (lambda (_session) (cl-incf ends)))
-        (benedict-session-submit session "hi")
-        (should (benedict-test-run-until
-                 (lambda () (benedict-session-streaming-entry session))))
-        (benedict-session-abort session)
-        (should (eq (benedict-session-abort session) 'stopping))
-        (benedict-test-drain)
-        (should (equal ends 1))
-        (should (equal (length (benedict-session-path session)) 2))))))
-
-(ert-deftest benedict-core-abort-fires-run-end-exactly-once ()
-  "An aborted run still ends properly, so observers are not left hanging."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session benedict-core-abort-test--stream))
-            (ends 0)
-            (turn-ends 0))
-        (benedict-session-add-hook session 'benedict-run-end-functions
-                                   (lambda (_session) (cl-incf ends)))
-        (benedict-session-add-hook session 'benedict-turn-end-functions
-                                   (lambda (&rest _) (cl-incf turn-ends)))
-        (benedict-session-submit session "hi")
-        (should (benedict-test-run-until
-                 (lambda () (benedict-session-streaming-entry session))))
-        (benedict-session-abort session)
-        (benedict-test-drain)
-        (should (equal ends 1))
-        (should (equal turn-ends 1))))))
+  (benedict-test-with-run
+    (let ((session (benedict-test-session benedict-core-abort-test--stream))
+          (ends 0))
+      (benedict-session-add-hook session 'benedict-run-end-functions
+                                 (lambda (_session) (cl-incf ends)))
+      (benedict-session-submit session "hi")
+      (should (benedict-test-run-until
+               (lambda () (benedict-session-streaming-entry session))))
+      (benedict-session-abort session)
+      (should (eq (benedict-session-abort session) 'stopping))
+      (benedict-test-drain)
+      (should (equal ends 1))
+      (should (equal (length (benedict-session-path session)) 2)))))
 
 (ert-deftest benedict-core-cancel-failure-ends-run-with-first-error ()
   "A cancellation thunk failure is terminal and visible through last-error."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((model (benedict-model-create :id "held" :provider 'contract-cancel
-                                          :api 'contract))
-            (handler nil)
-            (cancel-calls 0))
-        (unwind-protect
-            (progn
-              (benedict-defprovider contract-cancel
-                :stream (lambda (_model _request callback)
-                          (setq handler callback)
-                          (lambda ()
-                            (cl-incf cancel-calls)
-                            (error "cancel failed"))))
-              (setf (benedict-model-provider model) 'contract-cancel)
-              (let ((session (benedict-session-create :model model)))
-                (benedict-session-submit session "go")
-                (benedict-test-step)
-                (should handler)
-                (benedict-session-abort session)
-                (benedict-test-drain)
-                (funcall handler '(:type :done :reason stop))
-                (benedict-test-drain)
-                (should (eq (benedict-session-state session) 'idle))
-                (should (eq (benedict-session-stop-reason session) 'error))
-                (should (equal (benedict-session-last-error session)
-                               '(error "cancel failed")))
-                (should (= cancel-calls 1))))
-          (benedict-provider-unregister 'contract-cancel))))))
+  (benedict-test-with-run
+    (let ((model (benedict-model-create :id "held" :provider 'contract-cancel
+                                        :api 'contract))
+          (handler nil)
+          (cancel-calls 0))
+      (unwind-protect
+          (progn
+            (benedict-defprovider contract-cancel
+              :stream (lambda (_model _request callback)
+                        (setq handler callback)
+                        (lambda ()
+                          (cl-incf cancel-calls)
+                          (error "cancel failed"))))
+            (setf (benedict-model-provider model) 'contract-cancel)
+            (let ((session (benedict-session-create :model model)))
+              (benedict-session-submit session "go")
+              (benedict-test-step)
+              (should handler)
+              (benedict-session-abort session)
+              (benedict-test-drain)
+              (funcall handler '(:type :done :reason stop))
+              (benedict-test-drain)
+              (should (eq (benedict-session-state session) 'idle))
+              (should (eq (benedict-session-stop-reason session) 'error))
+              (should (equal (benedict-session-last-error session)
+                             '(error "cancel failed")))
+              (should (= cancel-calls 1))))
+        (benedict-provider-unregister 'contract-cancel)))))
 
 (ert-deftest benedict-core-abort-discards-late-held-provider-event ()
   "A completion from run A cannot mutate run B after replacement."
@@ -258,162 +229,157 @@ the stream between them.")
 
 (ert-deftest benedict-core-abort-during-resumed-dispatch-preserves-replacement ()
   "A resumed hook cannot fail run B after aborting and replacing run A."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let (resume notifications (later-hook-runs 0) (handler-runs 0))
-        (benedict-deftool benedict-test-resumed-abort
-          :description "Must not execute for the aborted run." :parameters nil :sync t
-          :handler (lambda (_invocation)
-                     (cl-incf handler-runs)
-                     (benedict-tool-result :content "unexpected")))
-        (let ((session (benedict-test-session
-                        '(((:tool-call benedict-test-resumed-abort nil))
-                          ((:text "replacement reply")))
-                        :tools '(benedict-test-resumed-abort))))
-          (benedict-session-add-hook
-           session 'benedict-run-end-functions
-           (lambda (ended) (push (benedict-session-stop-reason ended) notifications)))
-          (benedict-session-add-hook
-           session 'benedict-tool-dispatch-functions
-           (lambda (invocation next)
-             (setq resume (lambda () (funcall next invocation))))
-           0)
-          (benedict-session-add-hook
-           session 'benedict-tool-dispatch-functions
-           (lambda (_invocation _next)
-             (cl-incf later-hook-runs)
-             (benedict-session-abort session)
-             (benedict-test-drain)
-             (benedict-session-submit session "B")
-             (error "obsolete dispatch error"))
-           10)
-          (benedict-session-submit session "A")
-          (benedict-test-drain)
-          (should (eq (benedict-session-state session) 'tool-wait))
-          (should-not notifications)
-          (funcall resume)
-          (should (eq (benedict-session-state session) 'provider-wait))
-          (should-not (benedict-session-last-error session))
-          (should (equal notifications '(aborted)))
-          (funcall resume)
-          (benedict-test-drain)
-          (should (eq (benedict-session-state session) 'idle))
-          (should-not (benedict-session-last-error session))
-          (should (= (length notifications) 2))
-          (should (= later-hook-runs 1))
-          (should (zerop handler-runs))
-          (should (equal (benedict-test-entry-roles session) '(user assistant user assistant)))
-          (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
-                         "replacement reply")))))))
+  (benedict-test-with-run
+    (let (resume notifications (later-hook-runs 0) (handler-runs 0))
+      (benedict-deftool benedict-test-resumed-abort
+        :description "Must not execute for the aborted run." :parameters nil :sync t
+        :handler (lambda (_invocation)
+                   (cl-incf handler-runs)
+                   (benedict-tool-result :content "unexpected")))
+      (let ((session (benedict-test-session
+                      '(((:tool-call benedict-test-resumed-abort nil))
+                        ((:text "replacement reply")))
+                      :tools '(benedict-test-resumed-abort))))
+        (benedict-session-add-hook
+         session 'benedict-run-end-functions
+         (lambda (ended) (push (benedict-session-stop-reason ended) notifications)))
+        (benedict-session-add-hook
+         session 'benedict-tool-dispatch-functions
+         (lambda (invocation next)
+           (setq resume (lambda () (funcall next invocation))))
+         0)
+        (benedict-session-add-hook
+         session 'benedict-tool-dispatch-functions
+         (lambda (_invocation _next)
+           (cl-incf later-hook-runs)
+           (benedict-session-abort session)
+           (benedict-test-drain)
+           (benedict-session-submit session "B")
+           (error "obsolete dispatch error"))
+         10)
+        (benedict-session-submit session "A")
+        (benedict-test-drain)
+        (should (eq (benedict-session-state session) 'tool-wait))
+        (should-not notifications)
+        (funcall resume)
+        (should (eq (benedict-session-state session) 'provider-wait))
+        (should-not (benedict-session-last-error session))
+        (should (equal notifications '(aborted)))
+        (funcall resume)
+        (benedict-test-drain)
+        (should (eq (benedict-session-state session) 'idle))
+        (should-not (benedict-session-last-error session))
+        (should (= (length notifications) 2))
+        (should (= later-hook-runs 1))
+        (should (zerop handler-runs))
+        (should (equal (benedict-test-entry-roles session) '(user assistant user assistant)))
+        (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
+                       "replacement reply"))))))
 
 (ert-deftest benedict-core-abort-during-provider-start-cancels-immediately ()
   "A provider invalidated synchronously during startup is cancelled at once."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session nil)
-            (cancel-calls 0)
-            (model (benedict-model-create :id "held"
-                                          :provider 'sync-abort
-                                          :api 'contract)))
-        (unwind-protect
-            (progn
-              (benedict-defprovider sync-abort
-                :stream
-                (lambda (_model _request _callback)
-                  (benedict-session-abort session)
-                  (lambda () (cl-incf cancel-calls))))
-              (setq session (benedict-session-create :model model))
-              (benedict-session-submit session "go")
-              (benedict-test-step)
-              (should (= cancel-calls 1))
-              (benedict-test-drain)
-              (should (eq (benedict-session-state session) 'idle)))
-          (benedict-provider-unregister 'sync-abort))))))
+  (benedict-test-with-run
+    (let ((session nil)
+          (cancel-calls 0)
+          (model (benedict-model-create :id "held"
+                                        :provider 'sync-abort
+                                        :api 'contract)))
+      (unwind-protect
+          (progn
+            (benedict-defprovider sync-abort
+              :stream
+              (lambda (_model _request _callback)
+                (benedict-session-abort session)
+                (lambda () (cl-incf cancel-calls))))
+            (setq session (benedict-session-create :model model))
+            (benedict-session-submit session "go")
+            (benedict-test-step)
+            (should (= cancel-calls 1))
+            (benedict-test-drain)
+            (should (eq (benedict-session-state session) 'idle)))
+        (benedict-provider-unregister 'sync-abort)))))
 (ert-deftest benedict-core-abort-retains-queued-steering ()
   "Aborting a run does not restart queued steering implicitly."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((session (benedict-test-session '(((:text "partial")))))
-             (script (benedict-provider-fake-script-of
-                      (benedict-session-model session))))
-        (benedict-session-submit session "initial")
-        (benedict-test-step)
-        (benedict-session-steer session "keep me")
-        (let ((queued (benedict-session-queue-list session)))
-          (benedict-session-abort session)
-          (benedict-test-drain)
-          (should (= (length (benedict-provider-fake-requests script)) 1))
-          (should (equal (benedict-session-queue-list session) queued)))
-        (should (eq (benedict-session-state session) 'idle))))))
+  (benedict-test-with-run
+    (let* ((session (benedict-test-session '(((:text "partial")))))
+           (script (benedict-provider-fake-script-of
+                    (benedict-session-model session))))
+      (benedict-session-submit session "initial")
+      (benedict-test-step)
+      (benedict-session-steer session "keep me")
+      (let ((queued (benedict-session-queue-list session)))
+        (benedict-session-abort session)
+        (benedict-test-drain)
+        (should (= (length (benedict-provider-fake-requests script)) 1))
+        (should (equal (benedict-session-queue-list session) queued)))
+      (should (eq (benedict-session-state session) 'idle)))))
 
 (ert-deftest benedict-core-abort-observer-exits-still-cancel-and-finish ()
   "An abort observer's error, quit or throw cannot strand held preparation."
   (dolist (exit '(error quit throw))
-    (benedict-test-with-clean-registries
-      (benedict-test-with-manual-defer
-        (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
-               (session (benedict-session-create :model (benedict-provider-fake-model script)))
-               (cancelled 0) next request (ends 0))
-          (benedict-session-add-hook
-           session 'benedict-request-prepare-functions
-           (lambda (value continue _fail)
-             (setq request value next continue)
-             (lambda () (cl-incf cancelled))))
-          (benedict-session-add-hook session 'benedict-run-end-functions
-                                     (lambda (_) (cl-incf ends)))
-          (benedict-session-submit session nil)
-          (benedict-test-drain)
-          (benedict-session-add-hook
-           session 'benedict-state-change-functions
-           (lambda (_ _old new)
-             (when (eq new 'stopping)
-               (pcase exit
-                 ('error (error "observer"))
-                 ('quit (signal 'quit nil))
-                 ('throw (throw 'abort-exit t))))))
-          (catch 'abort-exit (condition-case nil (benedict-session-abort session)
-                               ((error quit) nil)))
-          (benedict-test-drain)
-          (funcall next request)
-          (benedict-test-drain)
-          (should (= cancelled 1))
-          (should (= ends 1))
-          (should (eq (benedict-session-state session) 'idle))
-          (should-not (benedict-session-run session))
-          (should-not (benedict-provider-fake-requests script)))))))
+    (benedict-test-with-run
+      (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
+             (session (benedict-session-create :model (benedict-provider-fake-model script)))
+             (cancelled 0) next request (ends 0))
+        (benedict-session-add-hook
+         session 'benedict-request-prepare-functions
+         (lambda (value continue _fail)
+           (setq request value next continue)
+           (lambda () (cl-incf cancelled))))
+        (benedict-session-add-hook session 'benedict-run-end-functions
+                                   (lambda (_) (cl-incf ends)))
+        (benedict-session-submit session nil)
+        (benedict-test-drain)
+        (benedict-session-add-hook
+         session 'benedict-state-change-functions
+         (lambda (_ _old new)
+           (when (eq new 'stopping)
+             (pcase exit
+               ('error (error "observer"))
+               ('quit (signal 'quit nil))
+               ('throw (throw 'abort-exit t))))))
+        (catch 'abort-exit (condition-case nil (benedict-session-abort session)
+                             ((error quit) nil)))
+        (benedict-test-drain)
+        (funcall next request)
+        (benedict-test-drain)
+        (should (= cancelled 1))
+        (should (= ends 1))
+        (should (eq (benedict-session-state session) 'idle))
+        (should-not (benedict-session-run session))
+        (should-not (benedict-provider-fake-requests script))))))
 
 (ert-deftest benedict-core-abort-cancel-exits-still-finish ()
   "A cancellation callback's error, quit or throw cannot strand the run."
   (dolist (exit '(error quit throw))
-    (benedict-test-with-clean-registries
-      (benedict-test-with-manual-defer
-        (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
-               (session (benedict-session-create :model (benedict-provider-fake-model script)))
-               (cancelled 0) next request (ends 0))
-          (benedict-session-add-hook
-           session 'benedict-request-prepare-functions
-           (lambda (value continue _fail)
-             (setq request value next continue)
-             (lambda ()
-               (cl-incf cancelled)
-               (pcase exit
-                 ('error (error "cancel"))
-                 ('quit (signal 'quit nil))
-                 ('throw (throw 'abort-exit t))))))
-          (benedict-session-add-hook session 'benedict-run-end-functions
-                                     (lambda (_) (cl-incf ends)))
-          (benedict-session-submit session nil)
-          (benedict-test-drain)
-          (catch 'abort-exit (condition-case nil (benedict-session-abort session)
-                               ((error quit) nil)))
-          (benedict-test-drain)
-          (funcall next request)
-          (benedict-test-drain)
-          (should (= cancelled 1))
-          (should (= ends 1))
-          (should (eq (benedict-session-state session) 'idle))
-          (should-not (benedict-session-run session))
-          (should-not (benedict-provider-fake-requests script)))))))
+    (benedict-test-with-run
+      (let* ((script (benedict-provider-fake-script '(((:text "not sent")))))
+             (session (benedict-session-create :model (benedict-provider-fake-model script)))
+             (cancelled 0) next request (ends 0))
+        (benedict-session-add-hook
+         session 'benedict-request-prepare-functions
+         (lambda (value continue _fail)
+           (setq request value next continue)
+           (lambda ()
+             (cl-incf cancelled)
+             (pcase exit
+               ('error (error "cancel"))
+               ('quit (signal 'quit nil))
+               ('throw (throw 'abort-exit t))))))
+        (benedict-session-add-hook session 'benedict-run-end-functions
+                                   (lambda (_) (cl-incf ends)))
+        (benedict-session-submit session nil)
+        (benedict-test-drain)
+        (catch 'abort-exit (condition-case nil (benedict-session-abort session)
+                             ((error quit) nil)))
+        (benedict-test-drain)
+        (funcall next request)
+        (benedict-test-drain)
+        (should (= cancelled 1))
+        (should (= ends 1))
+        (should (eq (benedict-session-state session) 'idle))
+        (should-not (benedict-session-run session))
+        (should-not (benedict-provider-fake-requests script))))))
 
 (provide 'benedict-core-abort-test)
 

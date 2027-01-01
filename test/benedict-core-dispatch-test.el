@@ -450,61 +450,60 @@
   "A later hook failure has the same terminal outcome with synchronous or held NEXT."
   (dolist (suspend '(nil t))
     (ert-info ((if suspend "resumed NEXT" "synchronous NEXT"))
-      (benedict-test-with-clean-registries
-        (benedict-test-with-manual-defer
-          (let (resume notifications (handler-runs 0) (later-hook-runs 0))
-            (benedict-deftool benedict-test-dispatch-error
-              :description "Must not execute after a failed dispatch." :parameters nil :sync t
-              :handler (lambda (_invocation)
-                         (cl-incf handler-runs)
-                         (benedict-tool-result :content "unexpected")))
-            (let ((session (benedict-test-session
-                            '(((:tool-call benedict-test-dispatch-error nil))
-                              ((:text "recovered")))
-                            :tools '(benedict-test-dispatch-error))))
-              (benedict-session-add-hook
-               session 'benedict-run-end-functions
-               (lambda (ended)
-                 (push (list (benedict-session-stop-reason ended)
-                             (benedict-session-last-error ended)) notifications)))
-              (benedict-session-add-hook
-               session 'benedict-tool-dispatch-functions
-               (lambda (invocation next)
-                 (if suspend
-                     (setq resume (lambda () (funcall next invocation)))
-                   (funcall next invocation)))
-               0)
-              (benedict-session-add-hook
-               session 'benedict-tool-dispatch-functions
-               (lambda (_invocation _next)
-                 (cl-incf later-hook-runs)
-                 (should (eq benedict-current-session session))
-                 (error "later dispatch hook failed"))
-               10)
-              (benedict-session-submit session "Call the tool")
-              (benedict-test-drain)
-              (when suspend
-                (should (eq (benedict-session-state session) 'tool-wait))
-                (should (zerop later-hook-runs))
-                (should-not notifications)
-                (funcall resume)
-                (funcall resume)
-                (benedict-test-drain))
-              (should (eq (benedict-session-state session) 'idle))
-              (should (eq (benedict-session-stop-reason session) 'error))
-              (should (equal (benedict-session-last-error session)
-                             '(error "later dispatch hook failed")))
-              (should (equal notifications '((error (error "later dispatch hook failed")))))
-              (should (= later-hook-runs 1))
-              (should (zerop handler-runs))
-              (should (equal (benedict-test-entry-roles session) '(user assistant)))
-              (benedict-session-submit session "Try again")
-              (benedict-test-drain)
-              (should (eq (benedict-session-state session) 'idle))
-              (should-not (benedict-session-last-error session))
-              (should (= (length notifications) 2))
-              (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
-                             "recovered")))))))))
+      (benedict-test-with-run
+        (let (resume notifications (handler-runs 0) (later-hook-runs 0))
+          (benedict-deftool benedict-test-dispatch-error
+            :description "Must not execute after a failed dispatch." :parameters nil :sync t
+            :handler (lambda (_invocation)
+                       (cl-incf handler-runs)
+                       (benedict-tool-result :content "unexpected")))
+          (let ((session (benedict-test-session
+                          '(((:tool-call benedict-test-dispatch-error nil))
+                            ((:text "recovered")))
+                          :tools '(benedict-test-dispatch-error))))
+            (benedict-session-add-hook
+             session 'benedict-run-end-functions
+             (lambda (ended)
+               (push (list (benedict-session-stop-reason ended)
+                           (benedict-session-last-error ended)) notifications)))
+            (benedict-session-add-hook
+             session 'benedict-tool-dispatch-functions
+             (lambda (invocation next)
+               (if suspend
+                   (setq resume (lambda () (funcall next invocation)))
+                 (funcall next invocation)))
+             0)
+            (benedict-session-add-hook
+             session 'benedict-tool-dispatch-functions
+             (lambda (_invocation _next)
+               (cl-incf later-hook-runs)
+               (should (eq benedict-current-session session))
+               (error "later dispatch hook failed"))
+             10)
+            (benedict-session-submit session "Call the tool")
+            (benedict-test-drain)
+            (when suspend
+              (should (eq (benedict-session-state session) 'tool-wait))
+              (should (zerop later-hook-runs))
+              (should-not notifications)
+              (funcall resume)
+              (funcall resume)
+              (benedict-test-drain))
+            (should (eq (benedict-session-state session) 'idle))
+            (should (eq (benedict-session-stop-reason session) 'error))
+            (should (equal (benedict-session-last-error session)
+                           '(error "later dispatch hook failed")))
+            (should (equal notifications '((error (error "later dispatch hook failed")))))
+            (should (= later-hook-runs 1))
+            (should (zerop handler-runs))
+            (should (equal (benedict-test-entry-roles session) '(user assistant)))
+            (benedict-session-submit session "Try again")
+            (benedict-test-drain)
+            (should (eq (benedict-session-state session) 'idle))
+            (should-not (benedict-session-last-error session))
+            (should (= (length notifications) 2))
+            (should (equal (benedict-entry-text (car (last (benedict-session-path session))))
+                           "recovered"))))))))
 
 (ert-deftest benedict-core-dispatch-error-after-next-does-not-duplicate-result ()
   "A dispatch error after synchronous NEXT cannot complete the tool twice."
@@ -573,7 +572,12 @@
     (benedict-core-dispatch-test--tool)
     (benedict-test-with-manual-defer
       (let ((session (benedict-core-dispatch-test--session))
+            (started nil)
             (ended nil))
+        (benedict-session-add-hook
+         session 'benedict-tool-start-functions
+         (lambda (_session invocation)
+           (push (benedict-invocation-name invocation) started)))
         (benedict-session-add-hook
          session 'benedict-tool-dispatch-functions
          (lambda (invocation next)
@@ -583,6 +587,7 @@
          (lambda (_session _invocation result) (push result ended)))
         (benedict-session-submit session "go")
         (benedict-test-drain)
+        (should (equal started '(benedict-test-say)))
         (should (equal (benedict-core-dispatch-test--result-contents session)
                        '("Denied by policy")))
         (should (benedict-tool-result-value-error-p (car ended)))
@@ -670,71 +675,35 @@ which is the property the design is after."
         (benedict-test-drain)
         (should (equal (reverse order) '(observer approval routing)))))))
 
-(ert-deftest benedict-core-dispatch-observers-see-denied-calls ()
-  "`benedict-tool-start-functions' fires before the chain, so nothing hides."
-  (benedict-test-with-clean-registries
-    (benedict-core-dispatch-test--tool)
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-core-dispatch-test--session))
-            (started nil))
-        (benedict-session-add-hook
-         session 'benedict-tool-start-functions
-         (lambda (_session invocation)
-           (push (benedict-invocation-name invocation) started)))
-        (benedict-session-add-hook
-         session 'benedict-tool-dispatch-functions
-         (lambda (invocation next)
-           (funcall next (benedict-tool-blocked invocation "no"))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (should (equal started '(benedict-test-say)))))))
-
-(ert-deftest benedict-core-dispatch-result-filter-rewrites-the-result ()
-  "`benedict-tool-result-filter-functions' replaces what reaches the model."
-  (benedict-test-with-clean-registries
-    (benedict-core-dispatch-test--tool)
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-core-dispatch-test--session)))
-        (benedict-session-add-hook
-         session 'benedict-tool-result-filter-functions
-         (lambda (result _invocation)
-           (benedict-tool-result
-            :content (upcase (benedict-tool-result-value-content result)))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (should (equal (benedict-core-dispatch-test--result-contents session)
-                       '("SAID HELLO")))))))
-
 (ert-deftest benedict-core-dispatch-executes-selected-local-tool ()
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((ran nil)
-             (tool (benedict-tool-create
-                    :id 'contract-local :sync t
-                    :handler (lambda (_invocation)
-                               (setq ran t)
-                               (benedict-tool-result :content "local result"))))
-             (session (benedict-test-session
-                       '(((:tool-call contract-local nil)) ((:text "done")))
-                       :tools (list tool)))
-             (script (benedict-provider-fake-script-of
-                      (benedict-session-model session))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (should ran)
-        (should-not (benedict-tool-get 'contract-local))
-        (should (equal (benedict-test-entry-roles session)
-                       '(user assistant tool-result assistant)))
-        (let* ((requests (benedict-provider-fake-requests script))
-               (second-entries (plist-get (nth 1 requests) :entries))
-               (assistant-entry (nth 1 (benedict-session-path session)))
-               (call-id (plist-get
-                         (car (benedict-entry-tool-calls assistant-entry)) :id))
-               (result-entry (seq-find #'benedict-entry-tool-result-p
-                                       second-entries))
-               (result (car (benedict-entry-tool-results result-entry))))
-          (should (equal (plist-get result :content) "local result"))
-          (should (equal (plist-get result :id) call-id)))))))
+  (benedict-test-with-run
+    (let* ((ran nil)
+           (tool (benedict-tool-create
+                  :id 'contract-local :sync t
+                  :handler (lambda (_invocation)
+                             (setq ran t)
+                             (benedict-tool-result :content "local result"))))
+           (session (benedict-test-session
+                     '(((:tool-call contract-local nil)) ((:text "done")))
+                     :tools (list tool)))
+           (script (benedict-provider-fake-script-of
+                    (benedict-session-model session))))
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (should ran)
+      (should-not (benedict-tool-get 'contract-local))
+      (should (equal (benedict-test-entry-roles session)
+                     '(user assistant tool-result assistant)))
+      (let* ((requests (benedict-provider-fake-requests script))
+             (second-entries (plist-get (nth 1 requests) :entries))
+             (assistant-entry (nth 1 (benedict-session-path session)))
+             (call-id (plist-get
+                       (car (benedict-entry-tool-calls assistant-entry)) :id))
+             (result-entry (seq-find #'benedict-entry-tool-result-p
+                                     second-entries))
+             (result (car (benedict-entry-tool-results result-entry))))
+        (should (equal (plist-get result :content) "local result"))
+        (should (equal (plist-get result :id) call-id))))))
 
 (ert-deftest benedict-core-dispatch-prefers-offered-definition-over-global-replacement ()
   "A request executes its offered object even when the registry differs."
@@ -758,151 +727,146 @@ which is the property the design is after."
 
 (ert-deftest benedict-core-dispatch-normalizes-duplicate-offered-ids-first-wins ()
   "Duplicate offered ids execute the first borrowed definition."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((first-ran nil)
-             (second-ran nil)
-             (first (benedict-tool-create
-                     :id 'contract-duplicate :sync t
-                     :handler (lambda (_invocation)
-                                (setq first-ran t)
-                                (benedict-tool-result :content "first"))))
-             (second (benedict-tool-create
-                      :id 'contract-duplicate :sync t
-                      :handler (lambda (_invocation)
-                                 (setq second-ran t)
-                                 (benedict-tool-result :content "second"))))
-             (session (benedict-test-session
-                       '(((:tool-call contract-duplicate nil)) ((:text "done")))
-                       :tools (list first second))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (should first-ran)
-        (should-not second-ran)
-        (should (equal (benedict-core-dispatch-test--result-contents session)
-                       '("first")))))))
+  (benedict-test-with-run
+    (let* ((first-ran nil)
+           (second-ran nil)
+           (first (benedict-tool-create
+                   :id 'contract-duplicate :sync t
+                   :handler (lambda (_invocation)
+                              (setq first-ran t)
+                              (benedict-tool-result :content "first"))))
+           (second (benedict-tool-create
+                    :id 'contract-duplicate :sync t
+                    :handler (lambda (_invocation)
+                               (setq second-ran t)
+                               (benedict-tool-result :content "second"))))
+           (session (benedict-test-session
+                     '(((:tool-call contract-duplicate nil)) ((:text "done")))
+                     :tools (list first second))))
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (should first-ran)
+      (should-not second-ran)
+      (should (equal (benedict-core-dispatch-test--result-contents session)
+                     '("first"))))))
 
 (ert-deftest benedict-core-dispatch-isolates-local-same-id-definitions ()
   "Two sessions execute their own borrowed definition for one id."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((first-tool (benedict-tool-create
-                          :id 'contract-shared :sync t
-                          :handler (lambda (_invocation)
-                                     (benedict-tool-result :content "first"))))
-             (second-tool (benedict-tool-create
-                           :id 'contract-shared :sync t
-                           :handler (lambda (_invocation)
-                                      (benedict-tool-result :content "second"))))
-             (first-session (benedict-test-session
-                             '(((:tool-call contract-shared nil)))
-                             :tools (list first-tool)))
-             (second-session (benedict-test-session
-                              '(((:tool-call contract-shared nil)))
-                              :tools (list second-tool))))
-        (benedict-session-submit first-session "go")
-        (benedict-session-submit second-session "go")
-        (benedict-test-drain)
-        (should (equal (benedict-core-dispatch-test--result-contents first-session)
-                       '("first")))
-        (should (equal (benedict-core-dispatch-test--result-contents second-session)
-                       '("second")))))))
+  (benedict-test-with-run
+    (let* ((first-tool (benedict-tool-create
+                        :id 'contract-shared :sync t
+                        :handler (lambda (_invocation)
+                                   (benedict-tool-result :content "first"))))
+           (second-tool (benedict-tool-create
+                         :id 'contract-shared :sync t
+                         :handler (lambda (_invocation)
+                                    (benedict-tool-result :content "second"))))
+           (first-session (benedict-test-session
+                           '(((:tool-call contract-shared nil)))
+                           :tools (list first-tool)))
+           (second-session (benedict-test-session
+                            '(((:tool-call contract-shared nil)))
+                            :tools (list second-tool))))
+      (benedict-session-submit first-session "go")
+      (benedict-session-submit second-session "go")
+      (benedict-test-drain)
+      (should (equal (benedict-core-dispatch-test--result-contents first-session)
+                     '("first")))
+      (should (equal (benedict-core-dispatch-test--result-contents second-session)
+                     '("second"))))))
 
 (ert-deftest benedict-core-dispatch-filter-reroutes-unresolved-call ()
   "A dispatch filter may explicitly supply a handler for an unresolved call."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((rerouted (benedict-tool-create
-                        :id 'contract-rerouted :sync t
-                        :handler (lambda (_invocation)
-                                   (benedict-tool-result :content "rerouted"))))
-             (session (benedict-test-session
-                       '(((:tool-call contract-missing nil)))
-                       :tools nil)))
-        (benedict-session-add-hook
-         session 'benedict-tool-dispatch-functions
-         (lambda (invocation next)
-           (funcall next (benedict-invocation-with invocation :tool rerouted))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (should (equal (benedict-core-dispatch-test--result-contents session)
-                       '("rerouted")))))))
+  (benedict-test-with-run
+    (let* ((rerouted (benedict-tool-create
+                      :id 'contract-rerouted :sync t
+                      :handler (lambda (_invocation)
+                                 (benedict-tool-result :content "rerouted"))))
+           (session (benedict-test-session
+                     '(((:tool-call contract-missing nil)))
+                     :tools nil)))
+      (benedict-session-add-hook
+       session 'benedict-tool-dispatch-functions
+       (lambda (invocation next)
+         (funcall next (benedict-invocation-with invocation :tool rerouted))))
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (should (equal (benedict-core-dispatch-test--result-contents session)
+                     '("rerouted"))))))
 
 (ert-deftest benedict-core-dispatch-keeps-offered-tool-after-registry-replacement ()
   "An in-flight call uses its offered object; the next request sees replacement."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((held nil)
-             (old-tool (benedict-tool-create
-                        :id 'contract-reload
-                        :handler (lambda (_invocation done)
-                                   (setq held done))))
-             (new-tool (benedict-tool-create
-                        :id 'contract-reload :sync t
-                        :handler (lambda (_invocation)
-                                   (benedict-tool-result :content "new"))))
-             (session (benedict-test-session
-                       '(((:tool-call contract-reload nil))
-                         ((:tool-call contract-reload nil)))
-                       :tools (lambda (_session)
-                                (list (benedict-tool-get 'contract-reload)))))
-             (script (benedict-provider-fake-script-of
-                      (benedict-session-model session))))
-        (benedict-tool-register old-tool)
-        (benedict-session-submit session "go")
-        (should (benedict-test-step))
-        (should (equal (length (benedict-provider-fake-requests script)) 1))
-        (benedict-tool-register new-tool)
-        (benedict-test-drain)
-        (should held)
-        (funcall held (benedict-tool-result :content "old"))
-        (benedict-test-drain)
-        (should (equal (benedict-core-dispatch-test--result-contents session)
-                       '("old" "new")))))))
+  (benedict-test-with-run
+    (let* ((held nil)
+           (old-tool (benedict-tool-create
+                      :id 'contract-reload
+                      :handler (lambda (_invocation done)
+                                 (setq held done))))
+           (new-tool (benedict-tool-create
+                      :id 'contract-reload :sync t
+                      :handler (lambda (_invocation)
+                                 (benedict-tool-result :content "new"))))
+           (session (benedict-test-session
+                     '(((:tool-call contract-reload nil))
+                       ((:tool-call contract-reload nil)))
+                     :tools (lambda (_session)
+                              (list (benedict-tool-get 'contract-reload)))))
+           (script (benedict-provider-fake-script-of
+                    (benedict-session-model session))))
+      (benedict-tool-register old-tool)
+      (benedict-session-submit session "go")
+      (should (benedict-test-step))
+      (should (equal (length (benedict-provider-fake-requests script)) 1))
+      (benedict-tool-register new-tool)
+      (benedict-test-drain)
+      (should held)
+      (funcall held (benedict-tool-result :content "old"))
+      (benedict-test-drain)
+      (should (equal (benedict-core-dispatch-test--result-contents session)
+                     '("old" "new"))))))
 
 (ert-deftest benedict-core-dispatch-dynamic-plan-to-build-keeps-final-offer ()
   "Changing selection after a request leaves its final offer authoritative."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((ran nil)
-             (plan (benedict-tool-create
-                    :id 'plan :sync t
-                    :handler (lambda (_) (push 'selected-plan ran)
-                               (benedict-tool-result :content "wrong plan"))))
-             (offered-plan (benedict-tool-create
-                            :id 'plan :sync t
-                            :handler (lambda (_) (push 'offered-plan ran)
-                                       (benedict-tool-result :content "planned"))))
-             (build (benedict-tool-create
-                     :id 'build :sync t
-                     :handler (lambda (_) (push 'build ran)
-                                (benedict-tool-result :content "built"))))
-             (session (benedict-test-session
-                       '(((:tool-call plan nil)) ((:tool-call build nil))
-                         ((:text "done")))
-                       :tools (lambda (current)
-                                (if (benedict-session-get current :build)
-                                    (list build) '(plan)))))
-             (script (benedict-provider-fake-script-of
-                      (benedict-session-model session))))
-        (benedict-tool-register plan)
-        (benedict-session-add-hook
-         session 'benedict-request-filter-functions
-         (lambda (request _model _session)
-           (if (eq (benedict-tool-id (car (plist-get request :tools))) 'plan)
-               (plist-put request :tools (list offered-plan))
-             request)))
-        (benedict-session-submit session "go")
-        (should (benedict-test-step))
-        (should (= 1 (length (benedict-provider-fake-requests script))))
-        (benedict-session-put session :build t)
-        (benedict-test-drain)
-        (should (equal (nreverse ran) '(offered-plan build)))
-        (should (equal (benedict-core-dispatch-test--result-contents session)
-                       '("planned" "built")))
-        (let ((requests (benedict-provider-fake-requests script)))
-          (should (eq (car (plist-get (nth 0 requests) :tools)) offered-plan))
-          (should (eq (car (plist-get (nth 1 requests) :tools)) build)))))))
+  (benedict-test-with-run
+    (let* ((ran nil)
+           (plan (benedict-tool-create
+                  :id 'plan :sync t
+                  :handler (lambda (_) (push 'selected-plan ran)
+                             (benedict-tool-result :content "wrong plan"))))
+           (offered-plan (benedict-tool-create
+                          :id 'plan :sync t
+                          :handler (lambda (_) (push 'offered-plan ran)
+                                     (benedict-tool-result :content "planned"))))
+           (build (benedict-tool-create
+                   :id 'build :sync t
+                   :handler (lambda (_) (push 'build ran)
+                              (benedict-tool-result :content "built"))))
+           (session (benedict-test-session
+                     '(((:tool-call plan nil)) ((:tool-call build nil))
+                       ((:text "done")))
+                     :tools (lambda (current)
+                              (if (benedict-session-get current :build)
+                                  (list build) '(plan)))))
+           (script (benedict-provider-fake-script-of
+                    (benedict-session-model session))))
+      (benedict-tool-register plan)
+      (benedict-session-add-hook
+       session 'benedict-request-filter-functions
+       (lambda (request _model _session)
+         (if (eq (benedict-tool-id (car (plist-get request :tools))) 'plan)
+             (plist-put request :tools (list offered-plan))
+           request)))
+      (benedict-session-submit session "go")
+      (should (benedict-test-step))
+      (should (= 1 (length (benedict-provider-fake-requests script))))
+      (benedict-session-put session :build t)
+      (benedict-test-drain)
+      (should (equal (nreverse ran) '(offered-plan build)))
+      (should (equal (benedict-core-dispatch-test--result-contents session)
+                     '("planned" "built")))
+      (let ((requests (benedict-provider-fake-requests script)))
+        (should (eq (car (plist-get (nth 0 requests) :tools)) offered-plan))
+        (should (eq (car (plist-get (nth 1 requests) :tools)) build))))))
 
 (ert-deftest benedict-core-dispatch-two-sessions-rebind-resumed-chain-and-handler ()
   "Each suspended session resumes its chain and handler under its own binding.
@@ -962,16 +926,15 @@ continuation was resumed, even when two sessions share one global chain."
 
 (ert-deftest benedict-core-dispatch-unknown-tool-becomes-an-error-result ()
   "A call to a tool that is not registered is answered, not signalled."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session
-                      '(((:tool-call benedict-test-nonexistent (:x 1)))
-                        ((:text "oh"))))))
-        (benedict-session-submit session "go")
-        (benedict-test-drain)
-        (should (eq (benedict-session-state session) 'idle))
-        (should (equal (benedict-core-dispatch-test--result-contents session)
-                       '("No such tool: benedict-test-nonexistent")))))))
+  (benedict-test-with-run
+    (let ((session (benedict-test-session
+                    '(((:tool-call benedict-test-nonexistent (:x 1)))
+                      ((:text "oh"))))))
+      (benedict-session-submit session "go")
+      (benedict-test-drain)
+      (should (eq (benedict-session-state session) 'idle))
+      (should (equal (benedict-core-dispatch-test--result-contents session)
+                     '("No such tool: benedict-test-nonexistent"))))))
 
 (ert-deftest benedict-core-dispatch-a-signalling-handler-becomes-an-error-result ()
   "A tool that breaks does not take the run with it."

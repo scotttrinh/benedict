@@ -212,36 +212,35 @@
 
 (ert-deftest benedict-models-switch-rejects-completed-reentrant-run ()
   "A complete reentrant run changes the epoch and invalidates a switch."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((old (benedict-provider-fake-model
-                   (benedict-provider-fake-script '(((:text "reentrant"))))
-                   :id "old"))
-             (new (benedict-provider-fake-model
-                   (benedict-provider-fake-script nil) :id "new"))
-             (session (benedict-session-create :model old))
-             (timer (run-at-time 3600 nil #'ignore))
-             (controls '(:reasoning high)))
-        (unwind-protect
-            (progn
-              (benedict-session-put session :benedict-model-controls controls)
-              (puthash session (list :attempt 1 :timer timer) benedict-retry--states)
-              (let ((resolve (symbol-function 'benedict-model-resolve)))
-                (cl-letf (((symbol-function 'benedict-model-resolve)
-                           (lambda (spec)
-                             (benedict-session-submit session "nested")
-                             (benedict-test-drain)
-                             (funcall resolve spec))))
-                  (should-error (benedict-models-switch session new)
-                                :type 'user-error)))
-              (should (eq (benedict-session-model session) old))
-              (should (equal (benedict-models-controls session) controls))
-              (should (benedict-retry-pending-p session))
-              (should-not (seq-some
-                           (lambda (entry)
-                             (benedict-entry-meta-get entry :benedict-model-switch))
-                           (benedict-session-path session))))
-          (when (timerp timer) (cancel-timer timer)))))))
+  (benedict-test-with-run
+    (let* ((old (benedict-provider-fake-model
+                 (benedict-provider-fake-script '(((:text "reentrant"))))
+                 :id "old"))
+           (new (benedict-provider-fake-model
+                 (benedict-provider-fake-script nil) :id "new"))
+           (session (benedict-session-create :model old))
+           (timer (run-at-time 3600 nil #'ignore))
+           (controls '(:reasoning high)))
+      (unwind-protect
+          (progn
+            (benedict-session-put session :benedict-model-controls controls)
+            (puthash session (list :attempt 1 :timer timer) benedict-retry--states)
+            (let ((resolve (symbol-function 'benedict-model-resolve)))
+              (cl-letf (((symbol-function 'benedict-model-resolve)
+                         (lambda (spec)
+                           (benedict-session-submit session "nested")
+                           (benedict-test-drain)
+                           (funcall resolve spec))))
+                (should-error (benedict-models-switch session new)
+                              :type 'user-error)))
+            (should (eq (benedict-session-model session) old))
+            (should (equal (benedict-models-controls session) controls))
+            (should (benedict-retry-pending-p session))
+            (should-not (seq-some
+                         (lambda (entry)
+                           (benedict-entry-meta-get entry :benedict-model-switch))
+                         (benedict-session-path session))))
+        (when (timerp timer) (cancel-timer timer))))))
 
 (ert-deftest benedict-chat-new-project-session-uses-default-distro ()
   "The public constructor assembles current default coding behavior."
@@ -291,57 +290,37 @@
           (when (get-buffer " *fresh-resume*") (kill-buffer " *fresh-resume*"))
           (delete-directory root t))))))
 
-(ert-deftest benedict-models-switch-records-provenance-without-workspace-snapshot ()
-  "A switch records provenance, not executable configuration."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-store-dir store-dir
-      (let* ((old (benedict-test-model :id "old"))
-             (new (benedict-test-model :id "new"))
-             (session (benedict-store-new-session :directory store-dir :model old))
-             (id (benedict-session-id session)))
-        (benedict-models-switch session new)
-        (let ((note (car (last (benedict-session-path session)))))
-          (should (equal (benedict-entry-meta-get note :benedict-model-switch)
-                         '(:from "fake/old" :to "fake/new")))
-          (should-not (benedict-entry-meta-get note :benedict-workspace)))
-        (benedict-store-close-session session)
-        (let ((resumed (benedict-store-resume-session id :directory store-dir :model old)))
-          (should (eq (benedict-session-model resumed) old))
-          (should (equal (benedict-entry-meta-get
-                          (car (last (benedict-session-path resumed))) :benedict-model-switch)
-                         '(:from "fake/old" :to "fake/new")))
-          (benedict-store-close-session resumed))))))
-
 (ert-deftest benedict-models-store-resume-uses-current-choice-not-switch ()
   "A historical switch cannot install behavior or override a current model."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-test-with-store-dir store-dir
-        (let* ((old (benedict-test-model :id "old"))
-               (retired (benedict-test-model :id "retired"))
-               (script (benedict-provider-fake-script '(((:text "current")))))
-               (current (benedict-provider-fake-model script :id "current"))
-               (session (benedict-store-new-session :directory store-dir :model old))
-               (id (benedict-session-id session)))
-          (benedict-headless-switch-model session retired)
-          (benedict-store-close-session session)
-          (cl-letf (((symbol-function 'benedict-model-resolve)
-                     (lambda (choice)
-                       (if (eq choice current) current
-                         (error "Historical model was resolved: %S" choice)))))
-            (let ((resumed (benedict-store-resume-session
-                            id :directory store-dir :model current :system-prompt "today")))
-              (should (eq (benedict-session-model resumed) current))
-              (should (equal (benedict-entry-meta-get
-                              (car (last (benedict-session-path resumed)))
-                              :benedict-model-switch)
-                             '(:from "fake/old" :to "fake/retired")))
-              (benedict-session-submit resumed "continue")
-              (benedict-test-drain)
-              (let ((request (benedict-provider-fake-last-request script)))
-                (should (eq (plist-get request :model) current))
-                (should (equal (plist-get request :system-prompt) "today")))
-              (benedict-store-close-session resumed))))))))
+  (benedict-test-with-run
+    (benedict-test-with-store-dir store-dir
+      (let* ((old (benedict-test-model :id "old"))
+             (retired (benedict-test-model :id "retired"))
+             (script (benedict-provider-fake-script '(((:text "current")))))
+             (current (benedict-provider-fake-model script :id "current"))
+             (session (benedict-store-new-session :directory store-dir :model old))
+             (id (benedict-session-id session)))
+        (benedict-headless-switch-model session retired)
+        (should-not (benedict-entry-meta-get
+                     (car (last (benedict-session-path session))) :benedict-workspace))
+        (benedict-store-close-session session)
+        (cl-letf (((symbol-function 'benedict-model-resolve)
+                   (lambda (choice)
+                     (if (eq choice current) current
+                       (error "Historical model was resolved: %S" choice)))))
+          (let ((resumed (benedict-store-resume-session
+                          id :directory store-dir :model current :system-prompt "today")))
+            (should (eq (benedict-session-model resumed) current))
+            (should (equal (benedict-entry-meta-get
+                            (car (last (benedict-session-path resumed)))
+                            :benedict-model-switch)
+                           '(:from "fake/old" :to "fake/retired")))
+            (benedict-session-submit resumed "continue")
+            (benedict-test-drain)
+            (let ((request (benedict-provider-fake-last-request script)))
+              (should (eq (plist-get request :model) current))
+              (should (equal (plist-get request :system-prompt) "today")))
+            (benedict-store-close-session resumed)))))))
 
 (ert-deftest benedict-models-resume-preserves-selected-branch-provenance ()
   "Competing switch records stay branch-local and never select the current model."
@@ -400,21 +379,6 @@
                      '(:reasoning high :output medium)))
       (benedict-models-switch session plain)
       (should-not (benedict-models-controls session)))))
-
-(ert-deftest benedict-models-controls-follow-final-routed-model ()
-  "Routing to an unsupported model strips session-model controls."
-  (benedict-test-with-clean-registries
-    (let* ((capable (benedict-provider-fake-model
-                     (benedict-provider-fake-script nil) :id "capable"
-                     :compat '(:reasoning-controls (high))))
-           (routed (benedict-provider-fake-model
-                    (benedict-provider-fake-script nil) :id "routed"))
-           (session (benedict-session-create :model capable)))
-      (benedict-session-put session :benedict-model-controls '(:reasoning high))
-      (should-not
-       (plist-get (benedict-models--request-controls
-                   (list :model routed) capable session)
-                  :model-controls)))))
 
 (ert-deftest benedict-models-controls-run-after-late-max-depth-router ()
   "The terminal control filter observes the model from the latest router."

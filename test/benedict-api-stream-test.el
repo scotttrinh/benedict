@@ -24,7 +24,7 @@
 ;;
 ;; Two tests are about a decision rather than a defect:
 ;;
-;;   `benedict-api-stream-delivers-nothing-synchronously' is why every event
+;;   `benedict-api-stream-delivers-the-parser-s-events-in-order' shows why every event
 ;;   goes through `benedict-core-defer-function'.  A blocking
 ;;   `process-send-string' runs pending filters, including another session's,
 ;;   so a handler called straight out of a filter can re-enter the reducer
@@ -156,26 +156,41 @@ the handler closure and BODY see the same one."
 
 ;;;; Exit criterion: an adapter's request reaches the transport intact
 
-(ert-deftest benedict-api-stream-sends-what-the-adapter-built ()
-  "URL, headers, and body come from the API record and nothing rewrites them."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open
-       (benedict-api-stream-test-handler cell)
-       :endpoint (lambda (_model auth)
-                   (concat (plist-get auth :base-url) "/responses"))
-       :headers (lambda (_model _auth) '(("content-type" . "application/json")))
-       :build (lambda (_request _model) "{\"stream\":true}"))
-      (let ((call (benedict-api-stream-test--call)))
-        (should (equal (plist-get call :url)
-                       "https://example.invalid/v1/responses"))
-        (should (equal (plist-get call :method) "POST"))
-        (should (equal (plist-get call :headers)
-                       '(("content-type" . "application/json"))))
-        (should (equal (plist-get call :body) "{\"stream\":true}"))))))
+(ert-deftest benedict-api-stream-sends-adapter-request-with-resolved-endpoint ()
+  "Use the provider endpoint unless the credential supplies an override."
+  (dolist (case '((provider nil "https://gateway.invalid/v1" nil)
+                  (credential (:api-key "sk-test" :base-url "https://mine.invalid")
+                              "https://mine.invalid" "sk-test")))
+    (ert-info ((symbol-name (car case)))
+      (benedict-api-stream-test--with-registrations
+        (let ((resolve (symbol-function 'benedict-auth-resolve))
+              (credential (nth 1 case))
+              seen)
+          (cl-letf (((symbol-function 'benedict-auth-resolve)
+                     (lambda (provider callback)
+                       (if credential
+                           (funcall callback credential nil)
+                         (funcall resolve provider callback)))))
+            (benedict-api-stream-test--collecting cell
+              (benedict-api-stream-test--open
+               (benedict-api-stream-test-handler cell)
+               :base-url "https://gateway.invalid/v1"
+               :endpoint (lambda (_model auth)
+                           (setq seen auth)
+                           (concat (plist-get auth :base-url) "/responses"))
+               :headers (lambda (_model _auth) '(("content-type" . "application/json")))
+               :build (lambda (_request _model) "{\"stream\":true}"))
+              (should (equal (plist-get seen :base-url) (nth 2 case)))
+              (should (equal (plist-get seen :api-key) (nth 3 case)))
+              (let ((call (benedict-api-stream-test--call)))
+                (should (equal (plist-get call :url) (concat (nth 2 case) "/responses")))
+                (should (equal (plist-get call :method) "POST"))
+                (should (equal (plist-get call :headers)
+                               '(("content-type" . "application/json"))))
+                (should (equal (plist-get call :body) "{\"stream\":true}"))))))))))
 
 (ert-deftest benedict-api-stream-delivers-the-parser-s-events-in-order ()
-  "The normalized events a parser returns reach the handler unchanged."
+  "Normalized parser events reach the handler unchanged and asynchronously."
   (benedict-api-stream-test--with-registrations
     (benedict-api-stream-test--collecting cell
       (benedict-api-stream-test--open
@@ -188,9 +203,11 @@ the handler closure and BODY see the same one."
                    ("stop" (list '(:type :done :reason stop)))
                    (_ nil))))
       (benedict-api-stream-test--sse "start" "{}")
+      (should-not (benedict-api-stream-test-events cell))
       (benedict-api-stream-test--sse "delta" "Hel")
       (benedict-api-stream-test--sse "delta" "lo")
       (benedict-api-stream-test--sse "stop" "{}")
+      (should-not (benedict-api-stream-test-events cell))
       (benedict-test-drain)
       (should (equal (benedict-api-stream-test-events cell)
                      '((:type :start)
@@ -216,40 +233,6 @@ it was written against describe the same bytes in one vocabulary."
                                  :data "{\"delta\":\"hi\"}")
                          (:event nil :data "[DONE]"))))))))
 
-;;;; Where the base URL comes from
-
-(ert-deftest benedict-api-stream-gives-the-adapter-the-provider-s-base-url ()
-  "A provider needing no credential still resolves to an auth value with one.
-An adapter reads `:base-url' off the value it is handed and never needs
-the provider record, which is what keeps it a wire protocol rather than a
-service."
-  (benedict-api-stream-test--with-registrations
-    (let ((seen nil))
-      (benedict-api-stream-test--collecting cell
-        (benedict-api-stream-test--open
-         (benedict-api-stream-test-handler cell)
-         :base-url "https://gateway.invalid/v1"
-         :endpoint (lambda (_model auth) (setq seen auth) "https://x.invalid"))
-        (should (equal (plist-get seen :base-url) "https://gateway.invalid/v1"))
-        (should-not (plist-get seen :api-key))))))
-
-(ert-deftest benedict-api-stream-prefers-the-credential-s-base-url ()
-  "A credential may carry its own endpoint, and it wins."
-  (benedict-api-stream-test--with-registrations
-    (let ((seen nil))
-      (cl-letf (((symbol-function 'benedict-auth-resolve)
-                 (lambda (_provider callback)
-                   (funcall callback '(:api-key "sk-test"
-                                                :base-url "https://mine.invalid")
-                            nil))))
-        (benedict-api-stream-test--collecting cell
-          (benedict-api-stream-test--open
-           (benedict-api-stream-test-handler cell)
-           :base-url "https://gateway.invalid/v1"
-           :endpoint (lambda (_model auth) (setq seen auth) "https://x.invalid"))
-          (should (equal (plist-get seen :base-url) "https://mine.invalid"))
-          (should (equal (plist-get seen :api-key) "sk-test")))))))
-
 ;;;; Failures that arrive before a byte is sent
 
 (ert-deftest benedict-api-stream-reports-a-missing-credential ()
@@ -267,38 +250,29 @@ service."
                        '((:type :error :reason error
                                 :message "No Test Service API key"))))))))
 
-(ert-deftest benedict-api-stream-reports-an-unregistered-wire-api ()
-  "A model naming an API nobody registered fails visibly rather than silently."
-  (benedict-api-stream-test--with-registrations
-    (benedict-defprovider benedict-api-stream-test-service
-      :name "Test Service" :base-url "https://example.invalid" :api 'nowhere)
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream
-       (benedict-model-create :id "test-model"
-                              :provider 'benedict-api-stream-test-service
-                              :api 'nowhere)
-       nil (benedict-api-stream-test-handler cell))
-      (benedict-test-drain)
-      (let ((event (benedict-api-stream-test--terminal
-                    (benedict-api-stream-test-events cell))))
-        (should (eq (plist-get event :type) :error))
-        (should (eq (plist-get event :reason) 'error))
-        (should (string-match-p "nowhere" (plist-get event :message)))))))
-
-(ert-deftest benedict-api-stream-reports-an-unregistered-provider ()
-  "An unregistered provider is a terminal event here, not a signal.
-`benedict-provider-stream' signals for one, because it is called from the
-reducer and can.  This is called from a stream, and cannot."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream
-       (benedict-model-create :id "test-model" :provider 'nobody :api 'nowhere)
-       nil (benedict-api-stream-test-handler cell))
-      (benedict-test-drain)
-      (let ((event (benedict-api-stream-test--terminal
-                    (benedict-api-stream-test-events cell))))
-        (should (eq (plist-get event :type) :error))
-        (should (string-match-p "nobody" (plist-get event :message)))))))
+(ert-deftest benedict-api-stream-reports-unregistered-provider-or-api ()
+  "Missing provider and wire API each become a named terminal error."
+  (dolist (case '(provider api))
+    (ert-info ((symbol-name case))
+      (benedict-api-stream-test--with-registrations
+        (when (eq case 'api)
+          (benedict-defprovider benedict-api-stream-test-service
+            :name "Test Service" :base-url "https://example.invalid" :api 'nowhere))
+        (benedict-api-stream-test--collecting cell
+          (benedict-api-stream
+           (benedict-model-create
+            :id "test-model"
+            :provider (if (eq case 'provider) 'nobody 'benedict-api-stream-test-service)
+            :api 'nowhere)
+           nil (benedict-api-stream-test-handler cell))
+          (benedict-test-drain)
+          (should-not benedict-api-stream-test--calls)
+          (let ((event (benedict-api-stream-test--terminal
+                        (benedict-api-stream-test-events cell))))
+            (should (eq (plist-get event :type) :error))
+            (should (eq (plist-get event :reason) 'error))
+            (should (string-match-p (if (eq case 'provider) "nobody" "nowhere")
+                                    (plist-get event :message)))))))))
 
 (ert-deftest benedict-api-stream-turns-a-build-signal-into-a-terminal-error ()
   "An adapter that signals while building has emitted nothing, so it can say so."
@@ -341,7 +315,7 @@ where nothing would catch it."
                                   (plist-get event :message))))))))
 
 (ert-deftest benedict-api-stream-stops-at-the-first-terminal-event ()
-  "Whatever a parser produces after a terminal event is dropped."
+  "Drop later parser events and ignore the transport's eventual outcome."
   (benedict-api-stream-test--with-registrations
     (benedict-api-stream-test--collecting cell
       (benedict-api-stream-test--open
@@ -350,54 +324,40 @@ where nothing would catch it."
                  (list '(:type :done :reason stop)
                        '(:type :block-delta :index 0 :delta "late")
                        '(:type :done :reason length))))
+      (should (= benedict-api-stream-test--cancelled 0))
       (benedict-api-stream-test--sse "everything" "{}")
+      (should (= benedict-api-stream-test--cancelled 1))
       (benedict-test-drain)
+      (should (equal (benedict-api-stream-test-events cell)
+                     '((:type :done :reason stop))))
+      (benedict-api-stream-test--finish (list :status 200 :headers nil))
+      (benedict-test-drain)
+      (should (= benedict-api-stream-test--cancelled 1))
       (should (equal (benedict-api-stream-test-events cell)
                      '((:type :done :reason stop)))))))
 
-(ert-deftest benedict-api-stream-abandons-the-transport-at-the-terminal-event ()
-  "The stream is over, so curl is not left pulling bytes nobody will read."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open
-       (benedict-api-stream-test-handler cell)
-       :parser (lambda (_event) (list '(:type :done :reason stop))))
-      (should (= benedict-api-stream-test--cancelled 0))
-      (benedict-api-stream-test--sse "stop" "{}")
-      (should (= benedict-api-stream-test--cancelled 1)))))
-
 ;;;; What the transport's outcome means
 
-(ert-deftest benedict-api-stream-reports-the-service-s-own-error-message ()
-  "A 404 carries a message worth reading, and it is what the user gets.
-The body is the one recorded from the gateway, not a plausible-looking
-invention."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
-      (benedict-api-stream-test--finish
-       (list :status 404 :headers nil
-             :body (benedict-test-fixture-contents
-                    "openai-responses-error-404.json")))
-      (benedict-test-drain)
-      (let ((event (benedict-api-stream-test--terminal
-                    (benedict-api-stream-test-events cell))))
-        (should (eq (plist-get event :type) :error))
-        (should (equal (plist-get event :message)
-                       "HTTP 404: Model 'deepseek/no-such-model' not found"))))))
-
-(ert-deftest benedict-api-stream-falls-back-to-a-body-it-cannot-parse ()
-  "An HTML page from a proxy is still the only evidence there is."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
-      (benedict-api-stream-test--finish
-       (list :status 502 :headers nil :body "<html>Bad Gateway</html>"))
-      (benedict-test-drain)
-      (let ((event (benedict-api-stream-test--terminal
-                    (benedict-api-stream-test-events cell))))
-        (should (equal (plist-get event :message)
-                       "HTTP 502: <html>Bad Gateway</html>"))))))
+(ert-deftest benedict-api-stream-reports-http-error-messages ()
+  "Use the service's message, an unparseable body, or the status alone."
+  (dolist (case (list (list "recorded JSON" 404
+                           (benedict-test-fixture-contents
+                            "openai-responses-error-404.json")
+                           "\\`HTTP 404: Model 'deepseek/no-such-model' not found\\'")
+                      (list "proxy HTML" 502 "<html>Bad Gateway</html>"
+                            "\\`HTTP 502: <html>Bad Gateway</html>\\'")
+                      (list "empty body" 429 "" "429")))
+    (ert-info ((car case))
+      (benedict-api-stream-test--with-registrations
+        (benedict-api-stream-test--collecting cell
+          (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
+          (benedict-api-stream-test--finish
+           (list :status (nth 1 case) :headers nil :body (nth 2 case)))
+          (benedict-test-drain)
+          (let ((event (benedict-api-stream-test--terminal
+                        (benedict-api-stream-test-events cell))))
+            (should (eq (plist-get event :type) :error))
+            (should (string-match-p (nth 3 case) (plist-get event :message)))))))))
 
 (ert-deftest benedict-api-stream-truncates-an-enormous-error-body ()
   "A megabyte of HTML in a chat transcript helps nobody."
@@ -411,17 +371,6 @@ invention."
                     (benedict-api-stream-test-events cell))))
         (should (< (length (plist-get event :message)) 500))
         (should (string-suffix-p "..." (plist-get event :message)))))))
-
-(ert-deftest benedict-api-stream-reports-a-status-with-no-message-at-all ()
-  "An empty body still names the status, which is the whole of what is known."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
-      (benedict-api-stream-test--finish (list :status 429 :headers nil :body ""))
-      (benedict-test-drain)
-      (let ((event (benedict-api-stream-test--terminal
-                    (benedict-api-stream-test-events cell))))
-        (should (string-match-p "429" (plist-get event :message)))))))
 
 (ert-deftest benedict-api-stream-reports-a-transport-failure ()
   "Curl's own diagnostic reaches the handler rather than being swallowed.
@@ -471,36 +420,7 @@ success; only this layer knows the answer was cut off."
         (should (string-match-p "before the model finished"
                                 (plist-get event :message)))))))
 
-(ert-deftest benedict-api-stream-says-nothing-more-after-a-finished-stream ()
-  "The 2xx outcome arrives after the parser's `:done' and adds nothing."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open
-       (benedict-api-stream-test-handler cell)
-       :parser (lambda (_event) (list '(:type :done :reason stop))))
-      (benedict-api-stream-test--sse "stop" "{}")
-      (benedict-api-stream-test--finish (list :status 200 :headers nil))
-      (benedict-test-drain)
-      (should (equal (benedict-api-stream-test-events cell)
-                     '((:type :done :reason stop)))))))
-
 ;;;; Two decisions
-
-(ert-deftest benedict-api-stream-delivers-nothing-synchronously ()
-  "Events go through the kernel's scheduler, never straight out of a filter.
-A blocking `process-send-string' runs pending process filters -- including
-another session's -- so a handler called from inside one can re-enter the
-reducer in the middle of a transition."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--collecting cell
-      (benedict-api-stream-test--open
-       (benedict-api-stream-test-handler cell)
-       :parser (lambda (_event) (list '(:type :start))))
-      (benedict-api-stream-test--sse "start" "{}")
-      (should-not (benedict-api-stream-test-events cell))
-      (benedict-test-drain)
-      (should (equal (benedict-api-stream-test-events cell)
-                     '((:type :start)))))))
 
 (ert-deftest benedict-api-stream-emits-nothing-after-being-cancelled ()
   "A cancelled stream is silent, including about being cancelled.
@@ -534,22 +454,23 @@ the turn it belongs to had closed."
 
 (ert-deftest benedict-api-stream-classifies-context-overflow ()
   "Refusals for size are marked; rate limits and other failures are not."
-  (dolist (case '((413 "" t)
-                  (400 "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Nope\"}}" t)
-                  (400 "{\"error\":{\"message\":\"prompt is too long: 9 > 8\"}}" t)
-                  (400 "{\"error\":{\"message\":\"bad field\"}}" nil)
-                  (429 "{\"error\":{\"message\":\"too many input tokens\"}}" nil)
-                  (503 "maximum context length" nil)))
-    (benedict-api-stream-test--with-registrations
-      (benedict-api-stream-test--collecting cell
-        (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
-        (benedict-api-stream-test--finish (list :status (car case) :body (cadr case)))
-        (benedict-test-drain)
-        (let ((event (benedict-api-stream-test--terminal
-                      (benedict-api-stream-test-events cell))))
-          (should (eq (nth 2 case)
-                      (benedict-provider-context-overflow-p
-                       (plist-get event :message) (plist-get event :error-data)))))))))
+  (dolist (case '(("payload too large" 413 "" t)
+                  ("context code" 400 "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Nope\"}}" t)
+                  ("prompt too long" 400 "{\"error\":{\"message\":\"prompt is too long: 9 > 8\"}}" t)
+                  ("bad field" 400 "{\"error\":{\"message\":\"bad field\"}}" nil)
+                  ("rate limit" 429 "{\"error\":{\"message\":\"too many input tokens\"}}" nil)
+                  ("service failure" 503 "maximum context length" nil)))
+    (ert-info ((car case))
+      (benedict-api-stream-test--with-registrations
+        (benedict-api-stream-test--collecting cell
+          (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
+          (benedict-api-stream-test--finish (list :status (nth 1 case) :body (nth 2 case)))
+          (benedict-test-drain)
+          (let ((event (benedict-api-stream-test--terminal
+                        (benedict-api-stream-test-events cell))))
+            (should (eq (nth 3 case)
+                        (benedict-provider-context-overflow-p
+                         (plist-get event :message) (plist-get event :error-data))))))))))
 
 (provide 'benedict-api-stream-test)
 

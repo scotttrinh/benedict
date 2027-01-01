@@ -1592,53 +1592,6 @@
                 (should-not (string-match-p "No result provided" (prin1-to-string second-input)))))
           (delete-directory other t))))))
 
-(ert-deftest benedict-skills-wire-mixed-tool-calls-preserve-results-and-prefix ()
-  "A skill call and project read produce real results before context events."
-  (benedict-test-with-clean-registries
-    (benedict-skills-test--with-directories (root user)
-      (benedict-skills-test--write-skill user "helper" "help" "HELPER-BODY")
-      (let* ((nested (expand-file-name "nested" root))
-             (target (expand-file-name "file.txt" nested))
-             (rules (expand-file-name "AGENTS.md" nested)))
-        (make-directory nested t)
-        (write-region "FILE-CONTENT" nil target nil 'silent)
-        (write-region "NESTED-RULE" nil rules nil 'silent)
-        (let* ((script (benedict-provider-fake-script
-                        `(((:tool-call load-skill (:name "helper") :id "skill")
-                           (:tool-call read-file (:path ,target) :id "read"))
-                          ((:text "done")))))
-               (session (benedict-session-create
-                         :model (benedict-provider-fake-model script)
-                         :tools benedict-skills-test--tools)))
-          (benedict-session-put session :benedict-project-root root)
-          (benedict-skills-attach session root (list :user-directory user))
-          (benedict-project-attach-instructions session root)
-          (benedict-test-with-manual-defer
-            (benedict-session-submit session "inspect")
-            (benedict-test-drain))
-          (should-not (benedict-session-last-error session))
-          (let* ((requests (benedict-provider-fake-requests script))
-                 (bodies (mapcar (lambda (request)
-                                   (json-parse-string
-                                    (benedict-api-openai-responses--build
-                                     request (plist-get request :model))
-                                    :object-type 'plist :array-type 'list)) requests))
-                 (first (car bodies)) (second (cadr bodies))
-                 (input (plist-get second :input))
-                 (outputs (seq-filter (lambda (item)
-                                        (equal (plist-get item :type) "function_call_output"))
-                                      input)))
-            (should (= (length bodies) 2))
-            (should (equal (plist-get first :input)
-                           (seq-take input (length (plist-get first :input)))))
-            (should (equal (plist-get first :tools) (plist-get second :tools)))
-            (should (equal (mapcar (lambda (item) (plist-get item :call_id)) outputs)
-                           '("skill" "read")))
-            (should (string-match-p "HELPER-BODY" (plist-get (car outputs) :output)))
-            (should (string-match-p "FILE-CONTENT" (plist-get (cadr outputs) :output)))
-            (should-not (string-match-p "No result provided" (prin1-to-string input)))
-            (should (string-match-p "NESTED-RULE" (prin1-to-string input)))))))))
-
 (ert-deftest benedict-skills-fork-discards-pending-tool-selection ()
   "A fork during a skill tool leaves no selection on the new branch."
   (benedict-test-with-clean-registries
@@ -1717,42 +1670,68 @@
           (should-not (string-match-p "No result provided" wire)))))))
 
 (ert-deftest benedict-skills-mixed-calls-publish-in-discovery-order ()
-  "Project and skill events follow tool discovery order after all results."
+  "Mixed calls retain results, wire prefixes, and event order in both orders."
   (dolist (read-first '(nil t))
-    (benedict-test-with-clean-registries
-      (benedict-skills-test--with-directories (root user)
-        (benedict-skills-test--write-skill user "helper" "help" "BODY")
-        (let* ((nested (expand-file-name "nested" root))
-               (target (expand-file-name "file" nested)))
-          (make-directory nested t)
-          (write-region "file" nil target nil 'silent)
-          (write-region "nested" nil (expand-file-name "AGENTS.md" nested) nil 'silent)
-          (let* ((read `(:tool-call read-file (:path ,target) :id "read"))
-                 (skill '(:tool-call load-skill (:name "helper") :id "skill"))
-                 (script (benedict-provider-fake-script
-                          (list (if read-first (list read skill) (list skill read))
-                                '((:text "done")))))
-                 (session (benedict-session-create :model (benedict-provider-fake-model script)
-                                                   :tools benedict-skills-test--tools)))
-            (benedict-session-put session :benedict-project-root root)
-            (benedict-skills-attach session root (list :user-directory user))
-            (benedict-project-attach-instructions session root)
-            (benedict-test-with-manual-defer
-              (benedict-session-submit session "inspect")
-              (benedict-test-drain))
-            (let* ((request (cadr (benedict-provider-fake-requests script)))
-                   (wire (benedict-api-openai-responses--build request (plist-get request :model)))
-                   (events (delq nil
-                                 (mapcar (lambda (entry)
-                                           (cond ((benedict-skills--origin entry) 'skill)
-                                                 ((benedict-entry-meta-get entry :benedict-project-instruction-scope)
-                                                  'project)))
-                                         (plist-get request :entries)))))
-              (should (equal events
-                             (if read-first '(project skill) '(skill project))))
-              (should-not (string-match-p "No result provided" wire))
-              (should (string-match-p "BODY" wire))
-              (should (string-match-p "nested" wire)))))))))
+    (ert-info ((if read-first "read first" "skill first"))
+      (benedict-test-with-clean-registries
+        (benedict-skills-test--with-directories (root user)
+          (benedict-skills-test--write-skill user "helper" "help" "HELPER-BODY")
+          (let* ((nested (expand-file-name "nested" root))
+                 (target (expand-file-name "file" nested)))
+            (make-directory nested t)
+            (write-region "FILE-CONTENT" nil target nil 'silent)
+            (write-region "NESTED-RULE" nil (expand-file-name "AGENTS.md" nested) nil 'silent)
+            (let* ((read `(:tool-call read-file (:path ,target) :id "read"))
+                   (skill '(:tool-call load-skill (:name "helper") :id "skill"))
+                   (script (benedict-provider-fake-script
+                            (list (if read-first (list read skill) (list skill read))
+                                  '((:text "done")))))
+                   (session (benedict-session-create :model (benedict-provider-fake-model script)
+                                                     :tools benedict-skills-test--tools)))
+              (benedict-session-put session :benedict-project-root root)
+              (benedict-skills-attach session root (list :user-directory user))
+              (benedict-project-attach-instructions session root)
+              (benedict-test-with-manual-defer
+                (benedict-session-submit session "inspect")
+                (benedict-test-drain))
+              (should-not (benedict-session-last-error session))
+              (let* ((requests (benedict-provider-fake-requests script))
+                     (wires (mapcar (lambda (request)
+                                      (benedict-api-openai-responses--build
+                                       request (plist-get request :model))) requests))
+                     (bodies (mapcar (lambda (wire)
+                                       (json-parse-string wire :object-type 'plist :array-type 'list))
+                                     wires))
+                     (first (car bodies)) (second (cadr bodies))
+                     (input (plist-get second :input))
+                     (outputs (seq-filter (lambda (item)
+                                            (equal (plist-get item :type) "function_call_output"))
+                                          input))
+                     (events (delq nil
+                                   (mapcar (lambda (entry)
+                                             (cond ((benedict-skills--origin entry) 'skill)
+                                                   ((benedict-entry-meta-get entry :benedict-project-instruction-scope)
+                                                    'project)))
+                                           (plist-get (cadr requests) :entries)))))
+                (should (= (length bodies) 2))
+                (should (equal (plist-get first :input)
+                               (seq-take input (length (plist-get first :input)))))
+                (should (equal (plist-get first :tools) (plist-get second :tools)))
+                (should (equal (mapcar (lambda (item) (plist-get item :call_id)) outputs)
+                               (if read-first '("read" "skill") '("skill" "read"))))
+                (should (string-match-p "HELPER-BODY"
+                                        (plist-get (seq-find (lambda (item)
+                                                               (equal (plist-get item :call_id) "skill"))
+                                                             outputs) :output)))
+                (should (string-match-p "FILE-CONTENT"
+                                        (plist-get (seq-find (lambda (item)
+                                                               (equal (plist-get item :call_id) "read"))
+                                                             outputs) :output)))
+                (should (equal events
+                               (if read-first '(project skill) '(skill project))))
+                (should-not (string-match-p "No result provided" (cadr wires)))
+                (should-not (string-match-p "No result provided" (prin1-to-string input)))
+                (should (string-match-p "NESTED-RULE" (prin1-to-string input)))))))))))
 
 (provide 'benedict-skills-test)
 ;;; benedict-skills-test.el ends here

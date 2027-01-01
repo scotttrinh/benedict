@@ -75,23 +75,17 @@
           (should-not signals))
       (delete-file file))))
 
-(ert-deftest benedict-process-test-pid-rejects-empty ()
-  "An empty child PID file never assigns a signal target."
-  (benedict-process-test-reject-pid ""))
-
-(ert-deftest benedict-process-test-pid-rejects-zero ()
-  "A zero child PID never assigns a signal target."
-  (benedict-process-test-reject-pid "0"))
-
-(ert-deftest benedict-process-test-pid-rejects-invalid-decimal ()
-  "Only decimal PIDs greater than one can be assigned."
-  (dolist (text '("1" "00" "-2" "+2" "2x" " 2" "2\n"))
-    (benedict-process-test-reject-pid text))
+(ert-deftest benedict-process-test-pid-validation ()
+  "Only decimal PIDs greater than one can be assigned or used as targets."
+  (dolist (text '("" "0" "1" "00" "-2" "+2" "2x" " 2" "2\n"))
+    (ert-info ((format "invalid PID %S" text))
+      (benedict-process-test-reject-pid text)))
   (let ((file (make-temp-file "benedict-process-pid-")))
     (unwind-protect
         (dolist (pid '(2 12345))
-          (with-temp-file file (insert (number-to-string pid)))
-          (should (= (benedict-process-test-read-pid file) pid)))
+          (ert-info ((format "valid PID %S" pid))
+            (with-temp-file file (insert (number-to-string pid)))
+            (should (= (benedict-process-test-read-pid file) pid))))
       (delete-file file))))
 
 (ert-deftest benedict-process-start-accepts-vector-and-defaults-cwd ()
@@ -112,27 +106,37 @@
                                       :stdout) "a b")))
         (delete-directory default-directory t)))))
 
-(ert-deftest benedict-process-start-keeps-bounded-tails-without-artifacts ()
-  "The most recent characters survive on both streams without disk output."
+(ert-deftest benedict-process-retains-bounded-streams-without-artifacts ()
+  "Retain complete or tail output from both streams, without disk artifacts."
   (benedict-process-test-with-storage
-    (let* ((session (benedict-session-create))
-           (benedict-process-max-output-characters 5)
-           (started (benedict-process-start
-                     session :cwd default-directory
-                     :argv '("sh" "-c" "printf 123456789; printf abcdefghj >&2")))
-           (job-id (plist-get started :job-id)))
-      (benedict-process-test-wait-until
-       (lambda () (eq (plist-get (benedict-process-inspect session job-id) :status)
-                      'exited)))
-      (let ((result (benedict-process-inspect session job-id)))
-        (should (equal (plist-get result :stdout) "56789"))
-        (should (equal (plist-get result :stderr) "efghj"))
-        (should (plist-get result :stdout-truncated))
-        (should (plist-get result :stderr-truncated))
-        (should-not (plist-member result :stdout-artifact))
-        (should-not (plist-member result :stderr-artifact))
-        (should-not (directory-files benedict-artifacts-directory nil
-                                     directory-files-no-dot-files-regexp))))))
+    (let ((session (benedict-session-create))
+          (cwd (make-temp-file "benedict-process-cwd-" t)))
+      (unwind-protect
+          (dolist (case '((complete 20 "123456789" "abcdefghj" nil)
+                          (truncated 5 "56789" "efghj" t)))
+            (pcase-let ((`(,name ,limit ,stdout ,stderr ,truncated) case))
+              (ert-info ((format "output: %s" name))
+                (let* ((benedict-process-max-output-characters limit)
+                       (started (benedict-process-start
+                                 session :cwd cwd
+                                 :argv '("sh" "-c" "printf 123456789; printf abcdefghj >&2")))
+                       (job-id (plist-get started :job-id)))
+                  (should (eq (plist-get started :mode) 'argv))
+                  (should (equal (plist-get started :cwd) (file-name-as-directory cwd)))
+                  (benedict-process-test-wait-until
+                   (lambda () (eq (plist-get (benedict-process-inspect session job-id) :status)
+                                  'exited)))
+                  (let ((result (benedict-process-inspect session job-id)))
+                    (should (= (plist-get result :exit-status) 0))
+                    (should (equal (plist-get result :stdout) stdout))
+                    (should (equal (plist-get result :stderr) stderr))
+                    (should (eq (and (plist-get result :stdout-truncated) t) truncated))
+                    (should (eq (and (plist-get result :stderr-truncated) t) truncated))
+                    (should-not (plist-member result :stdout-artifact))
+                    (should-not (plist-member result :stderr-artifact)))))))
+        (delete-directory cwd t))
+      (should-not (directory-files benedict-artifacts-directory nil
+                                   directory-files-no-dot-files-regexp)))))
 
 (ert-deftest benedict-process-start-tool-yields-running-job ()
   "Yielding a slow tool returns once, while the job continues in the background."
@@ -401,32 +405,6 @@
       (let ((limit (+ (float-time) 0.2)))
         (while (< (float-time) limit) (accept-process-output nil 0.02)))
       (should (= calls 0)))))
-
-(ert-deftest benedict-process-runs-argv-and-retains-short-streams ()
-  "Direct argv execution returns complete short stdout and stderr."
-  (benedict-process-test-with-storage
-    (let* ((session (benedict-session-create))
-           (cwd (make-temp-file "benedict-process-cwd-" t))
-           (benedict-process-max-output-characters 20)
-           (started (benedict-process-start
-                     session :cwd cwd
-                     :argv '("sh" "-c" "printf 123456789; printf abcdefghj >&2")))
-           (job-id (plist-get started :job-id)))
-      (unwind-protect
-          (progn
-            (should (eq (plist-get started :mode) 'argv))
-            (should (equal (plist-get started :cwd) (file-name-as-directory cwd)))
-            (benedict-process-test-wait-until
-             (lambda () (not (eq (plist-get (benedict-process-inspect session job-id)
-                                             :status) 'running))))
-            (let ((result (benedict-process-inspect session job-id)))
-              (should (eq (plist-get result :status) 'exited))
-              (should (= (plist-get result :exit-status) 0))
-              (should (equal (plist-get result :stdout) "123456789"))
-              (should (equal (plist-get result :stderr) "abcdefghj"))
-              (should-not (plist-get result :stdout-truncated))
-              (should-not (plist-get result :stderr-truncated))))
-        (delete-directory cwd t)))))
 
 (ert-deftest benedict-process-shell-mode-is-explicit-and-wait-is-asynchronous ()
   "Shell execution is labelled and its waiter completes once via the event loop."

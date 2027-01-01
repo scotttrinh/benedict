@@ -74,147 +74,141 @@
 
 (ert-deftest benedict-retry-failure-then-success-keeps-both-attempts-visible ()
   "An automatic retry is a second run and a second assistant entry."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-retry-test--with-timers
-        (let* ((session (benedict-test-session
-                         '(((:text "partial")
-                            (:error :reason error :message "busy"
-                                    :error-data (:benedict-retry
-                                                 (:transient t :delay 1))))
-                           ((:text "complete")))))
-               (starts 0)
-               (ends 0)
-               (benedict-retry-policy-function #'benedict-retry-default-policy))
-          (add-hook 'benedict-run-start-functions (lambda (_session) (cl-incf starts)))
-          (add-hook 'benedict-run-end-functions (lambda (_session) (cl-incf ends)))
-          (benedict-retry-install)
-          (unwind-protect
-              (progn
-                (benedict-session-submit session "go")
-                (benedict-test-drain)
-                (should (benedict-retry-pending-p session))
-                (should (= starts 1))
-                (should (= ends 1))
-                (benedict-retry-test--fire (car timers))
-                (benedict-test-drain)
-                (let ((assistants (seq-filter #'benedict-entry-assistant-p
-                                              (benedict-session-path session))))
-                  (should (equal (mapcar #'benedict-entry-text assistants)
-                                 '("partial" "complete"))))
-                (should (= starts 2))
-                (should (= ends 2))
-                (should-not (benedict-retry-pending-p session)))
-            (benedict-retry-uninstall)))))))
-
-(ert-deftest benedict-retry-now-retries-nil-and-resets-the-automatic-budget ()
-  "Manual retry works after exhaustion and its failure is automatic attempt zero."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
+  (benedict-test-with-run
+    (benedict-retry-test--with-timers
       (let* ((session (benedict-test-session
-                       '(((:error :reason error :message "first"))
-                         ((:error :reason error :message "manual")))))
-             attempts
-             (benedict-retry-policy-function
-              (lambda (_session _entry attempt)
-                (push attempt attempts)
-                nil)))
+                       '(((:text "partial")
+                          (:error :reason error :message "busy"
+                                  :error-data (:benedict-retry
+                                               (:transient t :delay 1))))
+                         ((:text "complete")))))
+             (starts 0)
+             (ends 0)
+             (benedict-retry-policy-function #'benedict-retry-default-policy))
+        (add-hook 'benedict-run-start-functions (lambda (_session) (cl-incf starts)))
+        (add-hook 'benedict-run-end-functions (lambda (_session) (cl-incf ends)))
         (benedict-retry-install)
         (unwind-protect
             (progn
               (benedict-session-submit session "go")
               (benedict-test-drain)
-              (should (benedict-retry-eligible-p session))
-              (benedict-retry-now session)
+              (should (benedict-retry-pending-p session))
+              (should (= starts 1))
+              (should (= ends 1))
+              (benedict-retry-test--fire (car timers))
               (benedict-test-drain)
-              (should (equal (nreverse attempts) '(0 0)))
-              (should (= (length (benedict-session-path session)) 3)))
+              (let ((assistants (seq-filter #'benedict-entry-assistant-p
+                                            (benedict-session-path session))))
+                (should (equal (mapcar #'benedict-entry-text assistants)
+                               '("partial" "complete"))))
+              (should (= starts 2))
+              (should (= ends 2))
+              (should-not (benedict-retry-pending-p session)))
           (benedict-retry-uninstall))))))
+
+(ert-deftest benedict-retry-now-retries-nil-and-resets-the-automatic-budget ()
+  "Manual retry works after exhaustion and its failure is automatic attempt zero."
+  (benedict-test-with-run
+    (let* ((session (benedict-test-session
+                     '(((:error :reason error :message "first"))
+                       ((:error :reason error :message "manual")))))
+           attempts
+           (benedict-retry-policy-function
+            (lambda (_session _entry attempt)
+              (push attempt attempts)
+              nil)))
+      (benedict-retry-install)
+      (unwind-protect
+          (progn
+            (benedict-session-submit session "go")
+            (benedict-test-drain)
+            (should (benedict-retry-eligible-p session))
+            (benedict-retry-now session)
+            (benedict-test-drain)
+            (should (equal (nreverse attempts) '(0 0)))
+            (should (= (length (benedict-session-path session)) 3)))
+        (benedict-retry-uninstall)))))
 
 (ert-deftest benedict-retry-drops-a-stale-timer-after-new-input ()
   "A delayed retry cannot run after the user has advanced the head."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-retry-test--with-timers
-        (let* ((session (benedict-test-session
-                         '(((:error :reason error :message "first"))
-                           ((:text "user run")))))
-               (benedict-retry-policy-function (lambda (&rest _) 1)))
-          (benedict-retry-install)
-          (unwind-protect
-              (progn
-                (benedict-session-submit session "one")
+  (benedict-test-with-run
+    (benedict-retry-test--with-timers
+      (let* ((session (benedict-test-session
+                       '(((:error :reason error :message "first"))
+                         ((:text "user run")))))
+             (benedict-retry-policy-function (lambda (&rest _) 1)))
+        (benedict-retry-install)
+        (unwind-protect
+            (progn
+              (benedict-session-submit session "one")
+              (benedict-test-drain)
+              (let ((stale (car timers)))
+                (benedict-session-submit session "two")
                 (benedict-test-drain)
-                (let ((stale (car timers)))
-                  (benedict-session-submit session "two")
-                  (benedict-test-drain)
-                  (benedict-retry-test--fire stale)
-                  (benedict-test-drain)
-                  (should (= (length (benedict-session-path session)) 4))
-                  (should-not (benedict-retry-pending-p session))))
-            (benedict-retry-uninstall)))))))
+                (benedict-retry-test--fire stale)
+                (benedict-test-drain)
+                (should (= (length (benedict-session-path session)) 4))
+                (should-not (benedict-retry-pending-p session))))
+          (benedict-retry-uninstall))))))
 
 (ert-deftest benedict-retry-uninstall-cancels-pending-and-is-idempotent ()
   "Repeated lifecycle calls neither duplicate hooks nor leave delayed work."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-retry-test--with-timers
-        (let* ((session (benedict-test-session
-                         '(((:error :reason error :message "first")))))
-               (benedict-retry-policy-function (lambda (&rest _) 1)))
-          (benedict-retry-install)
-          (benedict-retry-install)
-          (benedict-session-submit session "go")
-          (benedict-test-drain)
-          (should (= (length timers) 1))
-          (benedict-retry-uninstall)
-          (benedict-retry-uninstall)
-          (should (= (length cancelled) 1))
-          (should-not (benedict-retry-pending-p session)))))))
+  (benedict-test-with-run
+    (benedict-retry-test--with-timers
+      (let* ((session (benedict-test-session
+                       '(((:error :reason error :message "first")))))
+             (benedict-retry-policy-function (lambda (&rest _) 1)))
+        (benedict-retry-install)
+        (benedict-retry-install)
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (should (= (length timers) 1))
+        (benedict-retry-uninstall)
+        (benedict-retry-uninstall)
+        (should (= (length cancelled) 1))
+        (should-not (benedict-retry-pending-p session))))))
 
 (ert-deftest benedict-retry-notifies-pending-changes-and-cancel-is-idempotent ()
   "Observers see each pending transition after the state changes."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-retry-test--with-timers
-        (let* ((session (benedict-test-session
-                         '(((:error :reason error :message "first")))))
-               (benedict-retry-policy-function (lambda (&rest _) 1))
-               changes)
-          (add-hook 'benedict-retry-pending-change-functions
-                    (lambda (current pending)
-                      (should (eq current session))
-                      (should (eq pending (benedict-retry-pending-p current)))
-                      (push pending changes)))
-          (benedict-retry-install)
-          (benedict-session-submit session "go")
-          (benedict-test-drain)
-          (should (benedict-retry-cancel session))
-          (should-not (benedict-retry-cancel session))
-          (benedict-retry-test--fire (car timers))
-          (benedict-test-drain)
-          (should (equal (nreverse changes) '(t nil)))
-          (should (= (length (benedict-session-path session)) 2)))))))
+  (benedict-test-with-run
+    (benedict-retry-test--with-timers
+      (let* ((session (benedict-test-session
+                       '(((:error :reason error :message "first")))))
+             (benedict-retry-policy-function (lambda (&rest _) 1))
+             changes)
+        (add-hook 'benedict-retry-pending-change-functions
+                  (lambda (current pending)
+                    (should (eq current session))
+                    (should (eq pending (benedict-retry-pending-p current)))
+                    (push pending changes)))
+        (benedict-retry-install)
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (should (benedict-retry-cancel session))
+        (should-not (benedict-retry-cancel session))
+        (benedict-retry-test--fire (car timers))
+        (benedict-test-drain)
+        (should (equal (nreverse changes) '(t nil)))
+        (should (= (length (benedict-session-path session)) 2))))))
 
 (ert-deftest benedict-retry-observer-can-cancel-when-timer-fires ()
   "A cancellation in the pending-change observer cannot resurrect a retry."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-retry-test--with-timers
-        (let* ((session (benedict-test-session
-                         '(((:error :reason error :message "first"))
-                           ((:text "unexpected")))))
-               (benedict-retry-policy-function (lambda (&rest _) 1)))
-          (add-hook 'benedict-retry-pending-change-functions
-                    (lambda (current pending)
-                      (unless pending (benedict-retry-cancel current))))
-          (benedict-retry-install)
-          (benedict-session-submit session "go")
-          (benedict-test-drain)
-          (benedict-retry-test--fire (car timers))
-          (benedict-test-drain)
-          (should-not (benedict-retry-pending-p session))
-          (should (= (length (benedict-session-path session)) 2)))))))
+  (benedict-test-with-run
+    (benedict-retry-test--with-timers
+      (let* ((session (benedict-test-session
+                       '(((:error :reason error :message "first"))
+                         ((:text "unexpected")))))
+             (benedict-retry-policy-function (lambda (&rest _) 1)))
+        (add-hook 'benedict-retry-pending-change-functions
+                  (lambda (current pending)
+                    (unless pending (benedict-retry-cancel current))))
+        (benedict-retry-install)
+        (benedict-session-submit session "go")
+        (benedict-test-drain)
+        (benedict-retry-test--fire (car timers))
+        (benedict-test-drain)
+        (should-not (benedict-retry-pending-p session))
+        (should (= (length (benedict-session-path session)) 2))))))
 
 (provide 'benedict-retry-test)
 ;;; benedict-retry-test.el ends here

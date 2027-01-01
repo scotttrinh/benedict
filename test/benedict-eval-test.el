@@ -19,10 +19,6 @@
   "Return the content `benedict-eval--run' produces for SOURCE."
   (benedict-tool-result-value-content (benedict-eval--run source)))
 
-(defun benedict-eval-test--error-p (source)
-  "Return non-nil when evaluating SOURCE produces a failed result."
-  (benedict-tool-result-value-error-p (benedict-eval--run source)))
-
 ;;;; Values
 
 (ert-deftest benedict-eval-returns-the-printed-value ()
@@ -48,66 +44,42 @@
 
 ;;;; Refusals, before anything runs
 
-(ert-deftest benedict-eval-refuses-more-than-one-form ()
-  "Read one form; callers must wrap multiple forms in `progn'."
-  (should (benedict-eval-test--error-p "(+ 1 2) (+ 3 4)"))
-  (should (string-match-p "single form" (benedict-eval-test--content "(+ 1 2) (+ 3 4)")))
-  (should (string-match-p "progn" (benedict-eval-test--content "(+ 1 2) (+ 3 4)"))))
-
-(ert-deftest benedict-eval-refuses-before-evaluating-anything ()
-  "A refused call must not have already had half its effect."
-  (let ((benedict-eval-test--ran nil))
-    (should (benedict-eval-test--error-p
-             "(setq benedict-eval-test--ran t) (ignore)"))
-    (should-not benedict-eval-test--ran)))
-
-(ert-deftest benedict-eval-refuses-a-blank-form ()
-  (should (benedict-eval-test--error-p "   \n  "))
-  (should (string-match-p "No form" (benedict-eval-test--content "   \n  "))))
-
-(ert-deftest benedict-eval-reports-a-read-failure-as-a-read-failure ()
-  "\"Your syntax is wrong\" and \"your form failed\" are different problems."
-  (let ((content (benedict-eval-test--content "(+ 1")))
-    (should (benedict-eval-test--error-p "(+ 1"))
-    (should (string-match-p "Cannot read form" content))))
+(ert-deftest benedict-eval-rejects-invalid-input-before-evaluation ()
+  "Invalid input reports its cause without executing any form."
+  (dolist (case '((multiple "(setq benedict-eval-test--ran t) (ignore)"
+                            "single form" "progn")
+                  (blank "   \n  " "No form")
+                  (unreadable "(+ 1" "Cannot read form")))
+    (ert-info ((format "%s" (car case)))
+      (let* ((benedict-eval-test--ran nil)
+             (result (benedict-eval--run (cadr case)))
+             (content (benedict-tool-result-value-content result)))
+        (should (benedict-tool-result-value-error-p result))
+        (dolist (message (cddr case))
+          (should (string-match-p message content)))
+        (should-not benedict-eval-test--ran)))))
 
 ;;;; Failures reach the model rather than the stack
 
-(ert-deftest benedict-eval-a-signal-becomes-a-failed-result ()
-  (should (benedict-eval-test--error-p "(error \"boom\")"))
-  (should (string-match-p "boom" (benedict-eval-test--content "(error \"boom\")"))))
-
-(ert-deftest benedict-eval-a-failure-keeps-the-output-it-produced ()
-  "The output a half-finished form produced is often the only diagnostic."
-  (let ((content (benedict-eval-test--content
-                  "(progn (princ \"got this far\") (error \"then stopped\"))")))
+(ert-deftest benedict-eval-failure-preserves-error-and-output ()
+  "A failed result retains both the signal and output produced before it."
+  (let* ((result (benedict-eval--run
+                  "(progn (princ \"got this far\") (error \"then stopped\"))"))
+         (content (benedict-tool-result-value-content result)))
+    (should (benedict-tool-result-value-error-p result))
     (should (string-match-p "then stopped" content))
     (should (string-match-p "got this far" content))))
 
 ;;;; Output is part of the result
 
-(ert-deftest benedict-eval-captures-standard-output ()
-  (let ((content (benedict-eval-test--content "(progn (princ \"hi\") 'done)")))
-    (should (string-match-p "\\_<done\\_>" content))
-    (should (string-match-p "Output:\nhi" content))))
-
-(ert-deftest benedict-eval-captures-messages ()
-  (let ((content (benedict-eval-test--content
-                  "(progn (message \"logged %d\" 7) nil)")))
-    (should (string-match-p "Messages:\nlogged 7" content))))
-
-(ert-deftest benedict-eval-omits-empty-sections ()
-  "A form that printed nothing must not come back with empty headings."
-  (let ((content (benedict-eval-test--content "(+ 1 2)")))
-    (should (equal content "3"))
-    (should-not (string-match-p "Output:" content))
-    (should-not (string-match-p "Messages:" content))))
-
-(ert-deftest benedict-eval-captures-only-its-own-messages ()
-  "The capture window is the evaluation, not everything since Emacs started."
+(ert-deftest benedict-eval-captures-output-and-only-its-own-messages ()
+  "Capture output and messages from this evaluation, not earlier messages."
   (message "before the evaluation")
-  (let ((content (benedict-eval-test--content "(progn (message \"during\") nil)")))
-    (should (string-match-p "during" content))
+  (let ((content (benedict-eval-test--content
+                  "(progn (princ \"hi\") (message \"logged %d\" 7) 'done)")))
+    (should (string-match-p "\\_<done\\_>" content))
+    (should (string-match-p "Output:\nhi" content))
+    (should (string-match-p "Messages:\nlogged 7" content))
     (should-not (string-match-p "before the evaluation" content))))
 
 ;;;; Truncation announces itself
@@ -163,25 +135,19 @@
     (should (equal (gethash "type" (gethash "form" (gethash "properties" json)))
                    "string"))))
 
-(ert-deftest benedict-eval-handler-reads-its-argument ()
-  "The handler is reached the way the reducer reaches it, through an invocation."
-  (let* ((tool (benedict-tool-get 'eval-elisp))
-         (invocation (benedict-invocation-create
-                      :id "call_1" :name 'eval-elisp :arguments '(:form "(* 6 7)")))
-         (result nil))
-    (funcall (benedict-tool-handler tool) invocation
-             (lambda (value) (setq result value)))
-    (should (equal (benedict-tool-result-value-content result) "42"))))
-
-(ert-deftest benedict-eval-a-missing-argument-is-a-failed-result ()
-  "A model that omits `form' gets told so, rather than breaking the run."
-  (let* ((tool (benedict-tool-get 'eval-elisp))
-         (invocation (benedict-invocation-create
-                      :id "call_1" :name 'eval-elisp :arguments nil))
-         (result nil))
-    (funcall (benedict-tool-handler tool) invocation
-             (lambda (value) (setq result value)))
-    (should (benedict-tool-result-value-error-p result))))
+(ert-deftest benedict-eval-handler-validates-its-argument ()
+  "An invocation evaluates its form or reports a missing form as a failure."
+  (dolist (case '((provided (:form "(* 6 7)") "42") (missing nil nil)))
+    (ert-info ((format "%s" (car case)))
+      (let* ((tool (benedict-tool-get 'eval-elisp))
+             (invocation (benedict-invocation-create
+                          :id "call_1" :name 'eval-elisp :arguments (cadr case)))
+             result)
+        (funcall (benedict-tool-handler tool) invocation
+                 (lambda (value) (setq result value)))
+        (if (caddr case)
+            (should (equal (benedict-tool-result-value-content result) (caddr case)))
+          (should (benedict-tool-result-value-error-p result)))))))
 
 (ert-deftest benedict-eval-context-binds-project-without-changing-target ()
   "Evaluation sees the captured root without mutating the target buffer."

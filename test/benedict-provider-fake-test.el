@@ -66,73 +66,65 @@ branches on."
 
 (ert-deftest benedict-provider-fake-emits-one-event-per-step ()
   "Pacing is what makes aborting mid-stream deterministic rather than a race."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((script (benedict-provider-fake-script '(((:text "hi")))))
-             (model (benedict-provider-fake-model script))
-             (events nil))
-        (benedict-provider-fake--stream model nil (lambda (e) (push e events)))
-        (should (null events))
-        (benedict-test-step)
-        (should (equal (length events) 1))
-        (benedict-test-step)
-        (should (equal (length events) 2))
-        (benedict-test-drain)
-        (should (equal (length events) 5))))))
+  (benedict-test-with-run
+    (let* ((script (benedict-provider-fake-script '(((:text "hi")))))
+           (model (benedict-provider-fake-model script))
+           (events nil))
+      (benedict-provider-fake--stream model nil (lambda (e) (push e events)))
+      (should (null events))
+      (benedict-test-step)
+      (should (equal (length events) 1))
+      (benedict-test-step)
+      (should (equal (length events) 2))
+      (benedict-test-drain)
+      (should (equal (length events) 5)))))
 
 (ert-deftest benedict-provider-fake-cancel-stops-emission ()
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((script (benedict-provider-fake-script '(((:text "hi")))))
-             (model (benedict-provider-fake-model script))
-             (events nil)
-             (cancel (benedict-provider-fake--stream
-                      model nil (lambda (e) (push e events)))))
-        (benedict-test-step)
-        (funcall cancel)
-        (benedict-test-drain)
-        (should (equal (length events) 1))))))
+  (benedict-test-with-run
+    (let* ((script (benedict-provider-fake-script '(((:text "hi")))))
+           (model (benedict-provider-fake-model script))
+           (events nil)
+           (cancel (benedict-provider-fake--stream
+                    model nil (lambda (e) (push e events)))))
+      (benedict-test-step)
+      (funcall cancel)
+      (benedict-test-drain)
+      (should (equal (length events) 1)))))
 
 ;;;; Turns, exhaustion, and recording
 
 (ert-deftest benedict-provider-fake-consumes-one-turn-per-request ()
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((script (benedict-provider-fake-script '(((:text "one")) ((:text "two")))))
-             (model (benedict-provider-fake-model script))
-             (texts nil)
-             (collect (lambda (event)
-                        (when (eq (plist-get event :type) :block-delta)
-                          (push (plist-get event :delta) texts)))))
-        (benedict-provider-fake--stream model '(:n 1) collect)
-        (benedict-test-drain)
-        (benedict-provider-fake--stream model '(:n 2) collect)
-        (benedict-test-drain)
-        (should (equal (reverse texts) '("one" "two")))
-        (should (equal (benedict-provider-fake-requests script)
-                       '((:n 1) (:n 2))))
-        (should (equal (benedict-provider-fake-last-request script) '(:n 2)))))))
+  (benedict-test-with-run
+    (let* ((script (benedict-provider-fake-script '(((:text "one")) ((:text "two")))))
+           (model (benedict-provider-fake-model script))
+           (texts nil)
+           (collect (lambda (event)
+                      (when (eq (plist-get event :type) :block-delta)
+                        (push (plist-get event :delta) texts)))))
+      (benedict-provider-fake--stream model '(:n 1) collect)
+      (benedict-test-drain)
+      (benedict-provider-fake--stream model '(:n 2) collect)
+      (benedict-test-drain)
+      (should (equal (reverse texts) '("one" "two")))
+      (should (equal (benedict-provider-fake-requests script)
+                     '((:n 1) (:n 2))))
+      (should (equal (benedict-provider-fake-last-request script) '(:n 2))))))
 
-(ert-deftest benedict-provider-fake-exhaustion-is-loud-by-default ()
-  "An unscripted request is a bug in the test, so it fails rather than passes."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((script (benedict-provider-fake-script nil))
-             (model (benedict-provider-fake-model script))
-             (events nil))
-        (benedict-provider-fake--stream model nil (lambda (e) (push e events)))
-        (benedict-test-drain)
-        (should (eq (plist-get (car events) :type) :error))))))
-
-(ert-deftest benedict-provider-fake-exhaustion-can-stop-quietly ()
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let* ((script (benedict-provider-fake-script nil :exhausted-action 'stop))
-             (model (benedict-provider-fake-model script))
-             (events nil))
-        (benedict-provider-fake--stream model nil (lambda (e) (push e events)))
-        (benedict-test-drain)
-        (should (equal (car events) '(:type :done :reason stop)))))))
+(ert-deftest benedict-provider-fake-exhaustion-policy ()
+  "An unscripted request fails by default or stops when explicitly configured."
+  (dolist (action '(default stop))
+    (ert-info ((format "exhausted action: %s" action))
+      (benedict-test-with-run
+        (let* ((script (if (eq action 'default)
+                           (benedict-provider-fake-script nil)
+                         (benedict-provider-fake-script nil :exhausted-action 'stop)))
+               (model (benedict-provider-fake-model script))
+               (events nil))
+          (benedict-provider-fake--stream model nil (lambda (e) (push e events)))
+          (benedict-test-drain)
+          (if (eq action 'default)
+              (should (eq (plist-get (car events) :type) :error))
+            (should (equal (car events) '(:type :done :reason stop)))))))))
 
 ;;;; Impersonation
 

@@ -53,21 +53,20 @@
   (should (= 7 (benedict-entry-id-counter (benedict-entry-mint-id "s1" 7))))
   (should (equal "s1" (benedict-entry-id-session (benedict-entry-mint-id "s1" 7)))))
 
-(ert-deftest benedict-message-entry-id-splits-at-the-final-separator ()
-  "A session id that itself contains \"-e\" still parses."
-  (should (= 12 (benedict-entry-id-counter "weird-e5-e0012")))
-  (should (equal "weird-e5" (benedict-entry-id-session "weird-e5-e0012"))))
-
 (ert-deftest benedict-message-namespaced-id-parsing ()
   "Stored and unstored IDs parse without confusing their namespaces."
   (dolist (row '(("weird-e5-e0012@root" "weird-e5" 12 "root")
                  ("weird-e5-e0023@page-e7" "weird-e5" 23 "page-e7")
                  ("weird-e5-e0012" "weird-e5" 12 nil)))
-    (should (equal (benedict-entry-id-session (nth 0 row)) (nth 1 row)))
-    (should (equal (benedict-entry-id-counter (nth 0 row)) (nth 2 row)))
-    (should (equal (benedict-entry-id-namespace (nth 0 row)) (nth 3 row))))
+    (ert-info ((format "entry id %S" (car row)))
+      (should (equal (benedict-entry-id-session (nth 0 row)) (nth 1 row)))
+      (should (equal (benedict-entry-id-counter (nth 0 row)) (nth 2 row)))
+      (should (equal (benedict-entry-id-namespace (nth 0 row)) (nth 3 row)))))
   (should-not (benedict-entry-id-counter "s-e1@"))
-  (should-not (benedict-entry-id-namespace "s-e1@")))
+  (should-not (benedict-entry-id-namespace "s-e1@"))
+  (dolist (id '("abc" nil))
+    (ert-info ((format "foreign id %S" id))
+      (should-not (benedict-entry-id-counter id)))))
 
 (ert-deftest benedict-message-namespace-allocation-is-independent ()
   "A fresh namespace starts at one without reusing an existing namespace."
@@ -109,21 +108,15 @@
     (should (equal (benedict-transcript-namespace tr) "page"))
     (should (= (benedict-transcript-counter tr) 43))))
 
-(ert-deftest benedict-message-foreign-entry-id-has-no-counter ()
-  "Hand-written and imported ids are usable but do not advance a counter."
-  (should-not (benedict-entry-id-counter "abc"))
-  (should-not (benedict-entry-id-counter nil)))
-
-(ert-deftest benedict-message-generated-session-id-has-128-bit-suffix ()
-  "Generated IDs have a UTC timestamp and a 128-bit hexadecimal suffix."
-  (should (string-match-p
-           "\\`[0-9]\\{8\\}T[0-9]\\{6\\}-[0-9a-f]\\{32\\}\\'"
-           (benedict-generate-session-id))))
-
-(ert-deftest benedict-message-generated-session-ids-differ ()
-  (should-not (equal (benedict-generate-session-id)
-                     ;; Same second, different sub-second clock.
-                     (progn (sleep-for 0.01) (benedict-generate-session-id)))))
+(ert-deftest benedict-message-generated-session-ids ()
+  "Generated IDs have the documented shape and differ between calls."
+  (let* ((first (benedict-generate-session-id))
+         (second (progn (sleep-for 0.01) (benedict-generate-session-id))))
+    (dolist (id (list first second))
+      (ert-info ((format "generated id %s" id))
+        (should (string-match-p
+                 "\\`[0-9]\\{8\\}T[0-9]\\{6\\}-[0-9a-f]\\{32\\}\\'" id))))
+    (should-not (equal first second))))
 
 ;;;; Entries
 
@@ -151,33 +144,25 @@
   (should (benedict-entry-note-p (benedict-entry-create :role 'note)))
   (should-not (benedict-entry-note-p (benedict-entry-create :role 'user))))
 
-(ert-deftest benedict-message-entry-with-does-not-alias-the-original ()
-  "Carried-over content is copied, so mutating the copy cannot reach back."
-  (let* ((original (benedict-entry-create :role 'user :content "x"
-                                          :meta '(:model "m")))
-         (copy (benedict-entry-with original :role 'note)))
-    (setf (car (benedict-entry-content copy)) '(:type text :text "MUTATED"))
-    (setf (benedict-entry-meta copy) (plist-put (benedict-entry-meta copy) :model "n"))
-    (should (equal (benedict-entry-text original) "x"))
-    (should (equal (benedict-entry-meta-get original :model) "m"))
-    (should (equal (benedict-entry-text copy) "MUTATED"))))
-
-(ert-deftest benedict-message-entry-with-carries-unsupplied-slots ()
+(ert-deftest benedict-message-entry-with-preserves-and-copies-slots ()
+  "Unspecified slots are copied, while explicit values including nil override."
   (let* ((original (benedict-entry-create :role 'user :content "x" :id "i" :parent "p"
                                           :timestamp 1.5 :meta '(:model "m")))
-         (copy (benedict-entry-with original :content "y")))
+         (copy (benedict-entry-with original :content "y"))
+         (carried (benedict-entry-with original :role 'note)))
     (should (equal (benedict-entry-id copy) "i"))
     (should (equal (benedict-entry-parent copy) "p"))
     (should (eq (benedict-entry-role copy) 'user))
     (should (equal (benedict-entry-timestamp copy) 1.5))
     (should (equal (benedict-entry-meta copy) '(:model "m")))
-    (should (equal (benedict-entry-text copy) "y"))))
-
-(ert-deftest benedict-message-entry-with-distinguishes-nil-from-absent ()
-  "Passing nil explicitly clears a slot; omitting the key carries it over."
-  (let ((original (benedict-entry-create :role 'user :content "x" :parent "p")))
+    (should (equal (benedict-entry-text copy) "y"))
     (should (equal (benedict-entry-parent (benedict-entry-with original)) "p"))
-    (should-not (benedict-entry-parent (benedict-entry-with original :parent nil)))))
+    (should-not (benedict-entry-parent (benedict-entry-with original :parent nil)))
+    (setf (car (benedict-entry-content carried)) '(:type text :text "MUTATED"))
+    (setf (benedict-entry-meta carried) (plist-put (benedict-entry-meta carried) :model "n"))
+    (should (equal (benedict-entry-text original) "x"))
+    (should (equal (benedict-entry-meta-get original :model) "m"))
+    (should (equal (benedict-entry-text carried) "MUTATED"))))
 
 ;;;; Entry metadata
 
@@ -198,11 +183,8 @@
     (let ((derived (benedict-entry-with-meta entry :model "n" :api 'openai-responses)))
       (should (equal (benedict-entry-meta-get entry :model) "m"))
       (should (equal (benedict-entry-meta-get derived :model) "n"))
-      (should (eq (benedict-entry-meta-get derived :api) 'openai-responses)))))
-
-(ert-deftest benedict-message-with-meta-rejects-odd-arguments ()
-  (should-error (benedict-entry-with-meta (benedict-entry-create :role 'user) :model)
-                :type 'benedict-entry-error))
+      (should (eq (benedict-entry-meta-get derived :api) 'openai-responses)))
+    (should-error (benedict-entry-with-meta entry :model) :type 'benedict-entry-error)))
 
 (ert-deftest benedict-message-entry-origin ()
   (let ((entry (benedict-entry-create
@@ -352,26 +334,18 @@
                    tr (benedict-entry-create :role 'user :content "b"))
                   :type 'benedict-entry-error)))
 
-(ert-deftest benedict-message-fork-rejects-unknown-ids ()
+(ert-deftest benedict-message-transcript-unknown-ids ()
+  (dolist (operation '(benedict-transcript-fork benedict-transcript-siblings
+                       benedict-transcript-path))
+    (ert-info ((format "operation %s" operation))
+      (let ((tr (benedict-transcript-create :session-id "s1")))
+        (when (eq operation 'benedict-transcript-path)
+          (benedict-transcript-append tr (benedict-entry-create :role 'user :content "a")))
+        (should-error (funcall operation tr "nope")
+                      :type 'benedict-transcript-unknown-entry))))
   (let ((tr (benedict-transcript-create :session-id "s1")))
-    (should-error (benedict-transcript-fork tr "nope")
-                  :type 'benedict-transcript-unknown-entry)
-    ;; nil is always legal: it means "the next append starts a root".
+    (should-not (benedict-transcript-path tr))
     (should-not (benedict-transcript-fork tr nil))))
-
-(ert-deftest benedict-message-siblings-rejects-unknown-ids ()
-  (let ((tr (benedict-transcript-create :session-id "s1")))
-    (should-error (benedict-transcript-siblings tr "nope")
-                  :type 'benedict-transcript-unknown-entry)))
-
-(ert-deftest benedict-message-path-on-an-empty-transcript-is-nil ()
-  (should-not (benedict-transcript-path (benedict-transcript-create :session-id "s1"))))
-
-(ert-deftest benedict-message-path-rejects-unknown-ids ()
-  (let ((tr (benedict-transcript-create :session-id "s1")))
-    (benedict-transcript-append tr (benedict-entry-create :role 'user :content "a"))
-    (should-error (benedict-transcript-path tr "nope")
-                  :type 'benedict-transcript-unknown-entry)))
 
 (ert-deftest benedict-message-path-detects-a-cycle ()
   "A corrupted or hand-edited log must error rather than hang a renderer."

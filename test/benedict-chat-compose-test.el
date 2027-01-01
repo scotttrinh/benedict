@@ -10,27 +10,28 @@
 (require 'cl-lib)
 (require 'test-helper)
 
-(defun benedict-chat-compose-test--cleanup ()
-  "Kill every chat, compose, and queue buffer."
+(defun benedict-chat-compose-test--cleanup (existing)
+  "Kill compose and queue buffers created since the buffer list EXISTING."
   (dolist (buffer (buffer-list))
-    (when (string-match-p "\\`\\*benedict" (buffer-name buffer))
+    (when (and (not (memq buffer existing))
+               (string-match-p "\\`\\*benedict-\\(?:compose\\|queue\\):"
+                               (buffer-name buffer)))
       (kill-buffer buffer))))
 
 (defmacro benedict-chat-compose-test--with-chat (session-form &rest body)
   "Run BODY with BUFFER, the chat for SESSION from SESSION-FORM, selected."
   (declare (indent 1) (debug t))
-  `(benedict-test-with-clean-registries
-     (benedict-test-with-manual-defer
+  (let ((existing (make-symbol "existing-buffers")))
+    `(benedict-test-with-run
        (save-window-excursion
-         (let* ((session ,session-form)
-                (buffer (benedict-chat-for-session session)))
-           (ignore buffer)
-           (unwind-protect
-               (save-current-buffer
-                 (delete-other-windows)
-                 (switch-to-buffer buffer)
-                 ,@body)
-             (benedict-chat-compose-test--cleanup)))))))
+         (let ((,existing (buffer-list)))
+           (benedict-test-with-chat (session buffer ,session-form)
+             (unwind-protect
+                 (save-current-buffer
+                   (delete-other-windows)
+                   (switch-to-buffer buffer)
+                   ,@body)
+               (benedict-chat-compose-test--cleanup ,existing))))))))
 
 (defun benedict-chat-compose-test--session ()
   "Return a session that answers every turn."
@@ -104,8 +105,32 @@
 
 ;;;; Compose
 
-(ert-deftest benedict-chat-compose-opens-and-reuses-buffer ()
-  "C-c C-s opens a compose buffer and reopening keeps the draft."
+(ert-deftest benedict-chat-compose-fixture-preserves-existing-buffers ()
+  "Fixture cleanup preserves existing drafts while killing its own editors."
+  (let ((existing (mapcar #'generate-new-buffer
+                          '("*benedict: unrelated*" "*benedict-compose: unrelated*"
+                            "*benedict-queue: unrelated*")))
+        compose queue)
+    (unwind-protect
+        (progn
+          (dolist (buffer existing) (with-current-buffer buffer (insert "draft text")))
+          (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
+            (benedict-chat-compose-test--press "C-c C-s")
+            (setq compose (current-buffer))
+            (switch-to-buffer buffer)
+            (benedict-session-steer session "queued")
+            (benedict-chat-compose-test--press "C-c C-q")
+            (setq queue (current-buffer)))
+          (dolist (buffer existing)
+            (should (buffer-live-p buffer))
+            (with-current-buffer buffer (should (equal "draft text" (buffer-string)))))
+          (should-not (buffer-live-p compose))
+          (should-not (buffer-live-p queue)))
+      (dolist (buffer existing)
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest benedict-chat-compose-opens-reuses-and-cancels ()
+  "C-c C-s reuses a draft and C-c C-k discards it without sending."
   (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
     (should (eq 'benedict-chat-compose (key-binding (kbd "C-c C-s"))))
     (benedict-chat-compose-test--press "C-c C-s")
@@ -123,69 +148,42 @@
       (switch-to-buffer buffer)
       (benedict-chat-compose-test--press "C-c C-s")
       (benedict-chat-compose-test--should-be-in compose)
-      (should (equal "draft" (buffer-string))))))
-
-(ert-deftest benedict-chat-compose-commit-submits-when-idle ()
-  "C-c C-c submits the trimmed draft, closes, and returns to the chat."
-  (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
-    (benedict-chat-compose-test--press "C-c C-s")
-    (let ((compose (current-buffer)))
-      (insert "  hello\n\nworld \n")
-      (benedict-chat-compose-test--press "C-c C-c")
-      (should-not (buffer-live-p compose))
-      (benedict-chat-compose-test--should-be-in buffer)
-      (should (equal '("hello\n\nworld") (benedict-chat-compose-test--sent session)))
-      (should (string-search "hello" (buffer-string))))))
-
-(ert-deftest benedict-chat-compose-commit-steers-when-busy ()
-  "A draft committed during a run is queued as steering."
-  (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
-    (benedict-chat-send "go")
-    (benedict-chat-compose-test--press "C-c C-s")
-    (insert "turn left")
-    (benedict-chat-compose-test--press "C-c C-c")
-    (should (equal '((steer "turn left")) (benedict-chat-compose-test--queue session)))
-    (should (string-search "⇥ 1" (benedict-test-header)))))
-
-(ert-deftest benedict-chat-compose-toggle-queues-follow-up ()
-  "C-c C-t switches the draft between steer and follow-up."
-  (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
-    (benedict-chat-send "go")
-    (benedict-chat-compose-test--press "C-c C-s")
-    (let ((steer (substring-no-properties (benedict-test-header))))
-      (benedict-chat-compose-test--press "C-c C-t")
-      (let ((follow-up (benedict-test-header)))
-        (should-not (equal steer follow-up))
-        (should (string-search "follow-up" follow-up)))
-      (benedict-chat-compose-test--press "C-c C-t")
-      (should (equal steer (benedict-test-header))))
-    (benedict-chat-compose-test--press "C-c C-t")
-    (insert "later")
-    (benedict-chat-compose-test--press "C-c C-c")
-    (should (equal '((follow-up "later")) (benedict-chat-compose-test--queue session)))
-    (benedict-chat-compose-test--should-be-in buffer)))
-
-(ert-deftest benedict-chat-compose-follow-up-submits-when-idle ()
-  "A follow-up draft starts a run when the session is idle."
-  (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
-    (benedict-chat-compose-test--press "C-c C-s")
-    (benedict-chat-compose-test--press "C-c C-t")
-    (insert "now")
-    (benedict-chat-compose-test--press "C-c C-c")
-    (should (equal '("now") (benedict-chat-compose-test--sent session)))
-    (should-not (benedict-session-queued-p session))))
-
-(ert-deftest benedict-chat-compose-cancel-discards ()
-  "C-c C-k discards the draft without sending."
-  (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
-    (benedict-chat-compose-test--press "C-c C-s")
-    (let ((compose (current-buffer)))
-      (insert "never mind")
+      (should (equal "draft" (buffer-string)))
       (benedict-chat-compose-test--press "C-c C-k")
       (should-not (buffer-live-p compose))
       (benedict-chat-compose-test--should-be-in buffer)
       (should-not (benedict-chat-compose-test--sent session))
       (should (eq 'idle (benedict-session-state session))))))
+
+(ert-deftest benedict-chat-compose-commit-by-state-and-kind ()
+  "Committing submits an idle draft or queues its selected kind while busy."
+  (dolist (case '((idle-steer nil nil "  hello\n\nworld \n" ("hello\n\nworld") nil)
+                  (idle-follow-up nil t "now" ("now") nil)
+                  (busy-steer t nil "turn left" ("go") ((steer "turn left")))
+                  (busy-follow-up t t "later" ("go") ((follow-up "later")))))
+    (ert-info ((format "compose case: %s" (car case)))
+      (pcase-let ((`(,_ ,busy ,follow-up ,draft ,sent ,queued) case))
+        (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
+          (when busy (benedict-chat-send "go"))
+          (benedict-chat-compose-test--press "C-c C-s")
+          (let ((compose (current-buffer)))
+            (when follow-up
+              (let ((steer (substring-no-properties (benedict-test-header))))
+                (benedict-chat-compose-test--press "C-c C-t")
+                (should-not (equal steer (benedict-test-header)))
+                (should (string-search "follow-up" (benedict-test-header)))
+                (benedict-chat-compose-test--press "C-c C-t")
+                (should (equal steer (benedict-test-header))))
+              (benedict-chat-compose-test--press "C-c C-t"))
+            (insert draft)
+            (benedict-chat-compose-test--press "C-c C-c")
+            (should-not (buffer-live-p compose)))
+          (benedict-chat-compose-test--should-be-in buffer)
+          (should (equal sent (benedict-chat-compose-test--sent session)))
+          (should (equal queued (benedict-chat-compose-test--queue session)))
+          (if busy
+              (should (string-search "⇥ 1" (benedict-test-header)))
+            (should (string-search (car sent) (buffer-string)))))))))
 
 (ert-deftest benedict-chat-compose-survives-killed-chat ()
   "Committing still sends when the chat buffer is gone."
@@ -244,17 +242,13 @@
 
 ;;;; Queue editor
 
-(ert-deftest benedict-chat-queue-refuses-empty-queue ()
-  "There is nothing to edit without queued messages."
+(ert-deftest benedict-chat-queue-shows-delimited-items ()
+  "An empty queue is refused; queued items have read-only delimiters."
   (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
     (should (eq 'benedict-chat-edit-queue (key-binding (kbd "C-c C-q"))))
     (should (equal "No queued messages"
                    (benedict-chat-compose-test--user-error "C-c C-q")))
-    (should-not (get-buffer "*benedict-queue: s1*"))))
-
-(ert-deftest benedict-chat-queue-shows-delimited-items ()
-  "Each item has a read-only delimiter above an editable body."
-  (benedict-chat-compose-test--with-chat (benedict-chat-compose-test--session)
+    (should-not (get-buffer "*benedict-queue: s1*"))
     (benedict-chat-compose-test--fill session)
     (benedict-chat-compose-test--press "C-c C-q")
     (let ((queue (current-buffer)))

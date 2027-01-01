@@ -76,64 +76,41 @@
 
         ;; Seen by the next turn: the second request carries it.  The
         ;; transcript holding it is not the same claim.
-        (let ((requests (benedict-eval-session-test--requests session)))
+        (let* ((requests (benedict-eval-session-test--requests session))
+               (tools (plist-get (car requests) :tools)))
           (should (equal (length requests) 2))
+          (should (equal (mapcar #'benedict-tool-id tools) '(eval-elisp)))
+          (should (json-serialize (benedict-tool-schema (car tools))))
           (should (null (benedict-eval-session-test--sent-results (nth 0 requests))))
           (should (equal (benedict-eval-session-test--sent-results (nth 1 requests))
                          '("3"))))))))
 
-(ert-deftest benedict-eval-session-advertises-the-tool ()
-  "The model is told the tool exists, with the schema the DSL compiled."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session '(((:text "nothing to do")))
-                                            :tools '(eval-elisp))))
-        (benedict-session-submit session "hello")
-        (benedict-test-drain)
-        (let* ((request (car (benedict-eval-session-test--requests session)))
-               (tools (plist-get request :tools)))
-          (should (equal (mapcar #'benedict-tool-id tools) '(eval-elisp)))
-          (should (json-serialize (benedict-tool-schema (car tools)))))))))
-
 ;;;; Failure is history, not the end of the run
 
-(ert-deftest benedict-eval-session-a-failed-form-does-not-end-the-run ()
-  "A form that signals comes back as a result the model gets to react to."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session
-                      '(((:tool-call eval-elisp (:form "(car 5)")))
-                        ((:text "Right, that is not a list.")))
-                      :tools '(eval-elisp))))
-        (benedict-session-submit session "call car on 5")
-        (benedict-test-drain)
-
-        (should (eq (benedict-session-state session) 'idle))
-        (should (equal (benedict-test-entry-roles session)
-                       '(user assistant tool-result assistant)))
-        (let ((block (car (benedict-entry-content
-                           (nth 1 (benedict-session-path session))))))
-          (should (equal (plist-get block :type) 'tool-call)))
-        (should (string-match-p
-                 "Error:" (car (benedict-eval-session-test--result-contents session))))
-        (should (plist-get (car (benedict-entry-content
-                                 (nth 2 (benedict-session-path session))))
-                           :error-p))))))
-
-(ert-deftest benedict-eval-session-a-refused-form-does-not-end-the-run ()
-  "Two forms in one call are refused the same way -- an answer, not a break."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (let ((session (benedict-test-session
-                      '(((:tool-call eval-elisp (:form "(setq x 1) (setq y 2)")))
-                        ((:text "I will wrap them in progn.")))
-                      :tools '(eval-elisp))))
-        (benedict-session-submit session "set two variables")
-        (benedict-test-drain)
-        (should (eq (benedict-session-state session) 'idle))
-        (should (string-match-p
-                 "progn"
-                 (car (benedict-eval-session-test--result-contents session))))))))
+(ert-deftest benedict-eval-session-failures-do-not-end-the-run ()
+  "Signalled and refused forms become results the model can react to."
+  (dolist (case '((signal "(car 5)" "Error:")
+                  (refused "(setq x 1) (setq y 2)" "progn")))
+    (ert-info ((format "%s" (car case)))
+      (benedict-test-with-run
+        (let ((session (benedict-test-session
+                        `(((:tool-call eval-elisp (:form ,(cadr case))))
+                          ((:text "I can react to the failure.")))
+                        :tools '(eval-elisp))))
+          (benedict-session-submit session "evaluate")
+          (benedict-test-drain)
+          (should (eq (benedict-session-state session) 'idle))
+          (should (equal (benedict-test-entry-roles session)
+                         '(user assistant tool-result assistant)))
+          (let ((block (car (benedict-entry-content
+                             (nth 1 (benedict-session-path session))))))
+            (should (equal (plist-get block :type) 'tool-call)))
+          (should (string-match-p
+                   (caddr case)
+                   (car (benedict-eval-session-test--result-contents session))))
+          (should (plist-get (car (benedict-entry-content
+                                   (nth 2 (benedict-session-path session))))
+                             :error-p)))))))
 
 ;;;; The thesis
 

@@ -108,89 +108,86 @@
   "An aborted association cannot make a retry silently succeed."
   (dolist (exit '(error quit throw))
     (dolist (depth '(-100 100))
-      (benedict-test-with-clean-registries
-        (benedict-test-with-manual-defer
-          (benedict-test-with-store-dir directory
-            (let* ((root (file-name-as-directory (make-temp-file "benedict-bind-fail-" t)))
-                   (session (benedict-store-new-session :directory directory))
-                   (id (benedict-session-id session))
-                   (failure (lambda (_session _entry)
-                              (pcase exit
-                                ('error (error "injected hook failure"))
-                                ('quit (signal 'quit nil))
-                                ('throw (throw 'association-test-exit 'throw))))))
-              (unwind-protect
-                  (progn
-                    (benedict-project-bind session root)
-                    (benedict-session-add-hook session 'benedict-entry-end-functions failure depth)
-                    (should (eq exit
-                                (catch 'association-test-exit
-                                  (condition-case nil
-                                      (progn (benedict-project-bind session nil) 'success)
-                                    (quit 'quit)
-                                    (error 'error)))))
-                    (should (equal root (benedict-session-get session :benedict-project-root)))
-                    (benedict-session-remove-hook session 'benedict-entry-end-functions failure)
-                    (let ((loaded (benedict-store-load id :directory directory)))
-                      (should (equal (if (< depth 0) root nil)
-                                     (benedict-project-history-root
-                                      (benedict-transcript-path loaded)))))
-                    (should-error (benedict-project-bind session nil)
-                                  :type 'benedict-project-error)
-                    (should (equal root (benedict-session-get session :benedict-project-root)))
-                    (condition-case nil (benedict-store-close-session session)
-                      (benedict-store-error nil))
-                    (let* ((tip (car (benedict-store-snapshot-tips
-                                      (benedict-store-snapshot id :directory directory))))
-                           (resumed (benedict-store-resume-session id :directory directory :tip tip)))
-                      (should-not (eq resumed session))
-                      (benedict-project-bind resumed nil)
-                      (should-not (benedict-project-history-root (benedict-session-path resumed)))
-                      (benedict-store-close-session resumed)
-                      (should-not (benedict-project-history-root
-                                   (benedict-transcript-path
-                                    (benedict-store-load id :directory directory))))))
-                (delete-directory root t)))))))))
+      (benedict-test-with-run
+        (benedict-test-with-store-dir directory
+          (let* ((root (file-name-as-directory (make-temp-file "benedict-bind-fail-" t)))
+                 (session (benedict-store-new-session :directory directory))
+                 (id (benedict-session-id session))
+                 (failure (lambda (_session _entry)
+                            (pcase exit
+                              ('error (error "injected hook failure"))
+                              ('quit (signal 'quit nil))
+                              ('throw (throw 'association-test-exit 'throw))))))
+            (unwind-protect
+                (progn
+                  (benedict-project-bind session root)
+                  (benedict-session-add-hook session 'benedict-entry-end-functions failure depth)
+                  (should (eq exit
+                              (catch 'association-test-exit
+                                (condition-case nil
+                                    (progn (benedict-project-bind session nil) 'success)
+                                  (quit 'quit)
+                                  (error 'error)))))
+                  (should (equal root (benedict-session-get session :benedict-project-root)))
+                  (benedict-session-remove-hook session 'benedict-entry-end-functions failure)
+                  (let ((loaded (benedict-store-load id :directory directory)))
+                    (should (equal (if (< depth 0) root nil)
+                                   (benedict-project-history-root
+                                    (benedict-transcript-path loaded)))))
+                  (should-error (benedict-project-bind session nil)
+                                :type 'benedict-project-error)
+                  (should (equal root (benedict-session-get session :benedict-project-root)))
+                  (condition-case nil (benedict-store-close-session session)
+                    (benedict-store-error nil))
+                  (let* ((tip (car (benedict-store-snapshot-tips
+                                    (benedict-store-snapshot id :directory directory))))
+                         (resumed (benedict-store-resume-session id :directory directory :tip tip)))
+                    (should-not (eq resumed session))
+                    (benedict-project-bind resumed nil)
+                    (should-not (benedict-project-history-root (benedict-session-path resumed)))
+                    (benedict-store-close-session resumed)
+                    (should-not (benedict-project-history-root
+                                 (benedict-transcript-path
+                                  (benedict-store-load id :directory directory))))))
+              (delete-directory root t))))))))
 
 (ert-deftest benedict-project-bind-rejects-silent-publication-failure ()
   "A skipped store append cannot silently publish an association."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-test-with-store-dir directory
-        (let* ((root (file-name-as-directory (make-temp-file "benedict-bind-silent-" t)))
-               (session (benedict-store-new-session :directory directory))
-               (store (benedict-store-for-session session))
-               (id (benedict-session-id session)))
-          (unwind-protect
-              (progn
-                (benedict-project-bind session root)
-                (cl-letf (((symbol-function 'benedict-store-append)
-                           (lambda (_writer entry) entry)))
-                  (should-error (benedict-project-bind session nil)
-                                :type 'benedict-store-error))
-                (should (eq 'failed (benedict-store-state store)))
-                (should (equal root (benedict-session-get session :benedict-project-root)))
-                (should (equal root
-                               (benedict-project-history-root
-                                (benedict-transcript-path
-                                 (benedict-store-load id :directory directory)))))
+  (benedict-test-with-run
+    (benedict-test-with-store-dir directory
+      (let* ((root (file-name-as-directory (make-temp-file "benedict-bind-silent-" t)))
+             (session (benedict-store-new-session :directory directory))
+             (store (benedict-store-for-session session))
+             (id (benedict-session-id session)))
+        (unwind-protect
+            (progn
+              (benedict-project-bind session root)
+              (cl-letf (((symbol-function 'benedict-store-append)
+                         (lambda (_writer entry) entry)))
                 (should-error (benedict-project-bind session nil)
-                              :type 'benedict-project-error))
-            (delete-directory root t)))))))
+                              :type 'benedict-store-error))
+              (should (eq 'failed (benedict-store-state store)))
+              (should (equal root (benedict-session-get session :benedict-project-root)))
+              (should (equal root
+                             (benedict-project-history-root
+                              (benedict-transcript-path
+                               (benedict-store-load id :directory directory)))))
+              (should-error (benedict-project-bind session nil)
+                            :type 'benedict-project-error))
+          (delete-directory root t))))))
 
 (ert-deftest benedict-project-bind-checks-unchanged-published-head ()
   "An unpublished preexisting event cannot satisfy the unchanged check."
-  (benedict-test-with-clean-registries
-    (benedict-test-with-manual-defer
-      (benedict-test-with-store-dir directory
-        (let* ((session (benedict-store-new-session :directory directory))
-               (store (benedict-store-for-session session)))
-          (benedict-session-append
-           session (benedict-entry-create :role 'note :content "unpublished"
-                                          :meta '(:benedict-project-association nil)))
-          (should-error (benedict-project-bind session nil) :type 'benedict-store-error)
-          (should (eq 'failed (benedict-store-state store)))
-          (should-error (benedict-project-bind session nil) :type 'benedict-project-error))))))
+  (benedict-test-with-run
+    (benedict-test-with-store-dir directory
+      (let* ((session (benedict-store-new-session :directory directory))
+             (store (benedict-store-for-session session)))
+        (benedict-session-append
+         session (benedict-entry-create :role 'note :content "unpublished"
+                                        :meta '(:benedict-project-association nil)))
+        (should-error (benedict-project-bind session nil) :type 'benedict-store-error)
+        (should (eq 'failed (benedict-store-state store)))
+        (should-error (benedict-project-bind session nil) :type 'benedict-project-error)))))
 
 (ert-deftest benedict-project-bind-unstored-nonlocal-exits-require-new-session ()
   "Hook and journal failures poison a bind even without a store."

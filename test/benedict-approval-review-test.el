@@ -147,95 +147,72 @@
                         (should (string-suffix-p "\\n\"" rendered)))))))
             (delete-directory root t)))))))
 
-(ert-deftest benedict-approval-review-file-stale-never-grants ()
-  (let ((write-tool benedict-approval-review-test--write-tool))
-    (benedict-test-with-clean-registries
-      (benedict-tool-register write-tool)
-      (let* ((root (make-temp-file "benedict-review" t))
-             (path (expand-file-name "file" root))
-             (marker (concat (make-string 22000 ?x) "private-proposed-marker"))
-             (identity (secure-hash 'sha256 "old\n"))
-             (session (benedict-test-session
-                       `(((:tool-call write-file (:path ,path :content ,marker
-                                                 :expected_identity ,identity)))
-                         ((:text "done"))) :tools '(write-file)))
-             request respond review)
-        (unwind-protect
-            (benedict-test-with-manual-defer
-              (with-temp-file path (insert "old\n"))
-              (benedict-approvals-attach
-               session root nil
-               (lambda (shown answer)
-                 (setq request shown respond answer
-                       review (benedict-approvals-inspect session shown))))
-              (benedict-session-submit session "go") (benedict-test-drain)
-              (should (equal (plist-get review :target) (file-truename path)))
-              (should (string-match-p marker (plist-get review :diff)))
-              (with-temp-file path (insert "changed\n"))
-              (funcall respond (benedict-approval-request-id request) 'allow-session)
-              (benedict-test-drain)
-              (should (equal (with-temp-buffer (insert-file-contents path) (buffer-string))
-                             "changed\n"))
-              (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
-                          'deny-file-changed)))
-          (delete-directory root t))))))
-
 (ert-deftest benedict-approval-review-file-invalidations-cannot-grant ()
   "Each stale review denies, and a subsequent identical operation asks again."
   (benedict-test-with-clean-registries
     (benedict-tool-register benedict-approval-review-test--write-tool)
     (dolist (case '(bytes dirty missing link missing-link))
-      (benedict-test-with-manual-defer
-        (let* ((root (make-temp-file "benedict-review-cases" t))
-               (target (expand-file-name "target" root))
-               (other (expand-file-name "other" root))
-               (link (expand-file-name "link" root))
-               (path (if (memq case '(link missing-link)) link target))
-               (expected (if (memq case '(missing missing-link)) "missing" (secure-hash 'sha256 "old\n")))
-               (args `(:path ,path :content "new\n" :expected_identity ,expected))
-               (session (benedict-test-session
-                         `(((:tool-call write-file ,args)) ((:text "done"))
-                           ((:tool-call write-file ,args)) ((:text "done")))
-                         :tools '(write-file)))
-               request respond review buffer (prompts 0))
-          (unwind-protect
-              (progn
-                (unless (memq case '(missing missing-link)) (with-temp-file target (insert "old\n")))
-                (with-temp-file other (insert "other\n"))
-                (when (memq case '(link missing-link)) (make-symbolic-link target link))
-                (benedict-approvals-attach
-                 session root nil
-                 (lambda (shown answer)
-                   (cl-incf prompts)
-                   (setq request shown respond answer
-                         review (benedict-approvals-inspect session shown))))
-                (benedict-session-submit session "first") (benedict-test-drain)
-                (should (string-match-p "new" (plist-get review :diff)))
-                (pcase case
-                  ('bytes (with-temp-file target (insert "changed\n")))
-                  ('missing (with-temp-file target (insert "appeared\n")))
-                  ('dirty (setq buffer (find-file-noselect target))
-                          (with-current-buffer buffer (goto-char (point-max)) (insert "dirty")))
-                  ((or 'link 'missing-link) (delete-file link) (make-symbolic-link other link)))
-                (funcall respond (benedict-approval-request-id request) 'allow-session)
-                (benedict-test-drain)
-                (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
-                            (if (memq case '(link missing-link)) 'deny-target-changed 'deny-file-changed)))
-                (should (equal (with-temp-buffer (insert-file-contents other) (buffer-string)) "other\n"))
-                (when buffer (with-current-buffer buffer (set-buffer-modified-p nil))
-                      (kill-buffer buffer) (setq buffer nil))
-                (if (memq case '(missing missing-link))
-                    (when (file-exists-p target) (delete-file target))
-                  (with-temp-file target (insert "old\n")))
-                (when (memq case '(link missing-link)) (delete-file link) (make-symbolic-link target link))
-                (benedict-session-submit session "second") (benedict-test-drain)
-                (should (= prompts 2))
-                (funcall respond (benedict-approval-request-id request) 'allow-once)
-                (benedict-test-drain)
-                (should (equal (with-temp-buffer (insert-file-contents target) (buffer-string)) "new\n")))
-            (when (buffer-live-p buffer)
-              (with-current-buffer buffer (set-buffer-modified-p nil)) (kill-buffer buffer))
-            (delete-directory root t)))))))
+      (ert-info ((format "invalidation: %s" case))
+        (benedict-test-with-manual-defer
+          (let* ((root (make-temp-file "benedict-review-cases" t))
+                 (target (expand-file-name "target" root))
+                 (other (expand-file-name "other" root))
+                 (link (expand-file-name "link" root))
+                 (path (if (memq case '(link missing-link)) link target))
+                 (expected (if (memq case '(missing missing-link)) "missing" (secure-hash 'sha256 "old\n")))
+                 (content (if (eq case 'bytes)
+                              (concat (make-string 22000 ?x) "private-proposed-marker")
+                            "new\n"))
+                 (args `(:path ,path :content ,content :expected_identity ,expected))
+                 (session (benedict-test-session
+                           `(((:tool-call write-file ,args)) ((:text "done"))
+                             ((:tool-call write-file ,args)) ((:text "done")))
+                           :tools '(write-file)))
+                 request respond review buffer (prompts 0))
+            (unwind-protect
+                (progn
+                  (unless (memq case '(missing missing-link)) (with-temp-file target (insert "old\n")))
+                  (with-temp-file other (insert "other\n"))
+                  (when (memq case '(link missing-link)) (make-symbolic-link target link))
+                  (benedict-approvals-attach
+                   session root nil
+                   (lambda (shown answer)
+                     (cl-incf prompts)
+                     (setq request shown respond answer
+                           review (benedict-approvals-inspect session shown))))
+                  (benedict-session-submit session "first") (benedict-test-drain)
+                  (should (string-match-p (regexp-quote (if (eq case 'bytes) content "new"))
+                                          (plist-get review :diff)))
+                  (when (eq case 'bytes)
+                    (should (equal (plist-get review :target) (file-truename path))))
+                  (pcase case
+                    ('bytes (with-temp-file target (insert "changed\n")))
+                    ('missing (with-temp-file target (insert "appeared\n")))
+                    ('dirty (setq buffer (find-file-noselect target))
+                            (with-current-buffer buffer (goto-char (point-max)) (insert "dirty")))
+                    ((or 'link 'missing-link) (delete-file link) (make-symbolic-link other link)))
+                  (funcall respond (benedict-approval-request-id request) 'allow-session)
+                  (benedict-test-drain)
+                  (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
+                              (if (memq case '(link missing-link)) 'deny-target-changed 'deny-file-changed)))
+                  (when (eq case 'bytes)
+                    (should (equal (with-temp-buffer (insert-file-contents target) (buffer-string))
+                                   "changed\n")))
+                  (should (equal (with-temp-buffer (insert-file-contents other) (buffer-string)) "other\n"))
+                  (when buffer (with-current-buffer buffer (set-buffer-modified-p nil))
+                        (kill-buffer buffer) (setq buffer nil))
+                  (if (memq case '(missing missing-link))
+                      (when (file-exists-p target) (delete-file target))
+                    (with-temp-file target (insert "old\n")))
+                  (when (memq case '(link missing-link)) (delete-file link) (make-symbolic-link target link))
+                  (benedict-session-submit session "second") (benedict-test-drain)
+                  (should (= prompts 2))
+                  (funcall respond (benedict-approval-request-id request) 'allow-once)
+                  (benedict-test-drain)
+                  (should (equal (with-temp-buffer (insert-file-contents target) (buffer-string)) content)))
+              (when (buffer-live-p buffer)
+                (with-current-buffer buffer (set-buffer-modified-p nil)) (kill-buffer buffer))
+              (delete-directory root t))))))))
 
 (ert-deftest benedict-approval-review-file-grant-requires-success ()
   "A last execution guard cannot turn a failed write into a session grant."
@@ -365,7 +342,8 @@
       :handler (lambda (_) (error "must not run")))
     (dolist (closing '(kill detach))
       (benedict-test-with-manual-defer
-        (let* ((session (benedict-test-session '(((:tool-call eval-elisp (:form "(+ 1 2)"))))
+        (let* ((session (benedict-test-session '(((:tool-call eval-elisp (:form "(+ 1 2)")))
+                                                 ((:text "done")))
                                                 :tools '(eval-elisp)))
                buffer request)
           (unwind-protect
@@ -382,7 +360,10 @@
                 (if (eq closing 'kill) (kill-buffer buffer) (benedict-chat-detach session))
                 (should-not (benedict-approvals-inspect session request))
                 (benedict-test-drain)
-                (should (eq (benedict-session-state session) 'idle)))
+                (should (eq (benedict-session-state session) 'idle))
+                (ert-info ((format "chat close: %s" closing))
+                  (should (equal (benedict-approval-review-test--last-tool-result session)
+                                 "Approval denied"))))
             (when (buffer-live-p buffer) (kill-buffer buffer))))))))
 
 (defun benedict-approval-review-test--last-tool-result (session)

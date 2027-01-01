@@ -132,6 +132,10 @@ apparent gap in the transcript, which is the more expensive confusion."
             (should finished)
             (should-not called)
             (should (eq (benedict-session-state session) 'idle))
+            (let* ((entry (seq-find #'benedict-entry-tool-result-p
+                                    (benedict-session-path session)))
+                   (result (car (benedict-entry-tool-results entry))))
+              (should (equal (plist-get result :content) "Approval denied")))
             (should (eq (plist-get (car (benedict-approvals-records session)) :decision)
                         'deny))))))))
 
