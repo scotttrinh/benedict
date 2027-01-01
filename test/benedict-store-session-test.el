@@ -9,9 +9,8 @@
 ;; run a session against the fake provider, throw the session away, reload the
 ;; log from disk, and assert the tree and the head came back identical.
 ;;
-;; The store subscribes through two ordinary hooks and the kernel never touches
-;; the filesystem, so this is also the test that the persistence boundary of
-;; SPEC-001 3.3 is real rather than asserted.
+;; The store subscribes through two ordinary hooks, keeping filesystem
+;; access out of the kernel.
 
 ;;; Code:
 

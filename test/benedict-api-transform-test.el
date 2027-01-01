@@ -2,9 +2,8 @@
 
 ;;; Commentary:
 
-;; SPEC-001 7.8.4 is a table, and a table is worth asserting row by row in both
-;; directions: what a same-origin entry keeps is as load-bearing as what a
-;; foreign one loses.  Dropping a signature that should have been replayed
+;; Test both sides of the lowering rules: what a same-origin entry keeps
+;; and what a foreign one loses.  Dropping a signature that should be replayed
 ;; degrades quality silently rather than erroring, and replaying one that should
 ;; have been dropped fails at the provider with a message that names nothing in
 ;; this repository.  Neither failure is visible without these tests.
@@ -325,7 +324,7 @@ of a request."
 
 (ert-deftest benedict-api-transform-promotes-context-flagged-notes-to-user ()
   "No wire protocol has a note role, so the mapping happens once here rather
-than in every adapter.  See SPEC-001 4.5."
+than in every adapter."
   (benedict-test-with-clean-registries
     (pcase-let* ((`(,gpt ,_) (benedict-api-transform-test--models))
                  (note (benedict-test-entry 'note "User prefers ISO dates."

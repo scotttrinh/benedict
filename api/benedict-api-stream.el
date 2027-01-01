@@ -17,7 +17,7 @@
 ;; adapter's parser.
 ;;
 ;; The composition is here rather than in each adapter because what it composes
-;; is the same for every wire protocol, and because SPEC-001 7.3's hardest
+;; is the same for every wire protocol, and because the hardest
 ;; promise is easier to keep in one place than in N:
 ;;
 ;;   A STREAM NEVER SIGNALS, AND ENDS IN EXACTLY ONE `:done' OR `:error'.
@@ -45,8 +45,6 @@
 ;; on purpose: a parser reads the wire, and calling the fields anything else
 ;; would make the adapter and the recorded fixture describe the same bytes in
 ;; two vocabularies.
-;;
-;; See SPEC-001 7.3 and D19.
 
 ;;; Code:
 
@@ -79,7 +77,7 @@ read to understand it.")
                (:copier nil))
   "Everything one call to `benedict-api-stream' has to remember.
 
-Internal.  The two flags are what enforce SPEC-001 7.3: `terminated' is
+Internal.  Two flags enforce the stream contract: `terminated' is
 set when a terminal event is ACCEPTED rather than when it is delivered,
 so that events produced later in the same process filter are dropped
 before they are ever queued."
@@ -142,8 +140,7 @@ waste for as long as the model keeps talking."
 A no-op once a terminal event has been emitted, which is what lets every
 failure path call it without first working out whether it is the first
 one to notice.  MESSAGE goes in `:message' rather than in a wider
-`:reason' vocabulary: SPEC-001 7.3 has `error' and `aborted', and no
-frontend yet exists that would branch on more."
+`:reason' vocabulary: the terminal reasons are `error' and `aborted'."
   (benedict-api-stream--emit
    state (append (list :type :error :reason 'error :message message)
                  (when error-data (list :error-data error-data)))))
@@ -222,7 +219,7 @@ nothing further, including no terminal event."
 (defun benedict-api-stream--effective-auth (auth provider)
   "Return AUTH with PROVIDER's base URL filled in when AUTH names none.
 
-SPEC-001 8.1 lets a credential carry its own `:base-url', and it wins:
+A credential may carry its own `:base-url', and it wins:
 some subscription providers hand back the endpoint to use at login.
 Resolving that here rather than in each adapter is what lets an adapter's
 `endpoint' function read `:base-url' off the auth value it is given and
@@ -256,7 +253,6 @@ The method is POST because every wire protocol Benedict speaks posts;
                  :method "POST"
                  :headers headers
                  :body body
-                 :retry 0
                  :on-event (lambda (type data)
                              (benedict-api-stream--sse state parser type data))
                  :on-end (lambda (result)
@@ -279,10 +275,8 @@ The method is POST because every wire protocol Benedict speaks posts;
     (condition-case error
         (dolist (event (funcall parser (list :event type :data data)))
           (benedict-api-stream--emit state event))
-      ;; SPEC-001 D19, and the reason this file exists.  This runs inside a
-      ;; process filter: a signal here reaches no caller, so without the
-      ;; wrapper a parser bug is invisible and the session waits in
-      ;; `provider-wait' until someone aborts it by hand.
+      ;; A signal inside a process filter reaches no caller.  Without this
+      ;; wrapper a parser bug leaves the session stuck in `provider-wait'.
       (error
        (benedict-log-error "api-stream: %s signalled: %s"
          (benedict-api-stream--state-api state) (error-message-string error))

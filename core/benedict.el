@@ -22,8 +22,6 @@
 ;; Every other Benedict module requires it for the customization group and the
 ;; root error condition, so if this file required them back, loading any module
 ;; would recurse -- `benedict' is not yet in `features' while it is loading.
-;;
-;; See SPEC-001--Core_Architecture.md for the full specification.
 
 ;;; Code:
 

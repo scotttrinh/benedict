@@ -8,14 +8,11 @@
 ;; kernel's hooks to the buffer.  This is the only file in `ui/' that knows a
 ;; session exists.
 ;;
-;; It is built entirely on SPEC-001 4.1 and 4.4 -- the published API and the
-;; documented hooks -- which is Phase 5's actual exit criterion.  If something
-;; here ever needs a private kernel accessor, that is a finding about the kernel
-;; API and the API is what grows.
+;; Use only the public session API and hooks.  If the frontend needs private
+;; kernel state, extend the public API instead.
 ;;
-;; THE BRIDGE.  The kernel emits `(SESSION ENTRY INDEX DELTA)' as a message
-;; streams, and SPEC-001 4.3 asks a frontend to re-render the referenced block
-;; rather than accumulate deltas itself.  `vui-stream' is how that is honoured:
+;; THE BRIDGE.  As a message streams, the kernel emits `(SESSION ENTRY
+;; INDEX DELTA)'.  Use `vui-stream' to update just the referenced block:
 ;;
 ;;   entry-start   the streaming entry -> append its header, open no blocks yet
 ;;   entry-update  block INDEX -> `vui-stream-append-to' (O(delta)) for text,
@@ -25,11 +22,10 @@
 ;;                 entry, releasing its markers
 ;;   head-change   a fork moved head -> rebuild the transcript wholesale
 ;;
-;; A node per BLOCK, not per entry, because block indexes interleave: SPEC-001
-;; 7.4.1 records adapters opening a `function_call' item while a `message' item
-;; is still streaming.  Keying on INDEX makes that a lookup instead of a special
-;; case, and `vui-stream-open' hands back a ref that stays valid "even as tool
-;; cards and later messages land underneath".
+;; Use a node per block because an adapter can open a `function_call' while
+;; a `message' is still streaming.  Keying on INDEX makes that a lookup
+;; instead of a special case.  The reference returned by `vui-stream-open'
+;; remains valid as tool cards and later messages land below it.
 ;;
 ;; Finalizing at entry end is load-bearing, not tidiness: a live node holds
 ;; buffer markers, and every later append pays for every marker still live.
@@ -550,8 +546,7 @@ exactly the text to append and appending it costs O(DELTA)."
                         (benedict-chat-streaming-text-vnode block)
                       (benedict-chat--block-vnode session block)))
                    table))
-         ;; Growing text: append only the new characters.  This is the case
-         ;; SPEC-001 4.3 is written for and the reason cost stays flat.
+         ;; Append only the delta so cost does not grow with the message.
          ((and (benedict-chat-block-streams-p block)
                delta (not (string-empty-p delta)))
           (vui-stream-append-to node

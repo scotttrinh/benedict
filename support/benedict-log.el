@@ -26,15 +26,13 @@
 ;; the default level that has to cost one integer comparison, not a `format'.
 ;;
 ;; Nothing here writes to a file and nothing here has a mode.  When a session
-;; needs a durable record it has `benedict-store' (SPEC-001 5.4); this is for
+;; needs a durable record it has `benedict-store'; this is for
 ;; the last few hundred things that happened, and it is deliberately cheap
 ;; enough to be always on.
 ;;
 ;; NEVER log a credential.  Callers holding one -- `benedict-http' with a
 ;; header alist, `benedict-auth' with a stored key -- log the shape and not the
 ;; value.  There is no redaction pass here to rely on.
-;;
-;; See SPEC-001 3.2.
 
 ;;; Code:
 

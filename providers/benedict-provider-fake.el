@@ -38,11 +38,9 @@
 ;;       (:tool-call eval-elisp (:form "(+ 1 2)")))
 ;;      ((:text "It is 3."))))
 ;;
-;; Steps expand into the normalized event vocabulary of SPEC-001 7.3, so a test
+;; Steps expand into the normalized event vocabulary, so a test
 ;; that needs an event this sugar cannot express writes the events directly:
 ;; a step that is already an event plist is passed through.
-;;
-;; See SPEC-001 7.7.
 
 ;;; Code:
 

@@ -11,10 +11,10 @@
 ;;; Commentary:
 
 ;; The transport, and nothing above it.  This file knows about processes,
-;; bytes, frames, statuses, and retries.  It does not know what a provider is,
+;; bytes, frames, and statuses.  It does not know what a provider is,
 ;; what an SSE payload means, or that JSON exists.
 ;;
-;; It shells out to `curl' (SPEC-001 D18).  Emacs has no usable native SSE
+;; It shells out to `curl'.  Emacs has no usable native SSE
 ;; story: `url.el' can be made to stream by attaching a filter to its internal
 ;; process, but the internals are undocumented and the attachment is delicate,
 ;; and raw `make-network-process' means owning chunked transfer-encoding,
@@ -22,10 +22,9 @@
 ;; SYSTEM dependency, which `package.el' has no vocabulary for, so a missing
 ;; binary has to fail with a message naming `curl' and
 ;; `benedict-http-curl-program' rather than with whatever `make-process'
-;; signals (SPEC-001 12.2).
+;; signals.
 ;;
-;; Four things here are load-bearing and each was a bug in the version of this
-;; file that preceded the reset:
+;; Four transport invariants:
 ;;
 ;; THE REQUEST NEVER TOUCHES THE COMMAND LINE.  Every argument -- the URL, the
 ;; method, and above all the headers -- goes into a curl config file created
@@ -44,10 +43,8 @@
 ;; framer so that a non-2xx body reaches the caller intact instead of being fed
 ;; through SSE framing that was never going to match it.
 ;;
-;; RETRY HAPPENS ONLY BEFORE THE FIRST EVENT (SPEC-001 D20).  Retrying a stream
-;; that has already delivered deltas appends the retried content on top of what
-;; the kernel accumulated.  Connection failures and non-2xx statuses are both
-;; known before any event is emitted; anything later is terminal.
+;; ONE REQUEST, ONE ATTEMPT.  Deliver failures immediately.  Only the session
+;; can retry visibly without appending a second answer to a partial one.
 ;;
 ;; The entry points:
 ;;
@@ -60,8 +57,6 @@
 ;; worth testing on its own: replaying a recorded stream through it at many
 ;; different chunk boundaries must produce one identical event sequence, and
 ;; that property needs no process at all to assert.
-;;
-;; See SPEC-001 3.2, 8.6, 12.2, and D18/D20.
 
 ;;; Code:
 
@@ -126,43 +121,6 @@ to the next function.  The final value reaches the request's ON-END callback.
 Filters that attach `:error-data' must include only persistence-safe values;
 raw bodies, headers, authorization values, and credentials must never be copied
 there.")
-
-(defcustom benedict-http-retry 2
-  "Number of times a failed request is retried before it is reported.
-
-Only failures observed BEFORE the first emitted event are retried
-\(SPEC-001 D20): connection failures, and the retryable statuses in
-`benedict-http-retry-status-codes'.  Set to 0 to disable."
-  :type 'natnum
-  :group 'benedict-http)
-
-(defcustom benedict-http-retry-base-seconds 0.5
-  "First retry delay in seconds; doubled on each subsequent attempt.
-The actual delay is half this value plus a random half, so that several
-requests failing together do not retry in lockstep."
-  :type 'number
-  :group 'benedict-http)
-
-(defcustom benedict-http-retry-max-seconds 20
-  "Ceiling on a retry delay in seconds, including a `Retry-After' header.
-A service asking for a ten-minute wait gets one retry attempt's patience
-and then an error the caller can show, which is more useful than an Emacs
-that appears to have hung."
-  :type 'number
-  :group 'benedict-http)
-
-(defconst benedict-http-retry-status-codes '(408 425 429)
-  "Non-5xx HTTP statuses worth retrying.
-Every status of 500 and above is retried as well.  408 and 425 are
-timeouts the server itself is asking to have repeated; 429 is a rate
-limit, and normally carries `Retry-After'.")
-
-(defconst benedict-http-retry-exit-codes '(6 7 28 35 52 56)
-  "The curl exit codes worth retrying: transport failures, not protocol ones.
-Could not resolve host, could not connect, operation timed out, TLS
-connect error, empty reply, and a receive error.  A 22 -- HTTP status
->= 400 -- is deliberately absent: the status decides that case, not the
-exit code.")
 
 (defconst benedict-http-raw-limit 65536
   "Bytes of a streaming response retained for error reporting.
@@ -280,20 +238,14 @@ BLOCK holds the event's lines with LF endings and no trailing blank line."
 (cl-defstruct (benedict-http--request
                (:constructor benedict-http--request-create)
                (:copier nil))
-  "One in-flight request, including any attempts left to make.
-
-Internal.  State lives here rather than in process properties so that a
-retry can replace the process without losing the caller's callbacks, and
-so that the pieces are reachable from a test that never starts a
-process."
+  "State for one in-flight curl request."
   url method headers body sse accumulate
   on-event on-end
-  timeout connect-timeout retry
-  attempt process parser
+  timeout connect-timeout process parser
   config-file header-file stderr-file
-  stall-timer retry-timer
+  stall-timer
   (raw nil) (raw-length 0)
-  emitted timed-out cancelled finished)
+  timed-out cancelled finished)
 
 ;;;; Public entry points
 
@@ -302,7 +254,7 @@ process."
   (and (executable-find benedict-http-curl-program) t))
 
 (cl-defun benedict-http-stream (url &key method headers body on-event on-end
-                                    timeout connect-timeout retry)
+                                    timeout connect-timeout)
   "Stream URL as Server-Sent Events, calling ON-EVENT with each one.
 
 Returns a cancel thunk of no arguments.  Calling it abandons the request
@@ -322,8 +274,6 @@ without calling ON-END, and is harmless after the request has finished.
                    defaults to `benedict-http-timeout'.
   CONNECT-TIMEOUT  Seconds for the connection phase alone; defaults to
                    `benedict-http-connect-timeout'.
-  RETRY            Attempts to make after the first; defaults to
-                   `benedict-http-retry'.
 
 The result plist passed to ON-END is one of:
 
@@ -346,31 +296,26 @@ defer function for exactly this reason."
     :body body :sse t :accumulate nil
     :on-event on-event :on-end on-end
     :timeout (or timeout benedict-http-timeout)
-    :connect-timeout (or connect-timeout benedict-http-connect-timeout)
-    :retry (or retry benedict-http-retry)
-    :attempt 0)))
+    :connect-timeout (or connect-timeout benedict-http-connect-timeout))))
 
 (cl-defun benedict-http-request (url &key method headers body on-end
-                                     timeout connect-timeout retry)
+                                     timeout connect-timeout)
   "Send a request to URL and call ON-END once with the whole response.
 
-METHOD, HEADERS, BODY, TIMEOUT, CONNECT-TIMEOUT, and RETRY are as
+METHOD, HEADERS, BODY, TIMEOUT, and CONNECT-TIMEOUT are as in
 `benedict-http-stream'.  There is no ON-EVENT: the body is accumulated
 rather than framed, and the result plist always carries `:body'.
 Returns a cancel thunk.
 
-This is the asynchronous non-streaming path -- an OAuth token exchange,
-a catalog refresh that can afford to be asynchronous.  It has no size
-limit, unlike the bounded error buffer a stream keeps."
+Unlike a stream's bounded error buffer, this asynchronous request
+accumulates the entire response without a size limit."
   (benedict-http--send
    (benedict-http--request-create
     :url url :method (or method (if body "POST" "GET")) :headers headers
     :body body :sse nil :accumulate t
     :on-end on-end
     :timeout (or timeout benedict-http-timeout)
-    :connect-timeout (or connect-timeout benedict-http-connect-timeout)
-    :retry (or retry benedict-http-retry)
-    :attempt 0)))
+    :connect-timeout (or connect-timeout benedict-http-connect-timeout))))
 
 (cl-defun benedict-http-request-sync (url &key method headers body timeout)
   "Send a request to URL, blocking until it completes, and return the result.
@@ -383,7 +328,7 @@ observe progress while Emacs is blocked; it defaults to
 
 Blocking is a considered exception, not a convenience.  The only caller
 that may take it is model catalog resolution: `benedict-model-resolve' is
-synchronous by SPEC-001 7.6 and the transport is not, and that path is
+synchronous and the transport is not, and that path is
 cache-first so a cold cache is the only time it is reached.  Never call
 this from a process filter, a timer, or anything else the reducer drives
 -- it will stall the whole image, including every other session."
@@ -416,7 +361,7 @@ this from a process filter, a timer, or anything else the reducer drives
         (dolist (file (list config-file header-file stderr-file body-file))
           (when file (ignore-errors (delete-file file))))))))
 
-;;;; Starting an attempt
+;;;; Starting a request
 
 (defun benedict-http--send (request)
   "Start REQUEST and return a thunk that cancels it."
@@ -436,20 +381,17 @@ set `benedict-http-curl-program' if it is installed elsewhere"
     (list :error message :reason 'no-curl)))
 
 (defun benedict-http--start (request)
-  "Start one attempt at REQUEST, replacing any per-attempt state."
-  (setf (benedict-http--request-raw request) nil
-        (benedict-http--request-raw-length request) 0
-        (benedict-http--request-timed-out request) nil
-        (benedict-http--request-config-file request)
+  "Start curl for REQUEST."
+  (setf (benedict-http--request-config-file request)
         (make-temp-file "benedict-http-cfg-")
         (benedict-http--request-header-file request)
         (make-temp-file "benedict-http-head-")
         (benedict-http--request-stderr-file request)
         (make-temp-file "benedict-http-err-")
         (benedict-http--request-parser request)
-        (when (benedict-http--request-sse request)
-          (benedict-http-sse-parser
-           (lambda (type data) (benedict-http--event request type data)))))
+        (when-let* (((benedict-http--request-sse request))
+                    (on-event (benedict-http--request-on-event request)))
+          (benedict-http-sse-parser on-event)))
   (condition-case error
       (let ((body (benedict-http--request-body request)))
         (benedict-http--write
@@ -463,10 +405,9 @@ set `benedict-http-curl-program' if it is installed elsewhere"
           :stderr-file (benedict-http--request-stderr-file request)
           :sse (benedict-http--request-sse request)
           :connect-timeout (benedict-http--request-connect-timeout request)))
-        (benedict-log-debug "http: %s %s (attempt %d)"
+        (benedict-log-debug "http: %s %s"
           (benedict-http--request-method request)
-          (benedict-http--loggable-url (benedict-http--request-url request))
-          (1+ (benedict-http--request-attempt request)))
+          (benedict-http--loggable-url (benedict-http--request-url request)))
         (let ((process (make-process
                         :name "benedict-http"
                         :buffer nil
@@ -496,11 +437,8 @@ set `benedict-http-curl-program' if it is installed elsewhere"
 
 BODY may exceed the pipe buffer, in which case `process-send-string'
 blocks and Emacs runs process output -- including this process's own
-sentinel, if curl has already failed.  That sentinel may retry, which
-replaces the process this function is still writing to.  So a write
-error is not a failure to report: the request has already been finished
-or restarted by whoever caused it, and the only wrong move here is to
-report a second outcome or to arm a timer for an attempt that is over."
+sentinel, if curl has already failed.  Leave reporting to the sentinel
+and do not arm a timer if the request ended during the write."
   (when body
     (condition-case error
         (process-send-string process body)
@@ -508,7 +446,8 @@ report a second outcome or to arm a timer for an attempt that is over."
                (error-message-string error)))))
   (when (process-live-p process)
     (ignore-errors (process-send-eof process)))
-  (when (eq (benedict-http--request-process request) process)
+  (unless (or (benedict-http--request-finished request)
+              (benedict-http--request-cancelled request))
     (benedict-http--arm-stall-timer request)))
 
 (cl-defun benedict-http--config (&key url method headers body-p header-file
@@ -598,14 +537,6 @@ merely wrapped."
   "Return the bytes retained on REQUEST, oldest first."
   (apply #'concat (reverse (benedict-http--request-raw request))))
 
-(defun benedict-http--event (request type data)
-  "Deliver one framed event TYPE with DATA to REQUEST's caller.
-Records that an event was emitted, which is what makes every later
-failure terminal rather than retryable (SPEC-001 D20)."
-  (setf (benedict-http--request-emitted request) t)
-  (when-let* ((on-event (benedict-http--request-on-event request)))
-    (funcall on-event type data)))
-
 ;;;; Finishing
 
 (defun benedict-http--sentinel (request process)
@@ -628,9 +559,7 @@ failure terminal rather than retryable (SPEC-001 D20)."
                       (benedict-http--request-stderr-file request)
                       (benedict-http--request-sse request)))))
       (benedict-http--cleanup-files request)
-      (if-let* ((delay (benedict-http--retry-delay request result)))
-          (benedict-http--schedule-retry request delay result)
-        (benedict-http--finish request result)))))
+      (benedict-http--finish request result))))
 
 (defun benedict-http--outcome (exit body header-file stderr-file &optional sse)
   "Return the result plist for a finished curl run.
@@ -710,69 +639,6 @@ the parse over."
         (setq result (funcall filter result)))
       (funcall on-end result))))
 
-;;;; Retry
-
-(defun benedict-http--retry-delay (request result)
-  "Return the seconds to wait before retrying REQUEST after RESULT, or nil.
-
-Nil whenever the failure is not retryable, no attempts remain, or -- the
-rule that matters -- an event has already been emitted.  Retrying a
-stream that has already delivered deltas appends the retried content on
-top of what the caller accumulated, so a mid-stream failure is terminal
-by construction rather than by policy (SPEC-001 D20)."
-  (and (not (benedict-http--request-emitted request))
-       (< (benedict-http--request-attempt request)
-          (benedict-http--request-retry request))
-       (benedict-http--retryable-p result)
-       (min benedict-http-retry-max-seconds
-            (or (benedict-http--retry-after result)
-                (benedict-http--backoff (benedict-http--request-attempt request))))))
-
-(defun benedict-http--retryable-p (result)
-  "Return non-nil when RESULT is a failure worth trying again."
-  (let ((status (plist-get result :status)))
-    (cond
-     (status (or (>= status 500)
-                 (memq status benedict-http-retry-status-codes)))
-     ((eq (plist-get result :reason) 'process)
-      (and (memq (plist-get result :exit) benedict-http-retry-exit-codes) t))
-     (t nil))))
-
-(defun benedict-http--retry-after (result)
-  "Return RESULT's `Retry-After' delay in seconds, or nil.
-
-Only the delta-seconds form is honored.  The HTTP-date form is legal and
-rare, and misreading one as a duration would produce a wait measured in
-decades, so an unparsable value falls back to the ordinary backoff."
-  (when-let* ((value (alist-get "retry-after" (plist-get result :headers)
-                                nil nil #'equal))
-              (trimmed (string-trim value)))
-    (and (string-match-p "\\`[0-9]+\\'" trimmed)
-         (string-to-number trimmed))))
-
-(defun benedict-http--backoff (attempt)
-  "Return the backoff delay in seconds for a zero-based ATTEMPT.
-Half the doubling interval plus a random half, so that a fleet of
-requests failing on the same rate limit does not retry in lockstep."
-  (let ((interval (min benedict-http-retry-max-seconds
-                       (* benedict-http-retry-base-seconds (expt 2 attempt)))))
-    (+ (/ interval 2.0) (* (/ (random 1000) 1000.0) (/ interval 2.0)))))
-
-(defun benedict-http--schedule-retry (request delay result)
-  "Retry REQUEST after DELAY seconds, having observed RESULT."
-  (cl-incf (benedict-http--request-attempt request))
-  (benedict-log-info "http: retrying in %.1fs after %s (attempt %d of %d)"
-    delay
-    (or (plist-get result :status) (plist-get result :error))
-    (1+ (benedict-http--request-attempt request))
-    (1+ (benedict-http--request-retry request)))
-  (setf (benedict-http--request-retry-timer request)
-        (run-at-time delay nil
-                     (lambda ()
-                       (setf (benedict-http--request-retry-timer request) nil)
-                       (unless (benedict-http--request-cancelled request)
-                         (benedict-http--start request))))))
-
 ;;;; Timers, cancellation, and cleanup
 
 (defun benedict-http--arm-stall-timer (request)
@@ -815,9 +681,6 @@ Idempotent, and harmless once the request has finished."
   (unless (benedict-http--request-cancelled request)
     (setf (benedict-http--request-cancelled request) t)
     (benedict-http--disarm-stall-timer request)
-    (when-let* ((timer (benedict-http--request-retry-timer request)))
-      (cancel-timer timer)
-      (setf (benedict-http--request-retry-timer request) nil))
     (when-let* ((process (benedict-http--request-process request)))
       (when (process-live-p process)
         (set-process-sentinel process #'ignore)
@@ -829,8 +692,7 @@ Idempotent, and harmless once the request has finished."
   nil)
 
 (defun benedict-http--cleanup-files (request)
-  "Delete the temporary files REQUEST's current attempt created.
-A retry makes its own, so the slots are cleared rather than reused."
+  "Delete the temporary files created for REQUEST."
   (when-let* ((file (benedict-http--request-config-file request)))
     (ignore-errors (delete-file file))
     (setf (benedict-http--request-config-file request) nil))

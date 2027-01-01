@@ -13,13 +13,8 @@
 ;; A frontend with no buffer, no mode, and no render library: submit a prompt,
 ;; accumulate the transcript as plain text, call back when the run goes idle.
 ;;
-;; SPEC-001 11.1 asks for this and says why it is worth building even though
-;; nobody will use it much.  The chat UI must be implementable using only the
-;; public API of 4.1 and the hooks of 4.4; asserting that about a single
-;; frontend proves little, because the frontend and the API can drift together.
-;; A SECOND frontend, written independently against the same surface, is the
-;; falsifiable form of the claim.  This one is also deliberately vui-free, so it
-;; additionally shows that `ui/' is not shaped around one render library.
+;; A second frontend checks that the public session API and hooks suffice
+;; independently of the chat UI.  It also works without loading vui.
 ;;
 ;; It is the cheapest place in the repo to test hook coverage: with no display
 ;; there are no render timers, so a run under `benedict-test-with-manual-defer'
@@ -82,7 +77,7 @@ waits on an invisible prompt.  Return SESSION."
 (defun benedict-headless-format-block (block)
   "Return BLOCK rendered as plain text.
 
-Every block type of SPEC-001 4.5 has a representation here, including the
+Every block type has a representation here, including the
 ones a terminal cannot show, because a frontend that silently omits a
 block type turns a rendering gap into an apparent gap in the transcript."
   (pcase (benedict-block-type block)

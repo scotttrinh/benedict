@@ -77,7 +77,7 @@ output that is sometimes real."
 
 ;;;; Recorded wire fixtures
 
-;; Real captured bytes, per SPEC-001 12.5.  Read literally and decoded by hand
+;; Real captured bytes.  Read literally and decoded by hand
 ;; rather than through `insert-file-contents', which would apply end-of-line
 ;; conversion -- a fixture whose CRLFs became LFs on the way in is no longer
 ;; the bytes the service sent, which is the whole claim these files make.

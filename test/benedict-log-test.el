@@ -20,8 +20,6 @@
 ;; The ring is bounded and says so.  A history that silently loses its old end
 ;; is worse than one that admits to it, because the thing being debugged is
 ;; usually whatever happened first.
-;;
-;; See SPEC-001 3.2.
 
 ;;; Code:
 
@@ -46,7 +44,7 @@ one changed would change what the next test means."
   (mapcar (lambda (record) (plist-get record :message))
           (benedict-log-history)))
 
-;;;; Exit criterion: the thresholds are independent
+;;;; The thresholds are independent
 
 (ert-deftest benedict-log-records-and-echoes-on-separate-thresholds ()
   "Recording at `debug' while echoing at `error' must keep both records."

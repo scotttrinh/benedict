@@ -41,10 +41,8 @@
 ;; because the transcript is the real history and must keep them: it is the copy
 ;; sent to a provider that has to be well-formed, not the copy on disk.
 ;;
-;; Do not add a hook to override the degradation rules.  The table is fixed on
-;; purpose; see SPEC-001 D2.
-;;
-;; See SPEC-001 7.8.
+;; Keep degradation rules consistent across adapters rather than letting
+;; hooks override them.
 
 ;;; Code:
 
@@ -88,7 +86,7 @@ state.")
 ;; No wire protocol has a note role, so lowering is where notes stop existing.
 ;; A note that opted into provider context becomes a user entry: the mapping has
 ;; to happen somewhere, and doing it once here beats every adapter inventing the
-;; same thing.  See SPEC-001 4.5 and 7.8.8.
+;; same thing.
 
 (defun benedict-api-transform--notes (entries)
   "Return ENTRIES with note entries dropped or promoted to the user role.

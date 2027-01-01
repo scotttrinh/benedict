@@ -11,7 +11,7 @@
 ;;; Commentary:
 
 ;; A service, not a protocol.  Vercel AI Gateway speaks the OpenAI Responses
-;; API across its whole catalog (SPEC-001 7.4, D1), so this file is a dozen
+;; API across its whole catalog, so this file is a dozen
 ;; lines of identity plus a catalog function.  The wire adapter lives in
 ;; `benedict-api-openai-responses'; this file says who the service is, where
 ;; it is, how to authenticate, and what it offers.
@@ -22,7 +22,7 @@
 ;; 24-hour TTL.  A failed refresh keeps usable cached models, even if stale;
 ;; when no usable cache exists, a small built-in list keeps resolution offline.
 ;;
-;; Two things the Vercel catalog made concrete (SPEC-001 7.6):
+;; Two things the Vercel catalog made concrete:
 ;;
 ;;   - Catalog rates are per token, as strings; model records are per million.
 ;;     Conversion happens at parse time, so nothing downstream knows which

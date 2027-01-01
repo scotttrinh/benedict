@@ -467,6 +467,15 @@ immediate abort response is not needed:
                            #'my-cleanup-on-run-end)
 #+end_src
 
-*Deferred capabilities.* Native OAuth in the shared resolver remains future
-extension work: descriptor and headless interfaces exist, but resolution reports
-unsupported today.  The kernel does not choose when or how to summarize.
+*Provider authentication.* The shared resolver handles API keys. Implement
+interactive login and token refresh in the provider extension, not in the
+kernel or the shared resolver.
+
+*Retry policy.* HTTP requests make one attempt. When the retry extension is
+installed, =benedict-retry-policy-function= receives the session, the failed
+assistant entry and the zero-based attempt. Return nil to stop or a nonnegative
+delay in seconds to schedule a visible retry. To apply a provider-specific
+restriction, inspect =:provider= in =(benedict-entry-origin entry)= rather than
+the session's current model. Delegate ordinary cases to
+=benedict-retry-default-policy= to retain the attempt budget and backoff.
+Don't install a global policy as a side effect of loading a provider.

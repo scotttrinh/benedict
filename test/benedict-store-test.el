@@ -2,10 +2,8 @@
 
 ;;; Commentary:
 
-;; Phase 1's exit criterion is `benedict-store-forked-session-round-trips':
-;; write a forked session, reload it from disk, and assert the tree and head are
-;; identical.  Several of the other tests exist to pin one specific print
-;; binding, because the failure each prevents is silent.
+;; Check that both the tree and its head survive a round trip to disk.
+;; Test individual print bindings too: the failures they prevent are silent.
 
 ;;; Code:
 
@@ -50,7 +48,7 @@
           (should-not (file-exists-p (expand-file-name "unsafe.pages" directory))))
       (set-file-modes directory #o700))))
 
-;;;; Phase 1 exit criterion
+;;;; Forked sessions
 
 (ert-deftest benedict-store-forked-session-round-trips ()
   "A session that branches and ends on a fork reloads exactly as it was."

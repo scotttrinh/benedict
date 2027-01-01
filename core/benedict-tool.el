@@ -31,8 +31,6 @@
 ;; handler runs the call in a subordinate Emacs and execution here cannot tell,
 ;; which is what keeps sandboxing entirely an extension's business.  The filter
 ;; chain that consumes these lives in `benedict-core'.
-;;
-;; See SPEC-001 6.
 
 ;;; Code:
 
@@ -125,7 +123,7 @@ learning that synchronous tools exist."
   "Add TOOL to the registry, replacing any tool with the same id.  Return TOOL.
 
 Signal `benedict-tool-error' when TOOL is not a `benedict-tool'.
-Replacement makes reloading an extension idempotent; see SPEC-001 9.2."
+Replacement makes reloading an extension idempotent."
   (unless (benedict-tool-p tool)
     (signal 'benedict-tool-error (list "Not a tool" tool)))
   (puthash (benedict-tool-id tool) tool benedict-tool--registry)

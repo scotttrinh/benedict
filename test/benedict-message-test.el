@@ -2,17 +2,14 @@
 
 ;;; Commentary:
 
-;; Phase 0's exit criterion is `benedict-message-branching-transcript-materializes-two-paths':
-;; build a branching transcript, materialize two different paths, assert both.
-;; Everything else here guards a specific property the rest of the system will
-;; lean on.
+;; A branching transcript must materialize each path independently.
 
 ;;; Code:
 
 (require 'ert)
 (require 'benedict-message)
 
-;;;; Phase 0 exit criterion
+;;;; Branching transcripts
 
 (ert-deftest benedict-message-branching-transcript-materializes-two-paths ()
   "A fork produces a sibling, and both branches materialize independently."

@@ -4,12 +4,9 @@
 
 ;;; Commentary:
 
-;; One renderer per content block type of SPEC-001 4.5: `text', `thinking',
-;; `image', `tool-call', and `tool-result'.  Blocks arrive as typed plists, so
-;; there is no normalization layer here and there must not be one -- the
-;; pre-reset frontend spent roughly a hundred and eighty lines tolerating alists,
-;; vectors, bare strings, and three different spellings of the type key, all of
-;; which SPEC-001's data model exists to make unnecessary.
+;; One renderer per content block type: `text', `thinking', `image',
+;; `tool-call', and `tool-result'.  Blocks arrive as typed plists, so the
+;; renderers can dispatch on `:type' without normalizing the input.
 ;;
 ;; TWO SHAPES OF RENDERER, and which one a block gets is a performance decision,
 ;; not a stylistic one:

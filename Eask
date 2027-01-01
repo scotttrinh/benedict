@@ -7,7 +7,7 @@
 (website-url "https://github.com/scotttrinh/benedict")
 (keywords "tools" "convenience" "ai")
 
-;; Layer directories per SPEC-001 12.1.  Prefixes stay globally unique, so the
+;; File name prefixes stay globally unique across directories, so the
 ;; layout is organizational rather than semantic.  Tests are not part of the
 ;; package and are deliberately absent here.
 (files "core/*.el" "support/*.el" "api/*.el" "providers/*.el" "ext/*.el"

@@ -2,15 +2,10 @@
 
 ;;; Commentary:
 
-;; The tool on its own: no session, no reducer, no provider.  What is being
-;; checked here is the contract SPEC-001 6.2 puts on every handler and 6.1 puts
-;; on this one -- that a call always produces a RESULT.  A tool whose whole
-;; purpose is running arbitrary code the model wrote will be handed broken code
-;; constantly, and every one of those has to come back as something the model
-;; can read and correct rather than as a signal, an empty string, or a silently
-;; truncated value.
-;;
-;; The session-level half of Phase 3 is in `benedict-eval-session-test.el'.
+;; Test the tool without a session, reducer, or provider.  Even broken code
+;; must produce a result the model can read and correct, not a signal, an
+;; empty string, or a silently truncated value.  For session-level coverage
+;; see `benedict-eval-session-test.el'.
 
 ;;; Code:
 
@@ -54,7 +49,7 @@
 ;;;; Refusals, before anything runs
 
 (ert-deftest benedict-eval-refuses-more-than-one-form ()
-  "SPEC-001 6.1 says one form; several are wrapped in `progn' by the caller."
+  "Read one form; callers must wrap multiple forms in `progn'."
   (should (benedict-eval-test--error-p "(+ 1 2) (+ 3 4)"))
   (should (string-match-p "single form" (benedict-eval-test--content "(+ 1 2) (+ 3 4)")))
   (should (string-match-p "progn" (benedict-eval-test--content "(+ 1 2) (+ 3 4)"))))
@@ -160,7 +155,7 @@
     (should (functionp (benedict-tool-handler tool)))))
 
 (ert-deftest benedict-eval-schema-survives-json-serialize ()
-  "SPEC-001 6.1: a schema that satisfies `equal' can still fail at request time."
+  "A schema that satisfies `equal' can still fail at request time."
   (let* ((schema (benedict-tool-schema (benedict-tool-get 'eval-elisp)))
          (json (json-parse-string (json-serialize schema))))
     (should (equal (gethash "type" json) "object"))

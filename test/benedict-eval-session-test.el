@@ -2,28 +2,16 @@
 
 ;;; Commentary:
 
-;; The Phase 3 exit criterion of SPEC-001 14: "the fake provider requests
-;; `eval-elisp', the result is appended, the next turn sees it."
+;; Check that the fake provider sees the result of `eval-elisp' on the next
+;; turn.  Inspect the outgoing request, not just the transcript, so a context
+;; filter or materialization bug cannot silently drop the result.
 ;;
-;; The last clause is the one worth being careful about.  "The next turn sees
-;; it" is a claim about what goes out on the wire, not about what is sitting in
-;; the transcript, so it is asserted on the request the provider received --
-;; which is exactly the assertion that would have caught a context filter or a
-;; materialization bug quietly dropping tool results.
+;; The agent can also define a tool by evaluating a form and call it on the
+;; next turn without writing a file or reloading the extension.
 ;;
-;; `benedict-eval-session-extends-the-image-mid-run' is here because Phase 3 is
-;; the first moment the thesis of SPEC-001 1 is testable at all: the agent
-;; defines a tool by evaluating a form, and calls it on its next turn, with no
-;; file written and no reload.
-;;
-;; That test asserted a gap for two phases: the tool was callable, because an
-;; invocation resolves through the registry, but never advertised, because the
-;; session's tool list was resolved once at creation.  It now asserts the
-;; opposite, and does it on the request rather than on the session -- a session
-;; that holds the tool proves nothing if the tool list on the wire does not
-;; carry it.  `benedict-eval-session-a-list-selection-does-not-see-later-tools'
-;; is its foil: the same run, a selection that cannot grow, and the old
-;; behaviour preserved deliberately rather than by accident.
+;; Being callable through the registry does not guarantee that a new tool
+;; is advertised to the provider.  Check the request for both a live tool
+;; selection and an explicit list that cannot grow.
 
 ;;; Code:
 
@@ -57,7 +45,7 @@
                     (benedict-entry-tool-results entry)))
           (plist-get request :entries)))
 
-;;;; The exit criterion
+;;;; Tool results on the next turn
 
 (ert-deftest benedict-eval-session-result-reaches-the-next-turn ()
   "The provider asks for `eval-elisp', and the answer is in the next request."
@@ -152,8 +140,7 @@
 (ert-deftest benedict-eval-session-extends-the-image-mid-run ()
   "The agent defines a tool by evaluating a form and calls it on the next turn.
 
-SPEC-001 10.1 steps 4 and 5, minus the file: there is no reload subsystem
-to go through, so the new tool is callable as soon as the form returns.
+The new tool is callable as soon as the form returns, without a reload.
 
 The session selects `benedict-tool-list', the live view, so the tool the
 agent wrote is also ADVERTISED on the turn after it was written."

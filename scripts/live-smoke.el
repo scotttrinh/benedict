@@ -8,13 +8,13 @@
 
 ;;; Commentary:
 
-;; The SPEC-001 14 exit criterion: a real multi-turn conversation with tool
+;; Run a real multi-turn conversation with tool
 ;; use against a cheap gateway model, run end to end through the kernel, the
 ;; auth layer, the transport, and the Responses adapter.
 ;;
 ;; This is deliberately NOT a test.  It spends real money, needs a real
 ;; credential, and runs against a live service.  `nix run .#test' is offline
-;; and credential-free and stays that way (SPEC-001 12.5, D21).  This script
+;; and credential-free and stays that way.  This script
 ;; is what proves the whole stack works after the fixture-backed suites have
 ;; run — the fixtures keep it working without spending tokens, and this run
 ;; keeps the fixtures honest.

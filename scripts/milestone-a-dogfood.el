@@ -1,4 +1,4 @@
-;;; milestone-a-dogfood.el --- Reproduce PLAN-002 Milestone A  -*- lexical-binding: t; -*-
+;;; milestone-a-dogfood.el --- Exercise the distro and test suite  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 ;; Run from the repository root with:

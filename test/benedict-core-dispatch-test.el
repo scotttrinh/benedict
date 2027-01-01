@@ -2,13 +2,9 @@
 
 ;;; Commentary:
 
-;; SPEC-001 6.4 makes one mechanism carry approval, permission policy, path
-;; protection, sandbox routing, and worker delegation: a continuation-passing
-;; filter chain around tool dispatch.  The Phase 2 exit criterion is the hardest
-;; of those five -- a filter that SUSPENDS a run and later resumes it -- which
-;; is `benedict-core-dispatch-filter-suspends-and-resumes'.  The others are here
-;; too, because the claim is that they are all the same mechanism and a test
-;; that only exercises one does not check that claim.
+;; Approval, permission policy, path protection, sandbox routing, and worker
+;; delegation all use the same continuation-passing filter chain.  Test each
+;; use, including a filter that suspends a run and resumes it later.
 
 ;;; Code:
 
@@ -38,7 +34,7 @@
           (seq-filter #'benedict-entry-tool-result-p
                       (benedict-session-path session))))
 
-;;;; Exit criterion: suspend and resume
+;;;; Suspend and resume
 
 (ert-deftest benedict-core-dispatch-filter-suspends-and-resumes ()
   "A filter that holds its continuation parks the run until it is called."

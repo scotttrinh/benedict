@@ -12,15 +12,18 @@
   (dolist (result '((:status 408) (:status 425) (:status 429)
                     (:status 500) (:status 503)
                     (:error "network detail" :reason process :exit 6)
+                    (:error "network detail" :reason process :exit 7)
+                    (:error "network detail" :reason process :exit 28)
+                    (:error "network detail" :reason process :exit 35)
+                    (:error "network detail" :reason process :exit 52)
                     (:error "network detail" :reason process :exit 56)))
     (let* ((classified (benedict-retry-http-classify
                         (append result '(:headers (("authorization" . "secret"))
                                          :body "private"))))
            (data (plist-get classified :error-data)))
-      (should (equal (plist-get data :benedict-retry) '(:transient t)))
-      (should-not (string-match-p "secret\|private\|network detail"
-                                  (prin1-to-string data)))))
+      (should (equal data '(:benedict-retry (:transient t))))))
   (dolist (result '((:status 400) (:status 401) (:status 404)
+                    (:error "HTTP error" :reason process :exit 22)
                     (:error "certificate" :reason process :exit 60)))
     (should-not (plist-get (benedict-retry-http-classify result) :error-data))))
 
@@ -77,12 +80,12 @@
         (let* ((session (benedict-test-session
                          '(((:text "partial")
                             (:error :reason error :message "busy"
-                                    :error-data (:benedict-retry-http
-                                                 (:transient t))))
+                                    :error-data (:benedict-retry
+                                                 (:transient t :delay 1))))
                            ((:text "complete")))))
                (starts 0)
                (ends 0)
-               (benedict-retry-policy-function (lambda (_session _entry _attempt) 1)))
+               (benedict-retry-policy-function #'benedict-retry-default-policy))
           (add-hook 'benedict-run-start-functions (lambda (_session) (cl-incf starts)))
           (add-hook 'benedict-run-end-functions (lambda (_session) (cl-incf ends)))
           (benedict-retry-install)

@@ -34,13 +34,9 @@
 ;;
 ;; NO TIMEOUT, DELIBERATELY.  `with-timeout' needs the form to yield and an
 ;; elisp loop does not, so a timeout here would look like a safety net without
-;; being one.  SPEC-001 13.3 accepts that this tool can wedge or corrupt its own
-;; runtime: preventing it would forfeit the whole advantage of the medium, and
-;; the mitigations are structural -- entries are written through as they are
-;; created, sessions are resumable, and a dispatch filter can route this tool to
-;; a subordinate Emacs when isolation is wanted.
-;;
-;; See SPEC-001 6.1, 6.5, 10.1, and 13.3.
+;; being one.  This tool can wedge or corrupt its own runtime.  Persisting
+;; entries as they are created lets a session resume after a crash.  For
+;; isolation, a dispatch filter can route evaluation to a subordinate Emacs.
 
 ;;; Code:
 

@@ -12,7 +12,8 @@
 
 ;;; Commentary:
 
-;; See SPEC-001 sections 5.4 and 5.5.
+;; Persist transcript entries and changes of head so a session can resume
+;; on the same branch after a restart.
 
 ;;; Code:
 
@@ -655,12 +656,6 @@ Signal `benedict-store-error' if the record is missing or damaged."
       (let* ((path (benedict-store--legacy-record-path directory page ordinal))
              (entry (benedict-store--read-record path)))
         (list 2 (car entry) (cadr entry) path)))))
-
-(defun benedict-store--cursor-at (directory page ordinal)
-  "Return the cursor of PAGE at ORDINAL in DIRECTORY."
-  (let* ((cache (make-hash-table :test #'equal))
-         (info (benedict-store--lookup-record directory page ordinal cache)))
-    (list page ordinal (secure-hash 'sha256 (nth 2 info)))))
 
 (defun benedict-store--walk (directory session-id cursor &optional cache allow-partial)
   "Return validated record positions leading to CURSOR in DIRECTORY.

@@ -8,28 +8,18 @@
 
 `nix run .#test` is offline and credential-free, and every suite in it runs
 unconditionally — no skips, no tags, no environment probes. Anything needing a
-key is a script under `scripts/`, run by `nix run .#live`. SPEC-001 §12.5 and
-D21 say why.
+key is a script under `scripts/`, run by `nix run .#live`.
 
 ## Source of truth
 
-[SPEC-001](SPEC-001--Core_Architecture.md) defines the architecture.
-[SPEC-002](SPEC-002--First_Release_Acceptance.md) defines first-release
-acceptance. [SPEC-003](SPEC-003--Conversation_and_Composition.md) supersedes
-conflicting requirements for conversation restoration, composition and packaging.
-[PLAN-003](PLAN-003--Conversation_and_Composition.md) tracks that refactor.
-Specs describe requirements, not a claim about what already works.
-[PLAN-002](PLAN-002--First_Release.md) records the candidate baseline, work
-sequence, and checks. When code and spec disagree, identify which is wrong
-and fix it rather than working around it.
-
-New specs and plans are written as additional numbered documents. Do not
-resurrect the older planning docs; they were deliberately removed and remain in
-git history.
+Public docstrings describe extension contracts. Behavior tests protect the
+observable invariants, including cancellation, persistence and package isolation.
+Keep both up to date when changing behavior. Retired specs and plans live in
+Git history; don't restore them as dependencies of the code or documentation.
 
 ## Layout
 
-Per SPEC-001 §12.1. Subdirectories are added to `load-path` by `Eask`'s
+Subdirectories are added to `load-path` by `Eask`'s
 `load-paths` directive; file name prefixes stay globally unique, so the layout
 is organizational rather than semantic.
 
@@ -54,8 +44,8 @@ also prohibits kernel declarations and autoloads for higher packages.
 Within `core/`, the graph is `benedict.el` (a leaf) ← `benedict-message.el`,
 `benedict-schema.el` ← `benedict-tool.el`, `benedict-provider.el` ←
 `benedict-session.el` ← `benedict-core.el`. The hook variables live in
-`benedict-session.el` rather than with the reducer that fires them; SPEC-001
-§15 D15 says why.
+`benedict-session.el` rather than with the reducer that fires them so
+extensions can subscribe without loading the reducer.
 
 ## Tests
 
@@ -90,7 +80,7 @@ that leaves one dirty changes what the next test means.
 
 ## Docstrings are load-bearing
 
-SPEC-001 §10.2 makes `describe-function` and `describe-variable` the API
+`describe-function` and `describe-variable` are the API
 documentation — the agent reads them instead of a docs directory, so they can
 never drift. Concretely:
 
@@ -116,5 +106,4 @@ absent):
 
 - `emacs` — the user's Doom straight repos. `org-mode` in particular uses many
   patterns similar to ours.
-- `pi-mono` — pi, the harness SPEC-001 §13 derives its architecture from and
-  compares against.
+- `pi-mono` — pi, a reference agent harness.

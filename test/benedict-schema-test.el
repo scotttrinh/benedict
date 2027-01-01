@@ -113,7 +113,7 @@
         (should (json-parse-string serialized))))))
 
 (ert-deftest benedict-schema-the-eval-elisp-golden-case ()
-  "The example from SPEC-001 6.1 compiles to exactly this."
+  "Check the compiled schema for the required `eval-elisp' form argument."
   (should (equal (benedict-schema-serialize
                   (benedict-schema-compile
                    '((form :type string :required t

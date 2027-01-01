@@ -2,10 +2,8 @@
 
 ;;; Commentary:
 
-;; SPEC-001 11.1's corollary: a second frontend, written independently against
-;; the same public API, is the falsifiable form of "the chat UI needs no private
-;; kernel access."  These tests also pin the claim that `ui/' is not shaped
-;; around vui -- nothing here loads it.
+;; Exercise a second frontend using only the public kernel API and hooks,
+;; without loading vui.
 
 ;;; Code:
 
@@ -101,7 +99,7 @@
             (should-not (string-match-p "Unrendered." text))))))))
 
 (ert-deftest benedict-headless-renders-every-block-type ()
-  "Every block type of SPEC-001 4.5 has a representation.
+  "Every block type has a representation.
 
 A frontend that silently omits a block type turns a rendering gap into an
 apparent gap in the transcript, which is the more expensive confusion."

@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 
-;; SPEC-004 section 2: the header line's status glyph, identity, badges,
+;; Test the header line's status glyph, identity, badges,
 ;; model and effort controls, and context ring.
 
 ;;; Code:

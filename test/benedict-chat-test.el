@@ -2,15 +2,8 @@
 
 ;;; Commentary:
 
-;; Phase 5's exit criterion (SPEC-001 14): streaming renders incrementally,
-;; branch siblings are visible and navigable, and the whole frontend is built on
-;; the published API of 4.1 and the hooks of 4.4.  The criterion tests are
-;; `benedict-chat-streams-a-partial-message-before-it-completes' and
-;; `benedict-chat-branch-siblings-are-visible-and-navigable'.
-;;
-;; Assertions are on the mounted buffer, which is where the pre-reset suite
-;; learned the only useful coverage lived: per-component render snapshots were
-;; deleted across five commits for catching nothing.
+;; Check incremental rendering and branch navigation in the mounted buffer.
+;; Component snapshots alone cannot show what the user sees after a hook runs.
 ;;
 ;; There is deliberately no `vui-flush-sync' anywhere here.  The chat buffer is
 ;; written by `vui-stream', whose appends and updates hit the buffer
@@ -260,7 +253,7 @@
       (delete-directory root t)
       (delete-directory outside t))))
 
-;;;; Exit criterion: streaming renders incrementally
+;;;; Streaming renders incrementally
 
 (ert-deftest benedict-chat-streams-a-partial-message-before-it-completes ()
   "A partial message is in the buffer before the full one is.
@@ -328,7 +321,7 @@ and deterministic -- no timing, no threshold, nothing machine-dependent."
                         (marker-position marker)
                         (min (point-max) (+ (marker-position marker) 13))))))))))))
 
-;;;; Exit criterion: branch siblings are visible and navigable
+;;;; Branch siblings are visible and navigable
 
 (ert-deftest benedict-chat-branch-siblings-are-visible-and-navigable ()
   "Two branches from one fork point render an affordance and can be cycled."
@@ -634,7 +627,7 @@ style the rest of the message as code until its partner turned up."
             (set-marker marker nil)))))))
 
 (ert-deftest benedict-chat-install-is-idempotent ()
-  "Installing twice subscribes each handler once, per SPEC-001 9.2."
+  "Installing twice subscribes each handler once."
   (benedict-test-with-clean-registries
     (benedict-chat-test--installed
       (benedict-chat-install)

@@ -1,8 +1,7 @@
 # Recorded wire fixtures
 
-Real captured bytes, per SPEC-001 12.5: provider adapters are tested by
-replaying these through the parser, so wire format drift is caught without
-spending tokens or needing credentials in the test suite.
+Provider adapter tests replay these captured bytes through the parser to
+catch wire format regressions without spending tokens or using credentials.
 
 Captured 2026-08-06 against Vercel AI Gateway
 (`https://ai-gateway.vercel.sh/v1`) using `deepseek/deepseek-v4-flash-0731`.
@@ -65,9 +64,8 @@ run. Tests must not depend on their literal values beyond their prefixes.
 
 `scripts/probe-models.py` sends one identical tool-use request to several models
 and diffs the *structural* result — reasoning event family, item interleaving,
-argument delta count, `call_id` shape, usage fields. It is what produced the
-table in SPEC-001 §7.4.1, and it is the thing to re-run when adding a provider
-or when a stream stops parsing.
+argument delta count, `call_id` shape, usage fields. Rerun the probe when
+adding a provider or when a stream stops parsing.
 
 ```sh
 python3 scripts/probe-models.py       # edit MODELS at the top to change the set

@@ -2,8 +2,7 @@
 
 ;;; Commentary:
 
-;; SPEC-001 7.1 says a provider is not an API and that conflating the two is the
-;; most expensive mistake available here.  These tests hold the split in place:
+;; Keep service definitions separate from wire protocols:
 ;; a service is a catalog entry over a protocol, models carry the provider/api/
 ;; model triple that decides how their entries are lowered, and the kernel
 ;; reaches all of it through exactly one function.
@@ -42,7 +41,7 @@
                    1))))
 
 (ert-deftest benedict-provider-defprovider-keeps-the-short-key-names ()
-  "`:models' and `:stream' are the definition surface SPEC-001 7.2 specifies."
+  "`:models' and `:stream' are the public provider definition keywords."
   (benedict-provider-test--with-registrations
     (let ((provider (benedict-defprovider benedict-test-service
                       :name "Service"

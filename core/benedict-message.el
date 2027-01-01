@@ -10,10 +10,9 @@
 
 ;;; Commentary:
 
-;; The canonical data model.  Per SPEC-001 P4, these structures are the primary
-;; contract: extensions and frontends couple to them more tightly than to any
-;; function, so a change in struct shape is a breaking change while a new
-;; function is not.
+;; These structures are the primary contract between modules.  Extensions
+;; and frontends depend on their shape, so changing a struct can break
+;; callers even when the functions they call have not changed.
 ;;
 ;; Three things live here.
 ;;
@@ -26,12 +25,8 @@
 ;; boundary constantly and because frontends dispatch on their type in `pcase'.
 ;; See `benedict-block' for the pattern.
 ;;
-;; SPEC-001 3.2 assigns the tree accessors to this file while 4.1 lists them on
-;; the session, and Phase 0 has no session yet.  The transcript here is
-;; therefore session-independent; `benedict-session' will hold one in a slot and
-;; delegate to it.
-;;
-;; See SPEC-001 4.5 and 5.
+;; A transcript is independent of any session.  `benedict-session' holds
+;; one in a slot and delegates tree operations to it.
 
 ;;; Code:
 
@@ -120,7 +115,7 @@ A store must still reserve the ID exclusively and retry a collision."
 ;;;; Content blocks
 
 ;; Blocks are plists rather than structs: they cross the JSON boundary on every
-;; request and every frontend dispatches on `:type'.  See SPEC-001 4.5.
+;; request and every frontend dispatches on `:type'.
 ;;
 ;; Signatures are provider-opaque blobs -- an OpenAI reasoning item id, an
 ;; Anthropic thinking signature, a Google thought signature.  They are

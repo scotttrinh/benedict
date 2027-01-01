@@ -16,13 +16,17 @@
 (defvar benedict-retry-http--installed nil
   "Non-nil while HTTP retry classification is installed.")
 
+(defconst benedict-retry-http--transient-exit-codes '(6 7 28 35 52 56)
+  "Curl failures for DNS, connection, timeout, TLS, empty reply, or receive.
+HTTP errors use the response status rather than curl exit code 22.")
+
 (defun benedict-retry-http--transient-p (result)
   "Return non-nil when RESULT describes a transient HTTP failure."
   (let ((status (plist-get result :status)))
     (if status
         (or (>= status 500) (memq status '(408 425 429)))
       (and (eq (plist-get result :reason) 'process)
-           (memq (plist-get result :exit) benedict-http-retry-exit-codes)))))
+           (memq (plist-get result :exit) benedict-retry-http--transient-exit-codes)))))
 
 (defun benedict-retry-http--retry-after (result)
   "Return RESULT's numeric Retry-After value, or nil."

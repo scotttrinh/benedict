@@ -2,10 +2,8 @@
 
 ;;; Commentary:
 
-;; SPEC-001 7.7 makes the fake provider a first-class deliverable, so it gets
-;; tests of its own rather than being trusted because the reducer's tests pass.
-;; If the fake is wrong, every other suite in this repository is asserting the
-;; wrong thing quietly.
+;; Test the fake provider independently of the reducer.  Otherwise a bug
+;; in the fake could invalidate every suite that relies on it.
 
 ;;; Code:
 

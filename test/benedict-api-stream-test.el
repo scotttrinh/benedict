@@ -2,8 +2,7 @@
 
 ;;; Commentary:
 
-;; The whole of this suite is about one promise, made by SPEC-001 7.3 and kept
-;; here rather than in each adapter:
+;; This suite tests one promise shared by all adapters:
 ;;
 ;;   A STREAM NEVER SIGNALS, AND ENDS IN EXACTLY ONE `:done' OR `:error'.
 ;;
@@ -35,8 +34,6 @@
 ;;   contract.  `benedict-session-abort' finalizes the open entry itself
 ;;   instead of waiting to hear back, so a terminal event from a cancelled
 ;;   stream would arrive after the turn it belongs to had closed.
-;;
-;; See SPEC-001 7.3, 8.1, 12.5, and D19.
 
 ;;; Code:
 
@@ -94,12 +91,6 @@ skim output that is sometimes real."
 (defun benedict-api-stream-test--finish (result)
   "Deliver RESULT to the current request as the transport's outcome."
   (funcall (plist-get (benedict-api-stream-test--call) :on-end) result))
-
-(ert-deftest benedict-api-stream-disables-invisible-http-retries ()
-  "A model attempt reaches the transport with retry disabled."
-  (benedict-api-stream-test--with-registrations
-    (benedict-api-stream-test--open (lambda (_event) nil))
-    (should (equal (plist-get (benedict-api-stream-test--call) :retry) 0))))
 
 ;;;; Opening a stream
 
@@ -243,7 +234,7 @@ service."
         (should-not (plist-get seen :api-key))))))
 
 (ert-deftest benedict-api-stream-prefers-the-credential-s-base-url ()
-  "SPEC-001 8.1: a credential may carry its own endpoint, and it wins."
+  "A credential may carry its own endpoint, and it wins."
   (benedict-api-stream-test--with-registrations
     (let ((seen nil))
       (cl-letf (((symbol-function 'benedict-auth-resolve)
@@ -328,7 +319,7 @@ reducer and can.  This is called from a stream, and cannot."
 ;;;; Failures that arrive mid-stream
 
 (ert-deftest benedict-api-stream-turns-a-parser-signal-into-a-terminal-error ()
-  "SPEC-001 D19.  A parser bug is visible rather than a session that hangs.
+  "A parser bug is visible rather than a session that hangs.
 The signal must not escape either: this runs inside a process filter,
 where nothing would catch it."
   (benedict-api-stream-test--with-registrations
@@ -350,7 +341,7 @@ where nothing would catch it."
                                   (plist-get event :message))))))))
 
 (ert-deftest benedict-api-stream-stops-at-the-first-terminal-event ()
-  "SPEC-001 7.3.  Whatever a parser produces after a terminal event is dropped."
+  "Whatever a parser produces after a terminal event is dropped."
   (benedict-api-stream-test--with-registrations
     (benedict-api-stream-test--collecting cell
       (benedict-api-stream-test--open
@@ -380,7 +371,7 @@ where nothing would catch it."
 (ert-deftest benedict-api-stream-reports-the-service-s-own-error-message ()
   "A 404 carries a message worth reading, and it is what the user gets.
 The body is the one recorded from the gateway, not a plausible-looking
-invention -- SPEC-001 12.5."
+invention."
   (benedict-api-stream-test--with-registrations
     (benedict-api-stream-test--collecting cell
       (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
@@ -454,12 +445,12 @@ stopped, and asking would log a cancellation that never happened."
       (benedict-api-stream-test--open (benedict-api-stream-test-handler cell))
       (benedict-api-stream-test--finish
        '(:status 429 :headers (("authorization" . "secret")) :body "private"
-         :error-data (:benedict-retry-http (:transient t :retry-after 3))))
+         :error-data (:benedict-retry (:transient t :delay 3))))
       (benedict-test-drain)
       (let ((event (benedict-api-stream-test--terminal
                     (benedict-api-stream-test-events cell))))
         (should (equal (plist-get event :error-data)
-                       '(:benedict-retry-http (:transient t :retry-after 3))))))))
+                       '(:benedict-retry (:transient t :delay 3))))))))
 
 (ert-deftest benedict-api-stream-reports-a-stream-that-ended-unfinished ()
   "A 2xx whose parser never produced a terminal event did not succeed.

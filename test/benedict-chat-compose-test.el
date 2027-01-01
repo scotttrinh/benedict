@@ -2,8 +2,7 @@
 
 ;;; Commentary:
 
-;; SPEC-004 sections 6.2 and 6.3: the compose buffer and the editable
-;; queued-messages buffer, driven through their key bindings.
+;; Exercise the compose and editable queue buffers through their key bindings.
 
 ;;; Code:
 

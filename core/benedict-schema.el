@@ -30,8 +30,6 @@
 ;; Every one of those produces a plist that looks correct under `equal' and
 ;; fails at request time, which is why the tests round-trip each fixture through
 ;; `json-serialize'.
-;;
-;; See SPEC-001 6.1.
 
 ;;; Code:
 

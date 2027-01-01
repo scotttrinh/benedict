@@ -5,8 +5,7 @@
 ;; This suite never opens a socket.  The framer is a pure function of bytes,
 ;; the request is a file curl would have read, and the outcome is a header dump
 ;; curl would have written, so all three are testable with no service and no
-;; credential -- which is what SPEC-001 12.5 requires of everything under
-;; test/.
+;; credential.
 ;;
 ;; The property tested hardest is CHUNK-SPLIT INVARIANCE.  A streaming parser
 ;; is correct on the chunking it happened to be developed against and wrong on
@@ -32,14 +31,6 @@
 ;;   `benedict-http-keeps-the-request-off-the-command-line' -- headers went to
 ;;   curl as process arguments, which puts a bearer token in `ps' output for
 ;;   every local user for as long as the request runs.
-;;
-;; And one corresponds to a decision rather than a defect:
-;; `benedict-http-does-not-retry-once-an-event-has-been-emitted' is SPEC-001
-;; D20.  Retrying a stream that has already delivered deltas appends the
-;; retried content on top of what the kernel accumulated, so the rule is not a
-;; policy the transport applies but an invariant it cannot violate.
-;;
-;; See SPEC-001 3.2, 7.4.1, 12.2, 12.5, D18, and D20.
 
 ;;; Code:
 
@@ -348,7 +339,7 @@ readable by every other process on the machine."
 (ert-deftest benedict-http-names-curl-when-it-cannot-be-found ()
   "A missing system dependency reports itself; it does not signal.
 
-SPEC-001 12.2: curl is a system dependency package.el has no vocabulary
+Curl is a system dependency package.el has no vocabulary
 for, so the failure has to name the binary and the variable that points
 at it."
   (benedict-http-test--quietly
@@ -436,112 +427,38 @@ Every other status carries its body, which is where an error message is."
   (let ((result (benedict-http-test--outcome 91 "" "" "")))
     (should (string-match-p "91" (plist-get result :error)))))
 
-;;;; Retry policy
+;;;; Finishing exactly once
 
 (defun benedict-http-test--request (&rest keys)
-  "Return a request struct with KEYS, defaulted for a retry decision.
-KEYS come first because a `cl-defstruct' constructor takes the first
-occurrence of a keyword, so anything after them would be a default that
-cannot be overridden."
-  (apply #'benedict-http--request-create
-         (append keys (list :url "https://example.invalid/" :method "POST"
-                            :attempt 0 :retry 2))))
+  "Return a request for a test URL with KEYS."
+  (apply #'benedict-http--request-create :url "https://example.invalid/" keys))
 
-(ert-deftest benedict-http-does-not-retry-once-an-event-has-been-emitted ()
-  "SPEC-001 D20.  A retry after a delta duplicates content into the transcript.
+(ert-deftest benedict-http-reports-transient-failures-immediately ()
+  "Streaming and ordinary requests deliver the first failure without a timer."
+  (dolist (send '(benedict-http-stream benedict-http-request))
+    (dolist (failure '((:status 503) (:error "connection failed" :reason process :exit 7)))
+      (let ((benedict-http-result-filter-functions nil)
+            delivered)
+        (cl-letf (((symbol-function 'benedict-http-available-p) (lambda () t))
+                  ((symbol-function 'benedict-http--start)
+                   (lambda (request) (benedict-http--sentinel request 'curl)))
+                  ((symbol-function 'process-status) (lambda (_) 'exit))
+                  ((symbol-function 'process-exit-status) (lambda (_) 7))
+                  ((symbol-function 'benedict-http--outcome) (lambda (&rest _) failure))
+                  ((symbol-function 'run-at-time) (lambda (&rest _) (ert-fail "Unexpected timer"))))
+          (funcall send "https://example.invalid/"
+                   :on-end (lambda (result) (push result delivered)))
+          (should (equal delivered (list failure))))))))
 
-Both requests here saw the same retryable failure; the only difference is
-that one had already handed the caller an event, and that is what makes
-its failure terminal."
-  (should (benedict-http--retry-delay (benedict-http-test--request)
-                                      '(:status 503 :headers nil)))
-  (should-not (benedict-http--retry-delay
-               (benedict-http-test--request :emitted t)
-               '(:status 503 :headers nil))))
-
-(ert-deftest benedict-http-retries-only-failures-that-could-differ ()
-  "Timeouts, rate limits, and 5xx are worth repeating; a 404 is not."
-  (let ((request (benedict-http-test--request)))
-    (dolist (status '(408 425 429 500 502 503 504))
-      (ert-info ((format "status %d" status))
-        (should (benedict-http--retry-delay request (list :status status)))))
-    (dolist (status '(200 201 400 401 403 404 422))
-      (ert-info ((format "status %d" status))
-        (should-not (benedict-http--retry-delay request (list :status status)))))))
-
-(ert-deftest benedict-http-retries-a-connection-failure-but-not-a-bad-certificate ()
-  "Retryable curl exits are the transport ones; a rejected certificate is not."
-  (let ((request (benedict-http-test--request)))
-    (dolist (exit '(6 7 28 35 52 56))
-      (ert-info ((format "exit %d" exit))
-        (should (benedict-http--retry-delay
-                 request (list :error "x" :reason 'process :exit exit)))))
-    (dolist (exit '(3 22 60 77))
-      (ert-info ((format "exit %d" exit))
-        (should-not (benedict-http--retry-delay
-                     request (list :error "x" :reason 'process :exit exit)))))))
-
-(ert-deftest benedict-http-stops-retrying-when-its-attempts-are-spent ()
-  (should-not (benedict-http--retry-delay
-               (benedict-http-test--request :attempt 2 :retry 2)
-               '(:status 503)))
-  (should-not (benedict-http--retry-delay
-               (benedict-http-test--request :retry 0)
-               '(:status 503))))
-
-(ert-deftest benedict-http-honors-retry-after-within-its-ceiling ()
-  "A service asking for a wait gets it, up to the point of appearing hung."
-  (let ((request (benedict-http-test--request))
-        (benedict-http-retry-max-seconds 20))
-    (should (= (benedict-http--retry-delay
-                request '(:status 429 :headers (("retry-after" . "3"))))
-               3))
-    (should (= (benedict-http--retry-delay
-                request '(:status 429 :headers (("retry-after" . "600"))))
-               20))))
-
-(ert-deftest benedict-http-falls-back-to-backoff-for-a-retry-after-date ()
-  "The HTTP-date form is legal; reading one as seconds means waiting decades."
-  (let* ((request (benedict-http-test--request))
-         (delay (benedict-http--retry-delay
-                 request '(:status 429
-                           :headers (("retry-after" . "Wed, 21 Oct 2026 07:28:00 GMT"))))))
-    (should (< delay benedict-http-retry-max-seconds))))
-
-(ert-deftest benedict-http-backs-off-with-jitter ()
-  "Delays grow with the attempt and are not identical across requests.
-Identical delays mean every request that failed on one rate limit comes
-back at the same instant."
-  (let ((first (benedict-http--backoff 0))
-        (later (benedict-http--backoff 3)))
-    (should (< first later))
-    (should (<= (/ benedict-http-retry-base-seconds 2) first))
-    (should (<= first benedict-http-retry-base-seconds)))
-  (should (> (length (delete-dups (mapcar (lambda (_) (benedict-http--backoff 4))
-                                          (number-sequence 1 20))))
-             1)))
-
-(ert-deftest benedict-http-retrying-restarts-instead-of-finishing ()
-  "A scheduled retry re-enters the request; the caller hears nothing yet."
-  (let ((ended nil)
-        (started 0)
-        (delay nil))
-    (benedict-http-test--quietly
-      (cl-letf* (((symbol-function 'run-at-time)
-                  (lambda (seconds _repeat function &rest _)
-                    (setq delay seconds)
-                    (funcall function)
-                    nil))
-                 ((symbol-function 'benedict-http--start)
-                  (lambda (_request) (cl-incf started))))
-        (benedict-http--schedule-retry
-         (benedict-http-test--request :on-end (lambda (_) (setq ended t)))
-         1.5 '(:status 503))))
-    (should (= started 1))
-    (should (= delay 1.5))
-    (should-not ended)))
-
-;;;; Finishing exactly once
+(ert-deftest benedict-http-does-not-rearm-timeout-after-synchronous-completion ()
+  "The sentinel can finish a request while Emacs is writing the body."
+  (let ((request (benedict-http-test--request :process 'curl :timeout 10)))
+    (cl-letf (((symbol-function 'process-send-string)
+               (lambda (_process _body) (benedict-http--finish request '(:status 503))))
+              ((symbol-function 'process-live-p) (lambda (_) nil))
+              ((symbol-function 'run-at-time) (lambda (&rest _) (ert-fail "Unexpected timer"))))
+      (benedict-http--send-body request 'curl "{}")
+      (should (benedict-http--request-finished request)))))
 
 (ert-deftest benedict-http-result-filters-compose-before-delivery ()
   "Each filter sees the prior result and the caller sees only the final value."
@@ -557,7 +474,7 @@ back at the same instant."
     (should (equal delivered '(:status 503 :first t :second t)))))
 
 (ert-deftest benedict-http-calls-its-callback-exactly-once ()
-  "The stream contract of SPEC-001 7.3 rests on this one being true."
+  "A second completion cannot deliver another terminal result."
   (let* ((calls 0)
          (request (benedict-http-test--request
                    :on-end (lambda (_result) (cl-incf calls)))))

@@ -56,7 +56,7 @@
                                         :parameters '((x :type notatype))
                                         :handler #'ignore)
                   :type 'benedict-schema-error)
-    ;; SPEC-001 D8: a missing :type is an error, not an open schema.
+    ;; A missing :type is an error, not an open schema.
     (should-error (benedict-tool-create :id 'benedict-test-a
                                         :parameters '((x :description "no type"))
                                         :handler #'ignore)

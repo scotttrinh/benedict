@@ -33,8 +33,6 @@
 ;; They are never `if provider-is-x' branches inside an adapter -- that is the
 ;; thing this split exists to prevent.  When a new service needs a behavior no
 ;; flag expresses, add a flag.
-;;
-;; See SPEC-001 7.
 
 ;;; Code:
 
@@ -107,7 +105,7 @@ reasoning.  Opaque payloads are left out of `:bytes'.  Call through
 (defun benedict-api-register (api)
   "Add API to the registry, replacing any API with the same id.  Return API.
 Signal `benedict-provider-error' when API is not a `benedict-api'.
-Replacement makes extension reloads idempotent; see SPEC-001 9.2."
+Replacement makes extension reloads idempotent."
   (unless (benedict-api-p api)
     (signal 'benedict-provider-error (list "Not an API" api)))
   (puthash (benedict-api-id api) api benedict-api--registry)
@@ -238,9 +236,8 @@ Return non-nil when a provider was removed."
 (eval-and-compile
   (defun benedict-provider--rename-keys (body)
     "Return BODY with `:models' and `:stream' renamed to their slot keys.
-Used by `benedict-defprovider' so the definition surface keeps the short
-names given in SPEC-001 7.2 while the slots keep collision-free
-accessors."
+Used by `benedict-defprovider' to keep the public keywords short while
+avoiding collisions between slot accessors and provider functions."
     (let ((out nil)
           (rest body))
       (while rest
@@ -390,7 +387,7 @@ model."
 ;;;; Reaching a provider
 
 ;; This is the entire interface between the kernel and everything that talks to
-;; a service.  The kernel knows the normalized event vocabulary of SPEC-001 7.3
+;; a service.  The kernel knows the normalized event vocabulary
 ;; and nothing else -- not HTTP, not SSE, not any wire shape.
 
 (defun benedict-provider-stream (model request handler)
@@ -409,7 +406,7 @@ A filter may add `:response-meta', a plist the kernel records in the metadata
 of the assistant entry answering this request.  Keys the kernel owns are
 ignored.
 
-HANDLER receives event plists in the vocabulary of SPEC-001 7.3:
+HANDLER receives normalized event plists:
 
   (:type :start)
   (:type :block-start :index 0 :block-type text)
