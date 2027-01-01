@@ -566,5 +566,198 @@
               (should-not (benedict-retry-pending-p session)))
           (benedict-retry-uninstall))))))
 
+(ert-deftest benedict-budget-soft-threshold-accepts-ratio-or-tokens ()
+  "Floats scale with the window; integers are fixed token counts."
+  (dolist (case '((0.5 1000 500.0) (0.5 3000 1500.0) (1.0 1000 1000.0)
+                  (1 1000 1) (120000 1000 120000) (800 3000 800)))
+    (let ((benedict-budget-soft-ratio (car case)))
+      (should (equal (benedict-budget-soft-threshold (cadr case)) (nth 2 case)))
+      (should (benedict-budget-estimate (list :model (benedict-test-model))))))
+  (dolist (invalid (list nil 0 -1 0.0 -0.5 1.5 120000.0 0.0e+NaN 1.0e+INF
+                         -1.0e+INF "0.7" 'half))
+    (let ((benedict-budget-soft-ratio invalid))
+      (should-error (benedict-budget-soft-threshold 1000) :type 'benedict-budget-exhausted)
+      (should-error (benedict-budget-estimate (list :model (benedict-test-model)))
+                    :type 'benedict-budget-exhausted)
+      (should-error (benedict-budget-context-stats (benedict-session-create))
+                    :type 'benedict-budget-exhausted))))
+
+(ert-deftest benedict-budget-integer-threshold-drives-warning ()
+  "The preparation guard warns at an explicit token threshold."
+  (dolist (case '((1000 t) (5000 nil)))
+    (benedict-test-with-clean-registries
+      (benedict-test-with-manual-defer
+        (let* ((benedict-budget-output-reserve 0)
+               (benedict-budget-soft-ratio (car case))
+               (session (benedict-test-session '(((:text "ok"))) :tools nil
+                                               :system-prompt (make-string 2000 ?p))))
+          (setf (benedict-model-context-window (benedict-session-model session)) 100000)
+          (benedict-budget-attach session)
+          (benedict-session-submit session "go")
+          (benedict-test-drain)
+          (should-not (benedict-session-last-error session))
+          (should (eq (cadr case)
+                      (and (seq-some (lambda (entry)
+                                       (string-match-p "warning:" (benedict-entry-text entry)))
+                                     (benedict-session-path session))
+                           t))))))))
+
+(defun benedict-budget-test--pick (stats &rest keys)
+  "Return the values of KEYS in STATS, requiring that each key is present."
+  (mapcar (lambda (key)
+            (should (plist-member stats key))
+            (plist-get stats key))
+          keys))
+
+(defun benedict-budget-test--estimate (session)
+  "Return the estimate for SESSION's current reconstructed context."
+  (benedict-budget-estimate
+   (list :entries (benedict-compact-context-path session)
+         :system-prompt (benedict-session-system-prompt session)
+         :tools (benedict-session-tool-list session)
+         :model (benedict-session-model session)
+         :session session)))
+
+(ert-deftest benedict-budget-stats-estimate-without-usage ()
+  "Without provider usage, stats estimate context and fall back on the window."
+  (benedict-test-with-clean-registries
+    (let* ((benedict-budget-context-fallback-window 20000)
+           (benedict-budget-output-reserve 100)
+           (benedict-budget-soft-ratio 0.5)
+           (benedict-budget-tool-turn-limit 7)
+           (session (benedict-session-create :system-prompt "be brief")))
+      (benedict-deftool budget-stats-tool :parameters nil :sync t
+        :handler (lambda (_) (benedict-tool-result :content "ok")))
+      (setf (benedict-session-tool-selection session) '(budget-stats-tool))
+      (benedict-session-append session (benedict-test-entry 'user "hello"))
+      (benedict-session-append session (benedict-test-entry 'assistant "hi"))
+      (let* ((stats (benedict-budget-context-stats session))
+             (used (plist-get (benedict-budget-test--estimate session) :input)))
+        (should (equal (benedict-budget-test--pick
+                        stats :used :reserve :window :ratio :source :unknown-window-p
+                        :soft-threshold :above-soft-p)
+                       (list used 100 20000 (/ (float used) 20000) 'estimate t 10000.0 nil)))
+        (should (equal (benedict-budget-test--pick
+                        stats :input :cache-read :cache-write :output :cost)
+                       '(nil nil nil nil nil)))
+        (should (equal (benedict-budget-test--pick
+                        stats :total-input :total-output :total-cache-read
+                        :total-cache-write :tool-turns :tool-turn-limit)
+                       '(0 0 0 0 0 7))))
+      (setf (benedict-session-model session) (benedict-test-model))
+      (setf (benedict-model-context-window (benedict-session-model session)) nil)
+      (should (equal (benedict-budget-test--pick (benedict-budget-context-stats session)
+                                                 :window :unknown-window-p)
+                     '(20000 t))))))
+
+(ert-deftest benedict-budget-stats-provider-usage-totals-and-cost ()
+  "Stats report the latest usage and sum usage and cost over the branch."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (let* ((benedict-budget-soft-ratio 0.5)
+             (benedict-budget-tool-turn-limit 5)
+             (session (benedict-test-session
+                       '(((:text "one") (:done :reason stop
+                                         :usage (:input 100000 :output 20000
+                                                 :cache-read 300000 :cache-write 40000)))
+                         ((:tool-call budget-stats-tool nil)
+                          (:done :reason tool-use
+                                 :usage (:input 200000 :output 100000
+                                         :cache-read 150000 :cache-write 50000)))
+                         ((:text "unmeasured")))
+                       :tools nil))
+             (model (benedict-session-model session)))
+        (benedict-deftool budget-stats-tool :parameters nil :sync t
+          :handler (lambda (_) (benedict-tool-result :content "ok")))
+        (setf (benedict-session-tool-selection session) '(budget-stats-tool)
+              (benedict-model-context-window model) 1000000
+              (benedict-model-cost model) '(:input 2 :output 10 :cache-read 0.5 :cache-write 4))
+        (benedict-session-submit session "first")
+        (benedict-test-drain)
+        (let ((first (benedict-session-head session)))
+          (should-not (plist-get (benedict-budget-context-stats session) :above-soft-p))
+          (benedict-session-submit session "second")
+          (benedict-test-drain)
+          (let ((stats (benedict-budget-context-stats session)))
+            (should (equal (benedict-budget-test--pick
+                            stats :used :window :ratio :source :unknown-window-p
+                            :soft-threshold :above-soft-p)
+                           '(500000 1000000 0.5 provider nil 500000.0 t)))
+            (should (equal (benedict-budget-test--pick
+                            stats :input :cache-read :cache-write :output)
+                           '(200000 150000 50000 100000)))
+            (should (equal (benedict-budget-test--pick
+                            stats :total-input :total-output :total-cache-read
+                            :total-cache-write :tool-turns :tool-turn-limit)
+                           '(300000 120000 450000 90000 1 5)))
+            (should (floatp (plist-get stats :cost)))
+            (should (< (abs (- (plist-get stats :cost) 2.385)) 1e-9)))
+          (benedict-session-fork session first)
+          (should (= 100000 (plist-get (benedict-budget-context-stats session) :total-input)))
+          (setf (benedict-model-cost model) nil)
+          (should (equal (benedict-budget-test--pick (benedict-budget-context-stats session)
+                                                     :cost)
+                         '(nil)))
+          (setf (benedict-session-model session) nil)
+          (should (equal (benedict-budget-test--pick (benedict-budget-context-stats session)
+                                                     :used :source :window :unknown-window-p)
+                         (list 460000 'provider benedict-budget-context-fallback-window t))))))))
+
+(ert-deftest benedict-budget-stats-follow-compaction ()
+  "Compaction drops to an estimate until a later turn reports usage."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir store-dir
+      (benedict-test-with-manual-defer
+        (let* ((benedict-compact-preserve-entries 1)
+               (script (benedict-provider-fake-script
+                        '(((:text "one") (:done :reason stop :usage (:input 50000 :output 100)))
+                          ((:text "two") (:done :reason stop :usage (:input 60000 :output 200)))
+                          ((:text "summary"))
+                          ((:text "three") (:done :reason stop :usage (:input 900 :output 100)))
+                          ((:text "second summary")))))
+               (model (benedict-provider-fake-model script :id "stats" :context-window 100000))
+               (session (benedict-store-new-session :directory store-dir :model model
+                                                    :setup #'benedict-compact-attach))
+               (stats (lambda (&rest keys)
+                        (apply #'benedict-budget-test--pick
+                               (benedict-budget-context-stats session) keys)))
+               status observed)
+          (setf (benedict-model-cost model) '(:input 10 :output 10))
+          (unwind-protect
+              (progn
+                (dolist (input '("first" "second"))
+                  (benedict-session-submit session input)
+                  (benedict-test-drain))
+                (should (equal (funcall stats :source :used) '(provider 60200)))
+                (benedict-compact-start session (lambda (value) (setq status value)))
+                (benedict-test-drain)
+                (should (eq (car status) 'success))
+                (should (seq-some #'benedict-entry-assistant-p
+                                  (benedict-compact-context-path session)))
+                (let ((compacted (benedict-budget-context-stats session)))
+                  (should (equal (benedict-budget-test--pick compacted :source :used :input)
+                                 (list 'estimate
+                                       (plist-get (benedict-budget-test--estimate session) :input)
+                                       nil)))
+                  (should (< (plist-get compacted :used) 60200))
+                  (should (equal (benedict-budget-test--pick compacted :total-input :total-output)
+                                 '(110000 300)))
+                  (should (< (abs (- (plist-get compacted :cost) 1.103)) 1e-9)))
+                ;; Global observers run before the store publishes the entry.
+                (add-hook 'benedict-entry-end-functions
+                          (lambda (_session entry)
+                            (when (benedict-entry-assistant-p entry)
+                              (setq observed (funcall stats :source :used :total-input)))))
+                (benedict-session-submit session "third")
+                (benedict-test-drain)
+                (should (equal observed '(provider 1000 110900)))
+                (should (equal (funcall stats :source :used :total-input)
+                               '(provider 1000 110900)))
+                (benedict-compact-start session (lambda (value) (setq status value)))
+                (benedict-test-drain)
+                (should (eq (car status) 'success))
+                (should (equal (funcall stats :source :total-input) '(estimate 110900))))
+            (benedict-store-close-session session)))))))
+
 (provide 'benedict-budget-test)
 ;;; benedict-budget-test.el ends here

@@ -28,18 +28,33 @@ This inexpensive check does not validate metadata or establish provenance."
               (benedict-entry-meta-member entry :benedict-store-compaction))
             (benedict-session-path session)))
 
+(defun benedict-compact--store (session)
+  "Return SESSION's store when its path may contain a summary, or nil."
+  (let ((store (and (benedict-compact-summary-candidate-p session)
+                    (benedict-store-for-session session))))
+    (and (benedict-store-p store)
+         (eq (benedict-store-transcript store) (benedict-session-transcript session))
+         store)))
+
 (defun benedict-compact-history-path (session)
   "Return SESSION's selected source history, including compacted entries.
 Summary entries are omitted and source entries appear once.  For an unstored
 session, return its ordinary path without interpreting summary metadata.
+Entries appended after the published head but not yet persisted, as seen by
+global `benedict-entry-end-functions', are included at the end.
 Signal `benedict-store-error' for invalid stored history."
-  (let ((store (and (benedict-compact-summary-candidate-p session)
-                    (benedict-store-for-session session))))
-    (if (and (benedict-store-p store)
-             (eq (benedict-store-transcript store) (benedict-session-transcript session)))
-        (benedict-store-transcript-history (benedict-store-validated-transcript store)
-                                             (benedict-session-head session))
-      (benedict-session-path session))))
+  (if-let* ((store (benedict-compact--store session)))
+      (let* ((tree (benedict-store-validated-transcript store))
+             (head (benedict-session-head session))
+             (published (benedict-transcript-head tree))
+             (pending (and published
+                           (not (benedict-transcript-entry tree head))
+                           (cdr (cl-member published (benedict-session-path session)
+                                           :key #'benedict-entry-id :test #'equal)))))
+        (if pending
+            (append (benedict-store-transcript-history tree published) pending)
+          (benedict-store-transcript-history tree head)))
+    (benedict-session-path session)))
 
 (defun benedict-compact--reconstruct (entries session)
   "Reconstruct published summary branches in ENTRIES for SESSION.
@@ -125,6 +140,21 @@ not modified.  In an unstored session, return the ordinary context path."
   (benedict-compact--reconstruct
    (seq-filter #'benedict-entry-context-p (benedict-session-path session)) session))
 
+(defun benedict-compact-context-since-summary (session)
+  "Return SESSION's context entries recorded after its latest summary.
+Entries a summary retains from before compaction are excluded, although
+`benedict-compact-context-path' places them after that summary.  Without a
+validated summary, return the ordinary context path.  Signal
+`benedict-store-error' for invalid stored history."
+  (let ((tree (when-let* ((store (benedict-compact--store session)))
+                (benedict-store-validated-transcript store)))
+        recent)
+    (dolist (entry (benedict-session-path session))
+      (let ((stored (and tree (benedict-transcript-entry tree (benedict-entry-id entry)))))
+        (cond ((and stored (benedict-compact--marker stored)) (setq recent nil))
+              ((benedict-entry-context-p entry) (push entry recent)))))
+    (nreverse recent)))
+
 (defun benedict-compact-context-history (session)
   "Return SESSION's applicable context entries in chronological source order.
 Only entries present in the reconstructed context are included; summary entries
@@ -198,6 +228,30 @@ individual prefix that cannot fit is refused, never silently truncated."
            (and (integerp window) (> window 0)
                 (<= (+ bytes (string-bytes benedict-compact--instruction))
                     (/ window 2)))))))
+
+(defvar benedict-compact-state-change-functions nil
+  "Functions called when compaction starts or ends, with (SESSION ACTIVE-P).
+ACTIVE-P is t once `benedict-compact-start' has begun a compaction and nil
+when that compaction succeeds, is cancelled, or fails, including when opening
+its stream signals.  `benedict-compact-active-p' already reflects ACTIVE-P,
+and a published summary is already SESSION's head.  The end notification
+precedes the completion callback.  Refused starts notify nobody.  Return
+values are ignored.  An error in one function is reported as a warning and
+does not prevent later functions from running.")
+
+(defun benedict-compact-active-p (session)
+  "Return non-nil when SESSION has a compaction in flight."
+  (and (benedict-session-get session :benedict-compact-cancel) t))
+
+(defun benedict-compact--notify (session active)
+  "Announce to observers that SESSION's compaction state is now ACTIVE.
+Isolate each observer so that one failure cannot skip the rest."
+  (let ((benedict-current-session session))
+    (dolist (function (benedict-session-hook-functions
+                       session 'benedict-compact-state-change-functions))
+      (condition-case err
+          (funcall function session active)
+        (error (display-warning 'benedict-compact (error-message-string err)))))))
 
 (defun benedict-compact-cancel (session)
   "Mutate SESSION by cancelling pending compaction, leaving history untouched.
@@ -281,6 +335,7 @@ and store errors may also signal.  Attach with `benedict-compact-attach' first."
                   (when active
                     (setq active nil)
                     (benedict-session-put session :benedict-compact-cancel nil)
+                    (benedict-compact--notify session nil)
                     (funcall callback status)))
                 (cancel ()
                   (when active
@@ -328,12 +383,16 @@ and store errors may also signal.  Attach with `benedict-compact-attach' first."
                                (finish (list 'success summary))))
                          (error (finish (list 'error err)))))))))
       (benedict-session-put session :benedict-compact-cancel #'cancel)
-      (condition-case err
-          (setq cancel-stream
-                (benedict-provider-stream model request #'event))
-        (error (benedict-session-put session :benedict-compact-cancel nil)
-               (setq active nil)
-               (signal (car err) (cdr err))))
+      (benedict-compact--notify session t)
+      (when active
+        (condition-case err
+            (setq cancel-stream
+                  (benedict-provider-stream model request #'event))
+          (error (when active
+                   (benedict-session-put session :benedict-compact-cancel nil)
+                   (setq active nil)
+                   (benedict-compact--notify session nil))
+                 (signal (car err) (cdr err)))))
       #'cancel)))
 
 (defun benedict-compact-attach (session &optional _root _settings)

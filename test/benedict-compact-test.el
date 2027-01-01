@@ -868,5 +868,143 @@
             (when stored-session (benedict-store-close-session stored-session))
             (delete-directory root t)))))))
 
+(defmacro benedict-compact-test--with-observed (turns &rest body)
+  "Run BODY with a stored SESSION, its model replaying TURNS.
+CHANGES collects (ACTIVE-P OBSERVED-P) for each state change, newest first."
+  (declare (indent 1))
+  `(benedict-test-with-clean-registries
+     (benedict-test-with-store-dir store-dir
+       (benedict-test-with-manual-defer
+         (let* ((benedict-compact-preserve-entries 1)
+                (model (benedict-provider-fake-model
+                        (benedict-provider-fake-script ,turns) :id "observed"))
+                (session (benedict-store-new-session
+                          :directory store-dir :model model
+                          :setup #'benedict-compact-attach))
+                changes)
+           (unwind-protect
+               (progn
+                 (add-hook 'benedict-compact-state-change-functions
+                           (lambda (current active)
+                             (should (eq current session))
+                             (push (list active (and (benedict-compact-active-p current) t))
+                                   changes)
+                             'ignored))
+                 ,@body)
+             (benedict-store-close-session session)))))))
+
+(ert-deftest benedict-compact-state-changes-on-every-outcome ()
+  "Each started compaction reports one start and one end, however it ends."
+  (dolist (case '((success success ((:text "summary")))
+                  (cancel cancelled ((:text "summary")))
+                  (thunk cancelled ((:text "summary")))
+                  (detach cancelled ((:text "summary")))
+                  (failure error ((:error :reason error :message "failure")))
+                  (invalid error ((:tool-call dangerous nil)))
+                  (store error ((:text "summary")))))
+    (pcase-let ((`(,outcome ,expected ,turn) case))
+      (benedict-compact-test--with-observed (list turn)
+        (let (result cancel observed-by-callback)
+          (benedict-compact-test--append session 'user "old")
+          (benedict-compact-test--append session 'user "tail")
+          (should-not (benedict-compact-active-p session))
+          (setq cancel (benedict-compact-start
+                        session (lambda (status)
+                                  (setq result status observed-by-callback changes))))
+          (should (benedict-compact-active-p session))
+          (should (equal changes '((t t))))
+          (should-error (benedict-compact-start session #'ignore)
+                        :type 'benedict-compact-error)
+          (should (equal changes '((t t))))
+          (pcase outcome
+            ('cancel (should (benedict-compact-cancel session)))
+            ('thunk (funcall cancel))
+            ('detach (benedict-compact-detach session)))
+          (if (eq outcome 'store)
+              (cl-letf (((symbol-function 'benedict-store-publish-summary)
+                         (lambda (&rest _) (signal 'benedict-store-error '("no")))))
+                (benedict-test-drain))
+            (benedict-test-drain))
+          (should (eq (car result) expected))
+          (should-not (benedict-compact-active-p session))
+          (should (equal changes '((nil nil) (t t))))
+          (should (equal observed-by-callback changes))
+          (funcall cancel)
+          (should-not (benedict-compact-cancel session))
+          (should (equal changes '((nil nil) (t t)))))))))
+
+(ert-deftest benedict-compact-state-changes-for-synchronous-streams ()
+  "Startup refusal is silent; synchronous completion or failure still pairs."
+  (benedict-compact-test--with-observed nil
+    (should-not (benedict-compact-cancel session))
+    (should-error (benedict-compact-start session #'ignore) :type 'benedict-compact-error)
+    (should-not changes)
+    (benedict-compact-test--append session 'user "old")
+    (benedict-compact-test--append session 'user "tail")
+    (dolist (complete '(nil t))
+      (dolist (fail '(nil t))
+        (when (or complete fail)
+          (setq changes nil)
+          (cl-letf (((symbol-function 'benedict-provider-stream)
+                     (lambda (_model _request handler)
+                       (when complete (funcall handler '(:type :error :reason error)))
+                       (when fail (error "Stream failed"))
+                       nil)))
+            (if fail
+                (should-error (benedict-compact-start session #'ignore))
+              (benedict-compact-start session #'ignore)))
+          (should-not (benedict-compact-active-p session))
+          (should (equal changes '((nil nil) (t t)))))))))
+
+(ert-deftest benedict-compact-state-observer-cannot-wedge-compaction ()
+  "A failing observer is contained, and cancelling at start sends nothing."
+  (benedict-compact-test--with-observed '(((:text "summary")))
+    (let ((script (benedict-provider-fake-script-of model)) result)
+      (benedict-compact-test--append session 'user "old")
+      (benedict-compact-test--append session 'user "tail")
+      (let ((canceller (benedict-session-add-hook
+                        session 'benedict-compact-state-change-functions
+                        (lambda (current active)
+                          (when active (benedict-compact-cancel current))))))
+        (benedict-compact-start session (lambda (status) (setq result status)))
+        (benedict-session-remove-hook session 'benedict-compact-state-change-functions
+                                      canceller))
+      (should (equal result '(cancelled)))
+      (should-not (benedict-provider-fake-requests script))
+      (should (equal changes '((nil nil) (t t))))
+      (benedict-session-add-hook session 'benedict-compact-state-change-functions
+                                 (lambda (&rest _) (error "Observer failed")))
+      (cl-letf (((symbol-function 'display-warning) #'ignore))
+        (benedict-compact-start session (lambda (status) (setq result status)))
+        (benedict-test-drain))
+      (should (eq (car result) 'success))
+      (should-not (benedict-compact-active-p session)))))
+
+(ert-deftest benedict-compact-state-observer-error-spares-later-observers ()
+  "A failing observer does not hide start or end from later observers."
+  (dolist (failing-on '((nil) (t) (t nil)))
+    (benedict-compact-test--with-observed '(((:text "summary")))
+      (let (seen warnings result)
+        (benedict-compact-test--append session 'user "old")
+        (benedict-compact-test--append session 'user "tail")
+        (benedict-session-add-hook
+         session 'benedict-compact-state-change-functions
+         (lambda (_current active)
+           (when (memq active failing-on) (error "Observer failed")))
+         -10)
+        (benedict-session-add-hook
+         session 'benedict-compact-state-change-functions
+         (lambda (current active)
+           (push (list active (and (eq current session) (eq benedict-current-session session)))
+                 seen))
+         10)
+        (cl-letf (((symbol-function 'display-warning)
+                   (lambda (_type message &rest _) (push message warnings))))
+          (benedict-compact-start session (lambda (status) (setq result status)))
+          (benedict-test-drain))
+        (should (eq (car result) 'success))
+        (should (equal (reverse seen) '((t t) (nil t))))
+        (should (equal warnings (make-list (length failing-on) "Observer failed")))))))
+
 (provide 'benedict-compact-test)
 ;;; benedict-compact-test.el ends here

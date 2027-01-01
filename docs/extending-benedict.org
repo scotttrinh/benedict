@@ -36,7 +36,9 @@ Change defaults in your Emacs configuration, for example:
 
 These settings apply to subsequent checks, including existing distro sessions.
 Use positive integers for the tool limit and fallback window, a nonnegative
-integer for the reserve, and a ratio greater than zero and at most one.
+integer for the reserve, and for the soft threshold either a float ratio
+greater than 0.0 and at most 1.0 or a positive integer token count such as
+120000.  Use 1.0 for the whole window; the integer 1 means one token.
 
 * Project associations in conversation history
 
