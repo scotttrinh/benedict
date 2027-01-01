@@ -171,14 +171,18 @@ Signal `benedict-skills-malformed' for missing or invalid metadata."
   "Refresh and return SESSION's available Agent Skills.
 
 Project skills in ROOT/.agents/skills take deterministic precedence over user
-skills with the same name.  A detached session discovers only user skills.
-Within one source, lexically first directories win.
-Malformed entries are omitted and reported by `benedict-skills-errors'."
+skills with the same name.  A session without a project discovers only user
+skills.  An attached session uses the user directories captured at attachment;
+an unattached session resolves them at discovery.  Within one source, lexically
+first directories win.  Malformed entries are omitted and reported by
+`benedict-skills-errors'."
   (let* ((state (benedict-skills--state session))
          (root (benedict-session-get session :benedict-project-root))
          (roots (benedict-sources--skill-roots
-                 root (or (benedict-session-get session :benedict-skills-user-directory)
-                          benedict-skills-user-directory)))
+                 root (or (benedict-session-get session :benedict-skills-user-roots)
+                          (benedict-sources--user-skill-roots
+                           (or (benedict-session-get session :benedict-skills-user-directory)
+                               benedict-skills-user-directory)))))
          (catalogs (mapcar (lambda (source)
                              (benedict-skills--scan-directory (cdr source) (car source)))
                            roots))
@@ -724,16 +728,20 @@ The exact canonical path is added for terminal approval review."
     (funcall next invocation)))
 
 (defun benedict-skills-attach (session root settings)
-  "Attach Agent Skill discovery to SESSION using durable SETTINGS.
+  "Mutate SESSION to attach Agent Skill discovery using durable SETTINGS.
 
 ROOT is the captured project directory, or nil for user skills only.  SETTINGS
-accepts `:selected', a list of names, and `:user-directory'.  Restore a durable
-selection only when its current definition remains at its recorded directory;
-missing or relocated definitions remain inactive historical data.  Return SESSION."
+accepts `:selected', a list of names, and `:user-directory'.  Resolve user
+skill directories at attachment; project skills follow the current association.
+Restore a durable selection only when its current definition remains at its
+recorded directory; missing or relocated definitions remain inactive historical
+data.  Return SESSION."
   (unless (benedict-session-get session :benedict-project-root)
     (benedict-session-put session :benedict-project-root root))
-  (benedict-session-put session :benedict-skills-user-directory
-                        (or (plist-get settings :user-directory) benedict-skills-user-directory))
+  (benedict-session-put
+   session :benedict-skills-user-roots
+   (benedict-sources--user-skill-roots
+    (or (plist-get settings :user-directory) benedict-skills-user-directory)))
   (benedict-skills-discover session)
   (benedict-skills--refresh session)
   (dolist (name (plist-get settings :selected))
@@ -762,6 +770,7 @@ missing or relocated definitions remain inactive historical data.  Return SESSIO
   (benedict-session-remove-hook session 'benedict-tool-dispatch-functions
                                 #'benedict-skills--route-resource)
   (benedict-session-put session benedict-skills--state-key nil)
+  (benedict-session-put session :benedict-skills-user-roots nil)
   session)
 
 (defun benedict-skills--tool-result (thunk)

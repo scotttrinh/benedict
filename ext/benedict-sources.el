@@ -26,14 +26,18 @@ Signal a file error if an existing rules file cannot be read."
         (insert-file-contents file)
         (buffer-substring-no-properties (point-min) (point-max))))))
 
-(defun benedict-sources--skill-roots (root user-directory)
-  "Return (SOURCE . DIRECTORY) pairs in decreasing order of precedence.
-ROOT is the associated project or nil.  USER-DIRECTORY replaces both defaults."
+(defun benedict-sources--user-skill-roots (user-directory)
+  "Return user skill source pairs in precedence order.
+USER-DIRECTORY replaces both default directories when non-nil."
+  (if user-directory
+      (list (cons 'user (expand-file-name user-directory)))
+    (list (cons 'user (benedict-sources--config "skills/"))
+          (cons 'user (expand-file-name "~/.agents/skills/")))))
+
+(defun benedict-sources--skill-roots (root user-roots)
+  "Return skill source pairs for project ROOT and ordered USER-ROOTS."
   (append (when root (list (cons 'project (expand-file-name ".agents/skills/" root))))
-          (if user-directory
-              (list (cons 'user user-directory))
-            (list (cons 'user (benedict-sources--config "skills/"))
-                  (cons 'user (expand-file-name "~/.agents/skills/"))))))
+          user-roots))
 
 (defun benedict-sources--project-instructions (root directory)
   "Return (ORIGIN . TARGET) pairs from canonical ROOT to DIRECTORY.
