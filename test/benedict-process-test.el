@@ -459,7 +459,7 @@
       (benedict-session-note session "Mutate the transcript")
       (benedict-session-put session :mutable-property '(changed state))
       (benedict-session-add-hook session 'benedict-entry-end-functions #'ignore 17)
-      (setf (benedict-session-follow-up-queue session) '("later"))
+      (benedict-session-follow-up session "later")
       (should (equal (plist-get (benedict-process-inspect session job-id) :job-id)
                      job-id))
       (benedict-process-wait session job-id (lambda (value) (setq waited value)))

@@ -32,8 +32,6 @@
 ;; no compaction strategy, and it never touches the filesystem.  Each of those
 ;; is a hook subscriber.  The hook variables themselves live in
 ;; `benedict-session', which owns the scoping mechanism they run through.
-;;
-;; See SPEC-001 4.2, 4.3, and 6.
 
 ;;; Code:
 
@@ -110,8 +108,7 @@ invalidates it while unrelated sessions cannot."
                         (not (memq reason '(error aborted)))
                         (= terminal-epoch
                            (benedict-session-terminal-epoch session))
-                        (or (benedict-session-steer-queue session)
-                            (benedict-session-follow-up-queue session)))
+                        (benedict-session-queued-p session))
                (benedict-core--advance session)))))
 
 
@@ -344,9 +341,8 @@ Return ENTRY."
 
 ;;;; Lifecycle
 
-;; These four are named for the session rather than for this file because
-;; SPEC-001 4.1 publishes them under those names: they are the session's
-;; verbs, and it is only their implementation that belongs with the reducer.
+;; These operations belong to the public session API, but their
+;; implementations live here because they drive the reducer.
 
 (defun benedict-session-submit (session input)
   "Submit INPUT to SESSION and start a run.  Return the session state.
@@ -494,8 +490,7 @@ cleanup."
       (cl-incf (benedict-session-terminal-epoch session))
       (when (and (not (memq (benedict-session-stop-reason session)
                             '(error aborted)))
-                 (or (benedict-session-steer-queue session)
-                     (benedict-session-follow-up-queue session)))
+                 (benedict-session-queued-p session))
         (benedict-core--defer-idle
          session (benedict-session-terminal-epoch session)
          (benedict-session-stop-reason session))))
@@ -1094,16 +1089,10 @@ filter."
 Steering drains first; follow-ups are considered only when steering had
 nothing, since a steering message has already kept the run alive and the
 follow-up can wait for the next boundary.  How much is taken from a queue
-is `benedict-queue-drain-mode'."
-  (or (benedict-core--drain-queue session 'steer)
-      (benedict-core--drain-queue session 'follow-up)))
-
-(defun benedict-core--drain-queue (session which)
-  "Drain SESSION's `steer' or `follow-up' queue, as WHICH names.
-Return non-nil when at least one message was taken, having run
-`benedict-queue-change-functions' once the taken content is appended."
+is `benedict-queue-drain-mode'.  Run `benedict-queue-change-functions'
+once the taken content is appended."
   (when-let* ((taken (benedict-session--queue-take
-                      session which (eq benedict-queue-drain-mode 'all))))
+                      session (eq benedict-queue-drain-mode 'all))))
     (unwind-protect
         (dolist (content taken)
           (benedict-core--emit-user-entry session content))

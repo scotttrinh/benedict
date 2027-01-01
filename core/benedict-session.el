@@ -14,14 +14,10 @@
 ;; tools it may call, its queues, and its hooks.  It is the thing every hook
 ;; receives and every extension scopes itself to.
 ;;
-;; The hook variables of SPEC-001 4.4 are defined here rather than in
-;; `benedict-core' -- a refinement of the module map in 3.2, made because every
-;; hook is scoped by a session and the scoping mechanism is this file's.
-;; Putting the variables with the reducer that fires them would mean the session
-;; could not announce a fork without requiring the reducer, and the reducer
-;; already requires the session.  Firing a hook is not owning it.  Nothing is
-;; lost for a reader: SPEC-001 10.2 makes `apropos' on "benedict-.*-functions"
-;; the way these are found, and it does not care which file they live in.
+;; Hook variables live here because the session owns hook scoping.  If they
+;; lived in `benedict-core', announcing a fork would require loading the
+;; reducer, which already depends on this module.  To find the hooks, run
+;; `apropos' with the pattern "benedict-.*-functions".
 ;;
 ;; Two scoping mechanisms, because one image holds several sessions and a
 ;; project-local extension loaded for one project must not intercept tool calls
@@ -44,8 +40,6 @@
 ;; asynchronous dispatch is fragile.  Extension callbacks that outlive a hook
 ;; invocation must capture their SESSION lexically; this dynamic binding does
 ;; not follow arbitrary timers created by extension code.
-;;
-;; See SPEC-001 4.1, 4.4, and 4.4.1.
 
 ;;; Code:
 
@@ -300,9 +294,7 @@ wrappers conventionally use depth -90 and routers depth 90.")
   `provider-wait'  request in flight, stream events arriving
   `tool-dispatch'  tool calls passing through the dispatch filter chain
   `tool-wait'      a tool is outstanding: executing, or suspended on approval
-  `stopping'       abort requested, draining outstanding work
-
-See SPEC-001 4.2 for the transitions.")
+  `stopping'       abort requested, draining outstanding work")
 
 (cl-defstruct (benedict-session (:constructor benedict-session--create)
                                 (:copier nil))
@@ -354,14 +346,10 @@ session's store without a registry, and NEVER CALLS ANYTHING ON IT.
 Persistence happens entirely through `benedict-entry-end-functions' and
 `benedict-head-change-functions', which is why the store lives outside
 the kernel.")
-  (steer-queue nil
-               :documentation "Content queued for injection at the next turn boundary.
-FIFO.  Append with `benedict-session-steer' and edit with
-`benedict-session-queue-apply'; writing this slot directly announces nothing.")
-  (follow-up-queue nil
-                   :documentation "Content queued for after the run would otherwise stop.
-FIFO.  Append with `benedict-session-follow-up' and edit with
-`benedict-session-queue-apply'; writing this slot directly announces nothing.")
+  (queue nil
+         :documentation "Private list of (ID KIND CONTENT) items in drain order.
+Steering comes before follow-ups, each in FIFO order.  Read through
+`benedict-session-queue-list' and edit with `benedict-session-queue-apply'.")
   (stop-reason nil
                :documentation "Why the last run ended: nil, `error', `aborted',
 or the value a continue predicate returned.")
@@ -389,11 +377,7 @@ global and ordinary session functions, regardless of later registrations.")
   (properties nil
               :documentation "Property list of extension-defined session state.
 Read and write with `benedict-session-get' and `benedict-session-put'.
-The kernel interprets only `:benedict-title'; see `benedict-session-title'.")
-  (queue-items nil
-               :documentation "Private identities of queued content.
-An alist mapping each cons cell of the queue slots to its id.  Read through
-`benedict-session-queue-list'."))
+The kernel interprets only `:benedict-title'; see `benedict-session-title'."))
 
 (cl-defun benedict-session-create (&key id system-prompt model provider tools
                                         store transcript)
@@ -504,10 +488,9 @@ with a session.  The kernel reads only `:benedict-title'; use
 
 ;;;; Transcript delegation
 
-;; SPEC-001 3.2 puts the tree accessors on the message module and 4.1 lists
-;; them on the session.  Both: the transcript is session-independent, and these
-;; delegate to it.  Only `benedict-session-fork' does anything extra, because
-;; only a fork moves head in a way no other hook reports.
+;; Delegate tree operations to the session-independent transcript.  Only
+;; `benedict-session-fork' needs an extra hook: no other hook reports the
+;; change of head when forking.
 
 (defun benedict-session-head (session)
   "Return the id of SESSION's current transcript tip, or nil when empty."
@@ -767,10 +750,6 @@ Signal `benedict-tool-unknown' for an unregistered tool id."
 
 ;;;; Queues
 
-;; The queue slots stay plain lists of content.  Each id is bound to the cons
-;; cell holding its content, never to the content itself, which several items
-;; may share.  Edits work on immutable (ID KIND CONTENT) items, steering first.
-
 (defvar benedict-session--queue-counter 0
   "Source of queued item ids, shared so that ids never repeat across sessions.")
 
@@ -778,41 +757,13 @@ Signal `benedict-tool-unknown' for an unregistered tool id."
   "Return a queue item id never used before."
   (format "queue-%d" (cl-incf benedict-session--queue-counter)))
 
-(defun benedict-session--queue-of-kind (items kind)
-  "Return the members of ITEMS whose kind is KIND."
-  (seq-filter (lambda (item) (eq (cadr item) kind)) items))
-
-(defun benedict-session--queue-items (session)
-  "Return SESSION's queue items in drain order, in step with its queue slots.
-A cons cell written directly into a queue slot receives a new id here."
-  (let ((known (benedict-session-queue-items session))
-        bound items)
-    (pcase-dolist (`(,kind . ,cell) `((steer . ,(benedict-session-steer-queue session))
-                                      (follow-up . ,(benedict-session-follow-up-queue session))))
-      (while (consp cell)
-        (let* ((match (assq cell known))
-               (id (or (cdr match) (benedict-session--queue-id))))
-          ;; A cell shared by both slots must not give two items one id.
-          (when match (setq known (remq match known)))
-          (push (cons cell id) bound)
-          (push (list id kind (car cell)) items))
-        (setq cell (cdr cell))))
-    (setf (benedict-session-queue-items session) (nreverse bound))
-    (nreverse items)))
-
-(defun benedict-session--set-queue-items (session items)
-  "Replace SESSION's queues with ITEMS, without announcing the change.
-Each item is bound to the fresh cons cell now holding its content."
-  (let* ((bound nil)
-         (build (lambda (kind)
-                  (let (cells)
-                    (dolist (item (reverse (benedict-session--queue-of-kind items kind)))
-                      (push (caddr item) cells)
-                      (push (cons cells (car item)) bound))
-                    cells))))
-    (setf (benedict-session-steer-queue session) (funcall build 'steer)
-          (benedict-session-follow-up-queue session) (funcall build 'follow-up)
-          (benedict-session-queue-items session) bound)))
+(defun benedict-session--queue-insert (items item)
+  "Return ITEMS with ITEM added after all items of its kind."
+  (let ((boundary (and (eq (cadr item) 'steer)
+                       (cl-position 'follow-up items :key #'cadr))))
+    (if boundary
+        (append (seq-take items boundary) (cons item (nthcdr boundary items)))
+      (append items (list item)))))
 
 (defun benedict-session--notify-queue-change (session)
   "Announce that SESSION's queues changed, isolating each observer's errors."
@@ -825,27 +776,28 @@ Each item is bound to the fresh cons cell now holding its content."
 
 (defun benedict-session--enqueue (session kind content)
   "Append CONTENT to SESSION's queue of KIND, announce it, and return CONTENT."
-  (benedict-session--set-queue-items
-   session (append (benedict-session--queue-items session)
-                   (list (list (benedict-session--queue-id) kind content))))
+  (setf (benedict-session-queue session)
+        (benedict-session--queue-insert (benedict-session-queue session)
+                                        (list (benedict-session--queue-id) kind content)))
   (benedict-session--notify-queue-change session)
   content)
 
-(defun benedict-session--queue-take (session kind &optional all)
-  "Remove the first item, or ALL items, from SESSION's queue of KIND.
-Return the removed content.  The caller announces the change."
-  (let* ((items (benedict-session--queue-items session))
-         (queue (benedict-session--queue-of-kind items kind))
-         (taken (if all queue (seq-take queue 1))))
-    (benedict-session--set-queue-items
-     session (seq-remove (lambda (item) (memq item taken)) items))
-    (mapcar #'caddr taken)))
+(defun benedict-session--queue-take (session &optional all)
+  "Remove SESSION's first queued item, or ALL items of that first kind.
+Return the removed content in order.  The caller announces the change."
+  (let* ((items (benedict-session-queue session))
+         (kind (cadar items))
+         taken)
+    (while (and items (or all (null taken)) (eq (cadar items) kind))
+      (push (caddr (pop items)) taken))
+    (setf (benedict-session-queue session) items)
+    (nreverse taken)))
 
 (defun benedict-session--queue-clear (session)
   "Empty SESSION's queues and return non-nil when anything was removed.
 The caller announces the change."
   (prog1 (benedict-session-queued-p session)
-    (benedict-session--set-queue-items session nil)))
+    (setf (benedict-session-queue session) nil)))
 
 (defun benedict-session-steer (session content)
   "Queue CONTENT for injection into SESSION at the next turn boundary.
@@ -866,9 +818,7 @@ working agent; it keeps the run alive once the agent is done.  Runs
 
 (defun benedict-session-queued-p (session)
   "Return non-nil when SESSION has steering or follow-up content waiting."
-  (and (or (benedict-session-steer-queue session)
-           (benedict-session-follow-up-queue session))
-       t))
+  (consp (benedict-session-queue session)))
 
 (defun benedict-session-queue-list (session)
   "Return SESSION's queued items in drain order.
@@ -881,13 +831,14 @@ items, and is never reused.  Pass it to `benedict-session-queue-apply'.
 CONTENT is the queued content as given, with list structure copied."
   (mapcar (lambda (item)
             (list :id (car item) :kind (cadr item) :content (copy-tree (caddr item))))
-          (benedict-session--queue-items session)))
+          (benedict-session-queue session)))
 
 (defun benedict-session-queue-count (session)
   "Return how many items SESSION has queued, as (:steer N :follow-up M :total T)."
-  (let ((steer (length (benedict-session-steer-queue session)))
-        (follow-up (length (benedict-session-follow-up-queue session))))
-    (list :steer steer :follow-up follow-up :total (+ steer follow-up))))
+  (let* ((items (benedict-session-queue session))
+         (total (length items))
+         (steer (cl-count 'steer items :key #'cadr)))
+    (list :steer steer :follow-up (- total steer) :total total)))
 
 (defun benedict-session--queue-id-p (id)
   "Return non-nil when ID has the form of a queue item id."
@@ -924,9 +875,7 @@ The first of IDS survives an `update' or `join'; the others are removed."
              (edited (list (car item) kind content)))
         (if (eq kind (cadr item))
             (cl-substitute edited item rest :test #'eq)
-          (let ((moved (append (remq item rest) (list edited))))
-            (nconc (benedict-session--queue-of-kind moved 'steer)
-                   (benedict-session--queue-of-kind moved 'follow-up))))))))
+          (benedict-session--queue-insert (remq item rest) edited))))))
 
 (defun benedict-session-queue-apply (session edits)
   "Mutate SESSION's queues by applying EDITS in order, and return the outcome.
@@ -959,7 +908,7 @@ non-empty string, and a join must name at least one."
   (unless (proper-list-p edits)
     (signal 'wrong-type-argument (list 'listp edits)))
   (mapc #'benedict-session--check-queue-edit edits)
-  (let* ((before (benedict-session--queue-items session))
+  (let* ((before (benedict-session-queue session))
          (items before)
          (applied 0)
          skipped)
@@ -975,7 +924,7 @@ non-empty string, and a join must name at least one."
           (cl-incf applied)
           (setq items (benedict-session--queue-edit items edit pending)))))
     (unless (equal before items)
-      (benedict-session--set-queue-items session items)
+      (setf (benedict-session-queue session) items)
       (benedict-session--notify-queue-change session))
     (list :applied applied :skipped-drained (nreverse skipped))))
 

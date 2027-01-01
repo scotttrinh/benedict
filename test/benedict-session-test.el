@@ -2,15 +2,10 @@
 
 ;;; Commentary:
 
-;; SPEC-001 D5 makes hook scoping a Phase 2 concern rather than a frontend one,
-;; because it shapes the hook-running helpers themselves.  The Phase 2 exit
-;; criterion is two concurrent sessions where a session-local dispatch filter
-;; fires for one and not the other, and a global filter discriminates via
-;; `benedict-current-session'.  That is
-;; `benedict-session-scoping-separates-two-sessions'.
-;;
-;; The rest of this file covers the session surface those two sessions are
-;; built from: transcript delegation, forking, queues, and properties.
+;; Run two sessions concurrently to check that a local dispatch filter fires
+;; only in its own session and a global filter can distinguish them through
+;; `benedict-current-session'.  Also cover transcript delegation, forking,
+;; queues, and properties.
 
 ;;; Code:
 
@@ -75,7 +70,7 @@
                     :type 'benedict-session-error)
       (should-error (funcall held) :type 'benedict-session-error))))
 
-;;;; Exit criterion: two concurrent sessions
+;;;; Two concurrent sessions
 
 (ert-deftest benedict-session-scoping-separates-two-sessions ()
   "A session-local filter fires for its own session and no other."
@@ -110,8 +105,7 @@
       (let ((trusted (benedict-session-test--calling-session))
             (untrusted (benedict-session-test--calling-session)))
         (benedict-session-put trusted :trusted t)
-        ;; This is the SPEC-001 4.4.1 example: one global function, no session
-        ;; argument in its signature, discriminating anyway.
+        ;; A global filter can distinguish sessions without a session argument.
         (add-hook 'benedict-tool-dispatch-functions
                   (lambda (invocation next)
                     (if (benedict-session-get benedict-current-session :trusted)
@@ -528,18 +522,20 @@ tool that must reach one session only stays out of it."
         (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
                        '("first" "1" "second" "2" "third" "3")))))))
 
-(ert-deftest benedict-session-drain-mode-all-injects-everything ()
-  "`all' puts every queued message in at one boundary, for scripted use."
+(ert-deftest benedict-session-drain-mode-all-drains-one-kind-per-boundary ()
+  "`all' drains all steering together, then all follow-ups at the next boundary."
   (benedict-test-with-clean-registries
     (benedict-test-with-manual-defer
       (let ((benedict-queue-drain-mode 'all)
-            (session (benedict-test-session '(((:text "1")) ((:text "2"))))))
+            (session (benedict-test-session '(((:text "1")) ((:text "2")) ((:text "3"))))))
+        (benedict-session-follow-up session "fourth")
         (benedict-session-steer session "second")
+        (benedict-session-follow-up session "fifth")
         (benedict-session-steer session "third")
         (benedict-session-submit session "first")
         (benedict-test-drain)
         (should (equal (mapcar #'benedict-entry-text (benedict-session-path session))
-                       '("first" "1" "second" "third" "2")))))))
+                       '("first" "1" "second" "third" "2" "fourth" "fifth" "3")))))))
 
 (ert-deftest benedict-session-steering-drains-before-follow-ups ()
   "Steering is taken first; a follow-up waits for the next boundary."
@@ -653,42 +649,6 @@ tool that must reach one session only stays out of it."
             (should-not (member (car (benedict-session-test--ids session))
                                 (list a b c d)))))))))
 
-(ert-deftest benedict-session-queue-lists-directly-assigned-content ()
-  "Content written straight into a queue slot is still listed with an id."
-  (let ((session (benedict-session-create)))
-    (setf (benedict-session-follow-up-queue session) '("later"))
-    (benedict-session-follow-up session "last")
-    (should (equal (benedict-session-test--queue session)
-                   '((follow-up "later") (follow-up "last"))))
-    (should (equal (benedict-session-test--ids session)
-                   (benedict-session-test--ids session)))
-    (should (cl-every #'identity (benedict-session-test--ids session)))))
-
-(ert-deftest benedict-session-queue-direct-pop-keeps-survivor-id ()
-  "Popping a queue slot directly retires that item's id, even for shared content."
-  (dolist (kind '(steer follow-up))
-    (let ((same (copy-sequence "same")))
-      (let ((session (benedict-session-test--queued (list kind same) (list kind same))))
-        (pcase-let ((`(,first ,second) (benedict-session-test--ids session)))
-          (if (eq kind 'steer)
-              (pop (benedict-session-steer-queue session))
-            (pop (benedict-session-follow-up-queue session)))
-          (should (equal (benedict-session-test--ids session) (list second)))
-          (should (equal (benedict-session-queue-apply
-                          session `((:op drop :id ,first)))
-                         (list :applied 0 :skipped-drained (list first))))
-          (should (equal (benedict-session-test--ids session) (list second))))))))
-
-(ert-deftest benedict-session-queue-direct-pop-after-edit-keeps-survivor-id ()
-  "Ids stay with their own items after an edit rebuilds the queues."
-  (let ((same (copy-sequence "same")))
-    (let ((session (benedict-session-test--queued
-                    (list 'steer same) (list 'steer same) '(steer "other"))))
-      (pcase-let ((`(,_ ,second ,third) (benedict-session-test--ids session)))
-        (benedict-session-queue-apply session `((:op drop :id ,third)))
-        (pop (benedict-session-steer-queue session))
-        (should (equal (benedict-session-test--ids session) (list second)))))))
-
 (ert-deftest benedict-session-queue-apply-updates-moves-and-drops ()
   "Edits replace content in place, move items between kinds, and drop them."
   (let ((session (benedict-session-test--queued
@@ -704,8 +664,6 @@ tool that must reach one session only stays out of it."
       (should (equal (benedict-session-test--queue session)
                      '((steer "B") (follow-up "D") (follow-up "A"))))
       (should (equal (benedict-session-test--ids session) (list b d a)))
-      (should (equal (benedict-session-steer-queue session) '("B")))
-      (should (equal (benedict-session-follow-up-queue session) '("D" "A")))
       (benedict-session-queue-apply
        session `((:op update :id ,a :content "A" :kind steer)))
       (should (equal (benedict-session-test--ids session) (list b a d))))))

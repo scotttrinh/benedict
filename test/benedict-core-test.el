@@ -2,10 +2,8 @@
 
 ;;; Commentary:
 
-;; SPEC-001 14 Phase 2 exits on a multi-turn run with tool calls, driven
-;; entirely by the fake provider, with assertions on the state transition
-;; sequence.  That is `benedict-core-multi-turn-run-with-tool-calls'; the rest
-;; of this file covers the pieces it depends on.
+;; Use the fake provider to check the sequence of state transitions across
+;; multiple turns with tool calls.
 ;;
 ;; Every test here runs with the reducer stepped by hand, so nothing depends on
 ;; a timer firing and a stuck machine fails with a step count rather than a
@@ -114,7 +112,7 @@
           (should-not (benedict-provider-fake-requests script))
           (should (eq (benedict-session-state session) 'idle)))))))
 
-;;;; Exit criterion: a multi-turn run with tool calls
+;;;; A multi-turn run with tool calls
 
 (ert-deftest benedict-core-multi-turn-run-with-tool-calls ()
   "A scripted run spanning three turns produces the specified transitions."
@@ -653,12 +651,10 @@ runs the machine the way it actually runs, on `run-at-time'."
         (benedict-session-submit session "go")
         (benedict-session-steer session "queued steering")
         (benedict-session-follow-up session "queued follow-up")
-        (let ((steer (copy-tree (benedict-session-steer-queue session)))
-              (follow (copy-tree (benedict-session-follow-up-queue session))))
+        (let ((queued (benedict-session-queue-list session)))
           (benedict-test-drain)
           (should (= (length (benedict-provider-fake-requests script)) 0))
-          (should (equal (benedict-session-steer-queue session) steer))
-          (should (equal (benedict-session-follow-up-queue session) follow))
+          (should (equal (benedict-session-queue-list session) queued))
           (should (eq (benedict-session-state session) 'idle)))))))
 
 (ert-deftest benedict-core-run-end-resubmission-starts-after-ending-run ()
@@ -687,7 +683,7 @@ runs the machine the way it actually runs, on `run-at-time'."
         (should (eq submit-result 'steered))
         (should (= ends 2))
         (should (= requests 2))
-        (should (null (benedict-session-steer-queue session)))
+        (should-not (benedict-session-queued-p session))
         (should (eq (benedict-session-state session) 'idle))))))
 
 (ert-deftest benedict-core-idle-restart-is-owned-by-its-session ()
@@ -764,7 +760,7 @@ runs the machine the way it actually runs, on `run-at-time'."
           (benedict-session-steer session "retained after B")
           (benedict-test-drain)
           (let ((requests (length (benedict-provider-fake-requests script)))
-                (steer (copy-tree (benedict-session-steer-queue session)))
+                (queued (benedict-session-queue-list session))
                 (error (copy-tree (benedict-session-last-error session))))
             (benedict-session-remove-hook
              session 'benedict-request-filter-functions fail-request)
@@ -772,7 +768,7 @@ runs the machine the way it actually runs, on `run-at-time'."
             (benedict-test-drain)
             (should (= (length (benedict-provider-fake-requests script))
                        requests))
-            (should (equal (benedict-session-steer-queue session) steer))
+            (should (equal (benedict-session-queue-list session) queued))
             (should (equal (benedict-session-last-error session) error))
             (should (null (benedict-session-run session)))
             (should (eq (benedict-session-state session) 'idle))))))))
@@ -973,7 +969,7 @@ running image saying so, from inside the call that did it."
         (should (eq submit-result 'steered))
         (should (= starts 2))
         (should (= ends 2))
-        (should (null (benedict-session-steer-queue session)))
+        (should-not (benedict-session-queued-p session))
         (should (eq (benedict-session-state session) 'idle))))))
 
 ;;;; The continue predicate

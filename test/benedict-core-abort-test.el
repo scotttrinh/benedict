@@ -2,11 +2,8 @@
 
 ;;; Commentary:
 
-;; SPEC-001 14 Phase 2 exits on "an abort mid-stream that produces a well-formed
-;; terminal entry".  The property under test is P3's: because `eval' runs
-;; in-process, a session must never be left holding a half-written entry, so a
-;; stream that is cut off still reaches the transcript with a stop reason and
-;; whatever content had arrived.
+;; Aborting a stream must still leave a complete transcript entry with a
+;; stop reason and whatever content had arrived before the abort.
 
 ;;; Code:
 
@@ -24,7 +21,7 @@
 Written as raw events rather than script sugar so that a test can stop
 the stream between them.")
 
-;;;; Exit criterion: abort mid-stream
+;;;; Abort mid-stream
 
 (ert-deftest benedict-core-abort-mid-stream-produces-a-terminal-entry ()
   "Cutting a stream off still appends the partial entry, marked aborted."
@@ -342,11 +339,11 @@ the stream between them.")
         (benedict-session-submit session "initial")
         (benedict-test-step)
         (benedict-session-steer session "keep me")
-        (benedict-session-abort session)
-        (benedict-test-drain)
-        (should (= (length (benedict-provider-fake-requests script)) 1))
-        (should (equal (benedict-session-steer-queue session)
-                       '("keep me")))
+        (let ((queued (benedict-session-queue-list session)))
+          (benedict-session-abort session)
+          (benedict-test-drain)
+          (should (= (length (benedict-provider-fake-requests script)) 1))
+          (should (equal (benedict-session-queue-list session) queued)))
         (should (eq (benedict-session-state session) 'idle))))))
 
 (ert-deftest benedict-core-abort-observer-exits-still-cancel-and-finish ()
