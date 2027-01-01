@@ -25,6 +25,7 @@
 (require 'autorevert)
 (require 'ert)
 (require 'test-helper)
+(require 'benedict-distro)
 (require 'vui)
 (require 'treesit)
 
@@ -799,6 +800,213 @@ style the rest of the message as code until its partner turned up."
               (setq buffer (benedict-chat-for-session session))
               (should-not (string-search "PRIVATE-COMMAND" (benedict-chat-test--text buffer))))
           (when (buffer-live-p buffer) (kill-buffer buffer)))))))
+
+(ert-deftest benedict-chat-set-title-edits-and-clears-the-title ()
+  "The title command edits the current title, clears it, and redraws the header."
+  (benedict-test-with-clean-registries
+    (benedict-chat-test--with-buffer (benedict-test-session nil)
+      (with-current-buffer buffer
+        (let ((expected header-line-format) initial)
+          (setq header-line-format "stale")
+          (benedict-chat-set-title "  Planning ")
+          (should (equal "Planning" (benedict-session-title session)))
+          (should (equal expected header-line-format))
+          (cl-letf (((symbol-function 'read-string)
+                     (lambda (_prompt &optional input &rest _)
+                       (setq initial input)
+                       "Review")))
+            (call-interactively #'benedict-chat-set-title))
+          (should (equal "Planning" initial))
+          (should (equal "Review" (benedict-session-title session)))
+          (benedict-chat-set-title "")
+          (should-not (benedict-session-title session)))))))
+
+(defconst benedict-chat-test--tools (benedict-tool-list)
+  "Tool objects loaded by the distro before registry isolation.")
+
+(defmacro benedict-chat-test--with-stored-chat (turns &rest body)
+  "Run BODY with SESSION and BUFFER for a stored chat replaying TURNS.
+ROOT is its project and STORE its non-default store directory."
+  (declare (indent 1) (debug t))
+  `(benedict-test-with-clean-registries
+     (dolist (tool benedict-chat-test--tools) (benedict-tool-register tool))
+     (benedict-test-with-manual-defer
+       (benedict-test-with-store-dir default-store
+         (let* ((store (expand-file-name "custom-store/" default-store))
+                (root (file-name-as-directory (make-temp-file "benedict-reopen-" t)))
+                (model (benedict-provider-fake-model
+                        (benedict-provider-fake-script ,turns)))
+                (session (benedict-distro-new-session
+                          :store-directory store :directory root :model model))
+                (buffer (benedict-chat-for-session session)))
+           (unwind-protect (with-current-buffer buffer ,@body)
+             (when-let* ((live (benedict-store-live-session
+                                (benedict-session-id session) store)))
+               (ignore-errors (benedict-store-close-session live)))
+             (when (buffer-live-p buffer) (kill-buffer buffer))
+             (delete-directory root t)))))))
+
+(ert-deftest benedict-chat-set-title-refuses-closed-sessions ()
+  "A closed session cannot be retitled, and is refused before prompting."
+  (benedict-chat-test--with-stored-chat nil
+    (benedict-chat-set-title "Kept")
+    (benedict-store-close-session session)
+    (let ((head (benedict-session-head session)))
+      (should (equal '(user-error "Session is closed")
+                     (should-error (benedict-chat-set-title "Lost") :type 'user-error)))
+      (cl-letf (((symbol-function 'read-string)
+                 (lambda (&rest _) (error "Prompted for a closed session"))))
+        (should-error (call-interactively #'benedict-chat-set-title) :type 'user-error))
+      (should (equal head (benedict-session-head session)))
+      (should (equal "Kept" (benedict-session-title session))))))
+
+(ert-deftest benedict-chat-reopen-continues-in-the-same-buffer ()
+  "Reopening rebinds the buffer to a live session that accepts new input."
+  (benedict-chat-test--with-stored-chat '(((:text "reply before")) ((:text "reply after")))
+    (benedict-chat-set-title "Ongoing")
+    (benedict-chat-send "question before")
+    (benedict-test-drain)
+    (benedict-store-close-session session)
+    (let ((inhibit-read-only t)) (goto-char (point-max)) (insert "STALE"))
+    (setq header-line-format "stale")
+    (let ((reopened (benedict-chat-reopen)))
+      (should-not (eq session reopened))
+      (should (equal (benedict-session-id session) (benedict-session-id reopened)))
+      (should (eq reopened (benedict-store-live-session (benedict-session-id session) store)))
+      (should (eq 'idle (benedict-session-state reopened)))
+      (should (eq (benedict-session-model session) (benedict-session-model reopened)))
+      (should (equal (benedict-session-get session :benedict-project-root)
+                     (benedict-session-get reopened :benedict-project-root)))
+      (should (equal "Ongoing" (benedict-session-title reopened)))
+      (should (eq buffer (benedict-chat-buffer-for-session reopened)))
+      (should (eq buffer (benedict-chat-for-session reopened)))
+      (should-not (benedict-chat-buffer-for-session session))
+      (should (equal (benedict-chat-header-line reopened) header-line-format))
+      (should (string-search "reply before" (buffer-string)))
+      (should-not (string-search "STALE" (buffer-string)))
+      (benedict-chat-send "question after")
+      (benedict-test-drain)
+      (should (string-search "reply after" (buffer-string))))))
+
+(ert-deftest benedict-chat-reopen-keeps-the-recorded-root ()
+  "Reopening does not rediscover and widen the closed session's project root."
+  (benedict-chat-test--with-stored-chat nil
+    (let ((recorded (benedict-session-get session :benedict-project-root))
+          (parent (file-name-directory (directory-file-name root))))
+      (benedict-store-close-session session)
+      (cl-letf (((symbol-function 'project-current)
+                 (lambda (&rest _) (cons 'transient parent))))
+        (should (equal recorded (benedict-session-get (benedict-chat-reopen)
+                                                      :benedict-project-root)))))))
+
+(ert-deftest benedict-chat-reopen-refuses-a-changed-project-root ()
+  "Reopening refuses history that another continuation relocated or detached."
+  (dolist (change '(relocate detach))
+    (benedict-chat-test--with-stored-chat nil
+      (let* ((id (benedict-session-id session))
+             (elsewhere (expand-file-name "elsewhere/" root))
+             (cursors (lambda ()
+                        (mapcar #'benedict-store-tip-cursor
+                                (benedict-store-snapshot-tips
+                                 (benedict-store-snapshot id :directory store))))))
+        (make-directory elsewhere)
+        (benedict-store-close-session session)
+        (cl-letf (((symbol-function 'project-current) #'ignore))
+          (benedict-store-close-session
+           (benedict-distro-resume-session
+            id :store-directory store :model (benedict-session-model session)
+            :directory (and (eq change 'relocate) elsewhere) :configure #'ignore)))
+        (let ((before (funcall cursors)))
+          (cl-letf (((symbol-function 'project-current)
+                     (lambda (&rest _) (error "Reopen rediscovered the project"))))
+            (should (string-search
+                     "benedict-chat-resume-project-session"
+                     (cadr (should-error (benedict-chat-reopen) :type 'user-error)))))
+          (should (equal before (funcall cursors)))
+          (should-not (benedict-store-live-session id store))
+          (should (eq buffer (benedict-chat-buffer-for-session session))))))))
+
+(ert-deftest benedict-chat-reopen-refuses-a-relocated-live-continuation ()
+  "Reopening refuses a live continuation bound to another project root."
+  (benedict-chat-test--with-stored-chat nil
+    (let ((elsewhere (expand-file-name "elsewhere/" root)))
+      (make-directory elsewhere)
+      (benedict-store-close-session session)
+      (let ((live (cl-letf (((symbol-function 'project-current) #'ignore))
+                    (benedict-distro-resume-session
+                     (benedict-session-id session) :store-directory store
+                     :model (benedict-session-model session)
+                     :directory elsewhere :configure #'ignore))))
+        (should (string-search
+                 "benedict-chat-resume-project-session"
+                 (cadr (should-error (benedict-chat-reopen) :type 'user-error))))
+        (should (benedict-store-session-live-p live))
+        (should-not (benedict-chat-buffer-for-session live))
+        (should (eq buffer (benedict-chat-buffer-for-session session)))))))
+
+(ert-deftest benedict-chat-reopen-reuses-a-matching-live-continuation ()
+  "Reopening adopts a live continuation of the same project that has no buffer."
+  (benedict-chat-test--with-stored-chat nil
+    (benedict-store-close-session session)
+    (let ((live (benedict-distro-resume-session
+                 (benedict-session-id session) :store-directory store
+                 :model (benedict-session-model session) :configure #'ignore)))
+      (should (eq live (benedict-chat-reopen)))
+      (should (eq buffer (benedict-chat-buffer-for-session live)))
+      (should-not (benedict-chat-buffer-for-session session)))))
+
+(ert-deftest benedict-chat-reopen-rootless-session-presents-approvals ()
+  "A rootless session reopens rootless and shows approvals in the same buffer."
+  (benedict-chat-test--with-stored-chat
+      `(((:tool-call read-file (:path ,(expand-file-name "file" root))))
+        ((:text "after denial")))
+    (write-region "text" nil (expand-file-name "file" root) nil 'silent)
+    (benedict-project-bind session nil)
+    (benedict-store-close-session session)
+    (let ((reopened (benedict-chat-reopen)))
+      (should-not (benedict-session-get reopened :benedict-project-root))
+      (benedict-chat-send "read")
+      (benedict-test-drain)
+      (goto-char (point-min))
+      (should (search-forward "Deny" nil t))
+      (button-activate (button-at (match-beginning 0)))
+      (benedict-test-drain)
+      (should (string-search "after denial" (buffer-string))))))
+
+(ert-deftest benedict-chat-reopen-refuses-open-sessions ()
+  "Only a closed stored session can be reopened."
+  (benedict-chat-test--with-stored-chat nil
+    (should (equal '(user-error "Session is not closed")
+                   (should-error (benedict-chat-reopen) :type 'user-error)))
+    (should (eq buffer (benedict-chat-buffer-for-session session))))
+  (benedict-test-with-clean-registries
+    (benedict-chat-test--with-buffer (benedict-test-session nil)
+      (with-current-buffer buffer
+        (should-error (benedict-chat-reopen) :type 'user-error)))))
+
+(ert-deftest benedict-chat-reopen-failure-keeps-the-closed-chat ()
+  "A refused resume leaves the buffer bound to its closed session."
+  (benedict-chat-test--with-stored-chat nil
+    (benedict-recovery-record-operation session 'process "pending-process" 'pending)
+    (benedict-store-close-session session)
+    (should-error (benedict-chat-reopen) :type 'benedict-store-choice-required)
+    (should (eq buffer (benedict-chat-buffer-for-session session)))
+    (should-error (benedict-chat-send "still closed") :type 'user-error)))
+
+(ert-deftest benedict-chat-reopen-does-not-take-over-another-chat ()
+  "A conversation already live in another chat buffer stays there."
+  (benedict-chat-test--with-stored-chat nil
+    (benedict-store-close-session session)
+    (let* ((other (benedict-distro-resume-session
+                   (benedict-session-id session) :store-directory store
+                   :model (benedict-session-model session)))
+           (other-buffer (benedict-chat-for-session other)))
+      (unwind-protect
+          (progn
+            (should-error (benedict-chat-reopen) :type 'user-error)
+            (should (eq other-buffer (benedict-chat-buffer-for-session other)))
+            (should (eq buffer (benedict-chat-buffer-for-session session))))
+        (kill-buffer other-buffer)))))
 
 (provide 'benedict-chat-test)
 ;;; benedict-chat-test.el ends here

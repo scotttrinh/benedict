@@ -342,23 +342,6 @@ Return ENTRY."
   (benedict-core--emit-entry session (benedict-entry-create :role 'user
                                                             :content content)))
 
-(defun benedict-session-note (session content &optional meta)
-  "Append a note carrying CONTENT to SESSION, announce it, and return the entry.
-
-This is the public entry-creation path for extensions.  CONTENT accepts the
-forms documented by `benedict-entry-create', including a string.  Entry hooks
-run around the append, so stores and renderers observe the note.
-
-META is the entry's metadata plist.  A note stays out of provider context
-unless META contains a non-nil `:context'.
-
-This function may be called during a run.  It appends at the current head, so a
-note created by a tool handler may appear between the assistant call and its
-tool result."
-  (benedict-core--emit-entry
-   session
-   (benedict-entry-create :role 'note :content content :meta meta)))
-
 ;;;; Lifecycle
 
 ;; These four are named for the session rather than for this file because

@@ -51,6 +51,7 @@
 
 (require 'cl-lib)
 (require 'seq)
+(require 'subr-x)
 (require 'benedict)
 (require 'benedict-message)
 (require 'benedict-tool)
@@ -376,7 +377,7 @@ global and ordinary session functions, regardless of later registrations.")
   (properties nil
               :documentation "Property list of extension-defined session state.
 Read and write with `benedict-session-get' and `benedict-session-put'.
-The kernel does not interpret it."))
+The kernel interprets only `:benedict-title'; see `benedict-session-title'."))
 
 (cl-defun benedict-session-create (&key id system-prompt model provider tools
                                         store transcript)
@@ -479,7 +480,8 @@ hook reading `benedict-current-session' outside any run."
 (defun benedict-session-put (session key value)
   "Set KEY to VALUE in SESSION's properties and return VALUE.
 This is the sanctioned place for extension state that should live and die
-with a session; the kernel never reads it."
+with a session.  The kernel reads only `:benedict-title'; use
+`benedict-session-set-title' to change that one durably."
   (setf (benedict-session-properties session)
         (plist-put (benedict-session-properties session) key value))
   value)
@@ -905,6 +907,76 @@ no-ops."
           (when-let ((cancel current-cancel))
             (setq current-cancel nil)
             (funcall cancel)))))))
+
+;;;; Notes and titles
+
+(defun benedict-session-note (session content &optional meta)
+  "Append a note carrying CONTENT to SESSION, announce it, and return the entry.
+
+This is the public entry-creation path for extensions.  CONTENT accepts the
+forms documented by `benedict-entry-create', including a string.  Entry hooks
+run around the append, so stores and renderers observe the note.
+
+META is the entry's metadata plist.  A note stays out of provider context
+unless META contains a non-nil `:context'.
+
+This function may be called during a run.  It appends at the current head, so a
+note created by a tool handler may appear between the assistant call and its
+tool result."
+  (let ((entry (benedict-entry-create :role 'note :content content :meta meta)))
+    (benedict-hook-run session 'benedict-entry-start-functions entry)
+    (benedict-session-append session entry)
+    (benedict-hook-run session 'benedict-entry-end-functions entry)
+    entry))
+
+(defun benedict-session--normalize-title (title)
+  "Return TITLE without surrounding whitespace, or nil when blank or invalid."
+  (when (stringp title)
+    (let ((trimmed (string-trim (substring-no-properties title))))
+      (unless (string-empty-p trimmed) trimmed))))
+
+(defun benedict-session-history-title (entries)
+  "Return the latest title recorded in ENTRIES, or nil when unset or cleared.
+ENTRIES is a list of transcript entries in chronological order.  Only notes
+written by `benedict-session-set-title' count.  Malformed records read as nil."
+  (let (title)
+    (dolist (entry entries)
+      (when (and (benedict-entry-note-p entry)
+                 (benedict-entry-meta-member entry :benedict-session-title))
+        (let ((record (benedict-entry-meta-get entry :benedict-session-title)))
+          (setq title (and (proper-list-p record)
+                           (benedict-session--normalize-title
+                            (plist-get record :title)))))))
+    title))
+
+(defun benedict-session-title (session)
+  "Return SESSION's title string, or nil when it has none.
+The `:benedict-title' session property wins when present, even if nil.
+Otherwise the latest title recorded by `benedict-session-set-title' on
+SESSION's current path is used, so a session adopting a transcript recovers
+its title.  Does not modify SESSION."
+  (if-let* ((cached (plist-member (benedict-session-properties session)
+                                  :benedict-title)))
+      (cadr cached)
+    (benedict-session-history-title (benedict-session-path session))))
+
+(defun benedict-session-set-title (session title)
+  "Mutate SESSION by setting its title to TITLE and return the stored title.
+TITLE is a string; surrounding whitespace is removed.  Nil or a blank string
+clears the title, returning nil.  Each call appends a non-context note whose
+`:benedict-session-title' metadata is (:title TITLE), so the change persists
+with the transcript, and then caches the result in the `:benedict-title'
+session property.  May be called during a run.
+Signal `wrong-type-argument' when TITLE is neither nil nor a string.  Errors
+from entry hooks propagate and leave the cached title unchanged."
+  (unless (or (null title) (stringp title))
+    (signal 'wrong-type-argument (list 'stringp title)))
+  (let ((normalized (benedict-session--normalize-title title)))
+    (benedict-session-note
+     session
+     (if normalized (concat "Session title: " normalized) "Session title cleared")
+     (list :benedict-session-title (list :title normalized)))
+    (benedict-session-put session :benedict-title normalized)))
 
 (provide 'benedict-session)
 

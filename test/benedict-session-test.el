@@ -617,6 +617,155 @@ tool that must reach one session only stays out of it."
       ;; A nil session is the case a global hook hits outside any run.
       (should (eq (benedict-session-get nil :trusted 'fallback) 'fallback)))))
 
+(ert-deftest benedict-session-title-set-update-and-clear ()
+  "Titles are trimmed, replaceable, and cleared by nil or blank input."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)))
+      (should-not (benedict-session-title session))
+      (should (equal "First title" (benedict-session-set-title session "  First title\n")))
+      (should (equal "First title" (benedict-session-title session)))
+      (should (equal "First title" (benedict-session-get session :benedict-title)))
+      (benedict-session-set-title session "Second title")
+      (should (equal "Second title" (benedict-session-title session)))
+      (dolist (blank '("" "  \t\n" nil))
+        (benedict-session-set-title session "Again")
+        (should-not (benedict-session-set-title session blank))
+        (should-not (benedict-session-title session))))))
+
+(ert-deftest benedict-session-title-rejects-non-strings ()
+  "An invalid title signals and leaves the session untouched."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)))
+      (benedict-session-set-title session "Kept")
+      (let ((head (benedict-session-head session)))
+        (dolist (invalid '(42 title (\"list\")))
+          (should-error (benedict-session-set-title session invalid)
+                        :type 'wrong-type-argument))
+        (should (equal "Kept" (benedict-session-title session)))
+        (should (equal head (benedict-session-head session)))))))
+
+(ert-deftest benedict-session-title-is-announced-as-a-non-context-note ()
+  "Each title change reaches entry observers as a note outside model context."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)) announced)
+      (benedict-session-add-hook session 'benedict-entry-end-functions
+                                 (lambda (_session entry) (push entry announced)))
+      (benedict-session-set-title session " Recorded ")
+      (benedict-session-set-title session nil)
+      (should (= 2 (length announced)))
+      (dolist (entry announced)
+        (should (benedict-entry-note-p entry))
+        (should-not (benedict-entry-context-p entry)))
+      (should (equal '(:title "Recorded")
+                     (benedict-entry-meta-get (cadr announced) :benedict-session-title)))
+      (should (equal '(:title nil)
+                     (benedict-entry-meta-get (car announced) :benedict-session-title))))))
+
+(ert-deftest benedict-session-title-survives-failed-announcement ()
+  "A title that could not be appended does not replace the current one."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)))
+      (benedict-session-set-title session "Kept")
+      (benedict-session-add-hook session 'benedict-entry-start-functions
+                                 (lambda (&rest _) (error "refused")))
+      (should-error (benedict-session-set-title session "Lost"))
+      (should (equal "Kept" (benedict-session-title session))))))
+
+(ert-deftest benedict-session-title-is-recovered-from-the-transcript ()
+  "A session adopting a transcript reports the latest title on its path."
+  (benedict-test-with-clean-registries
+    (let* ((session (benedict-session-create))
+           (adopt (lambda () (benedict-session-create
+                              :transcript (benedict-session-transcript session)))))
+      (benedict-session-set-title session "Old")
+      (let ((old (benedict-session-head session)))
+        (benedict-session-set-title session "New")
+        (benedict-session-note session "unrelated")
+        (should (equal "New" (benedict-session-title (funcall adopt))))
+        (benedict-session-set-title session nil)
+        (should-not (benedict-session-title (funcall adopt)))
+        (benedict-session-fork session old)
+        (should (equal "Old" (benedict-session-title (funcall adopt))))))))
+
+(ert-deftest benedict-session-title-property-takes-precedence ()
+  "A present title property wins over history, even when explicitly nil."
+  (benedict-test-with-clean-registries
+    (let ((session (benedict-session-create)))
+      (benedict-session-set-title session "Recorded")
+      (benedict-session-put session :benedict-title nil)
+      (should-not (benedict-session-title session)))))
+
+(ert-deftest benedict-session-title-survives-store-resume ()
+  "Set and cleared titles persist across closing and resuming a stored session."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (let* ((session (benedict-store-new-session :directory directory))
+             (id (benedict-session-id session))
+             (resume (lambda ()
+                       (benedict-store-close-session session)
+                       (setq session (benedict-store-resume-session id :directory directory)))))
+        (benedict-session-set-title session "Durable")
+        (funcall resume)
+        (should (equal "Durable" (benedict-session-title session)))
+        (benedict-session-set-title session nil)
+        (funcall resume)
+        (should-not (benedict-session-title session))
+        (benedict-store-close-session session)))))
+
+(ert-deftest benedict-session-title-survives-resume-after-compaction ()
+  "The latest title is restored even when compaction moved it off the path."
+  (benedict-test-with-clean-registries
+    (benedict-test-with-store-dir directory
+      (let* ((session (benedict-store-new-session :directory directory))
+             (id (benedict-session-id session))
+             (compact-and-resume
+              (lambda ()
+                (let ((store (benedict-store-for-session session))
+                      (head (benedict-session-head session)))
+                  (benedict-store-publish-summary
+                   store (copy-tree (benedict-store-cursor store)) head (list head) nil nil
+                   (benedict-entry-create :role 'note :content "summary")))
+                (benedict-store-close-session session)
+                (setq session (benedict-store-resume-session id :directory directory)))))
+        (benedict-session-set-title session "Before compaction")
+        (funcall compact-and-resume)
+        (should (equal "Before compaction" (benedict-session-title session)))
+        (benedict-session-set-title session "Kept on path")
+        (benedict-session-set-title session nil)
+        (funcall compact-and-resume)
+        (should-not (benedict-session-title session))
+        (benedict-store-close-session session)))))
+
+(ert-deftest benedict-session-title-survives-live-compaction-after-resume ()
+  "Compacting a resumed session keeps the title it recovered."
+  (require 'benedict-compact)
+  (benedict-test-with-clean-registries
+    (benedict-test-with-manual-defer
+      (benedict-test-with-store-dir directory
+        (let* ((model (benedict-provider-fake-model
+                       (benedict-provider-fake-script '(((:text "summary"))))
+                       :context-window 100000))
+               (benedict-compact-preserve-entries 1)
+               (session (benedict-store-new-session :directory directory :model model))
+               (id (benedict-session-id session))
+               status)
+          (benedict-session-set-title session "Recovered")
+          (dolist (text '("old conversation" "recent conversation"))
+            (benedict-store-append
+             (benedict-store-for-session session)
+             (benedict-session-append session (benedict-test-entry 'user text))))
+          (benedict-store-close-session session)
+          (setq session (benedict-store-resume-session
+                         id :directory directory :model model
+                         :setup #'benedict-compact-attach))
+          (should (equal "Recovered" (benedict-session-title session)))
+          (benedict-compact-start session (lambda (value) (setq status value)))
+          (benedict-test-drain)
+          (should (eq 'success (car status)))
+          (should-not (benedict-session-history-title (benedict-session-path session)))
+          (should (equal "Recovered" (benedict-session-title session)))
+          (benedict-store-close-session session))))))
+
 ;;;; Helpers
 
 (defun benedict-session-test--results (session)

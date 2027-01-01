@@ -375,7 +375,7 @@ Derived by pairing on the call id rather than read off the block: a
   (and (benedict-entry-note-p entry)
        (seq-some (lambda (key) (benedict-entry-meta-member entry key))
                  '(:benedict-workspace :benedict-project-association
-                   :benedict-operation))))
+                   :benedict-operation :benedict-session-title))))
 
 (defun benedict-chat--instruction-paths (entry)
   "Return labelled paths in project instruction ENTRY's stored metadata."
@@ -908,6 +908,19 @@ and `benedict-project-context-too-large' from snapshot attachment."
      session text :source (benedict-chat--source-path buffer)
      :kind 'diagnostics :revision revision)))
 
+(defun benedict-chat--bind (session)
+  "Bind the current chat buffer to SESSION and draw its transcript and header."
+  (setq benedict-chat--session session)
+  (setq benedict-chat--nodes (make-hash-table :test 'eq))
+  (setq benedict-chat--active-tool nil)
+  (benedict-chat-attach session (current-buffer))
+  (when (benedict-session-get session :benedict-approvals)
+    (benedict-approvals-set-presenter
+     session (benedict-chat--approval-presenter session)))
+  (let ((inhibit-read-only t))
+    (benedict-chat--rebuild session))
+  (benedict-chat--refresh-header session))
+
 ;;;###autoload
 (defun benedict-chat-for-session (session)
   "Return a chat buffer rendering SESSION, creating and mounting it if needed.
@@ -927,16 +940,30 @@ so this is also how a resumed session is displayed."
     (unless ready
       (with-current-buffer buffer
         (benedict-chat-mode)
-        (setq benedict-chat--session session)
-        (setq benedict-chat--nodes (make-hash-table :test 'eq))
-        (benedict-chat-attach session buffer)
-        (when (benedict-session-get session :benedict-approvals)
-          (benedict-approvals-set-presenter
-           session (benedict-chat--approval-presenter session)))
-        (let ((inhibit-read-only t))
-          (benedict-chat--rebuild session))
-        (benedict-chat--refresh-header session)))
+        (benedict-chat--bind session)))
     buffer))
+
+(defun benedict-chat--titleable-session ()
+  "Return this buffer's session, or signal `user-error' when it is closed."
+  (let ((session (benedict-chat--session-or-error)))
+    (when (benedict-store-session-closed-p session)
+      (user-error "Session is closed"))
+    session))
+
+;;;###autoload
+(defun benedict-chat-set-title (title)
+  "Mutate this chat's session by setting its title to TITLE.
+Interactively, edit the current title in the minibuffer.  Nil or a blank TITLE
+clears it.  The title persists with the transcript.  Refresh the header line
+and return the stored title, or nil when cleared.  Signal `user-error' for a
+closed stored session, `benedict-session-error' outside a chat buffer, and
+`wrong-type-argument' when TITLE is neither nil nor a string."
+  (interactive
+   (list (read-string "Session title: "
+                      (benedict-session-title (benedict-chat--titleable-session)))))
+  (let ((session (benedict-chat--titleable-session)))
+    (prog1 (benedict-session-set-title session title)
+      (benedict-chat--refresh-header session))))
 
 ;;;###autoload
 (defun benedict-chat-toggle-internal-notes ()
@@ -1199,6 +1226,59 @@ conditions from `benedict-distro-resume-session'."
              (buffer (benedict-chat-for-session session)))
         (when interactivep (pop-to-buffer buffer))
         session))))
+
+(defun benedict-chat--check-reopen-root (root current)
+  "Signal `user-error' unless project roots ROOT and CURRENT name one directory."
+  (let ((normalize (lambda (directory)
+                     (and directory
+                          (file-name-as-directory (expand-file-name directory))))))
+    (unless (equal (funcall normalize root) (funcall normalize current))
+      (user-error "This session's project has changed; use %s to choose one"
+                  'benedict-chat-resume-project-session))))
+
+(defun benedict-chat--resume-closed (session)
+  "Resume closed SESSION from its own store with its model and project root."
+  (let* ((id (benedict-session-id session))
+         (store-directory (car (benedict-session-get session :benedict-store-live-key)))
+         (root (benedict-session-get session :benedict-project-root)))
+    (if-let* ((live (benedict-store-live-session id store-directory)))
+        (progn
+          (benedict-chat--check-reopen-root
+           root (benedict-session-get live :benedict-project-root))
+          live)
+        (let ((tip (benedict-store-select-tip id store-directory)))
+          (benedict-chat--check-reopen-root
+           root (benedict-project-history-root
+                 (benedict-store-transcript-history
+                  (benedict-chat--choice-transcript tip))))
+          ;; An explicit directory reruns project discovery and may widen the root.
+          (benedict-distro-resume-session
+           id :store-directory store-directory :tip tip
+           :model (benedict-session-model session))))))
+
+;;;###autoload
+(defun benedict-chat-reopen ()
+  "Rebind this chat buffer to a live continuation of its closed stored session.
+Resume the conversation's sealed tip from the same store, under the closed
+session's model and project root, with the default distro configuration.  A
+continuation that is already live is reused.  Redraw the transcript and header
+line and return the live session.  Signal `user-error' when the session is not
+closed, its live continuation is shown in another buffer, or that
+continuation or the stored history has a different project root (use
+`benedict-chat-resume-project-session' then).  Signal
+`benedict-session-error' outside a chat buffer.  Propagate
+`benedict-store-choice-required', `benedict-project-error', and other
+conditions from `benedict-distro-resume-session', leaving this buffer unchanged."
+  (interactive)
+  (let ((session (benedict-chat--session-or-error)))
+    (unless (benedict-store-session-closed-p session)
+      (user-error "Session is not closed"))
+    (let ((live (benedict-chat--resume-closed session)))
+      (when (benedict-chat-buffer-for-session live)
+        (user-error "Session is already open in another buffer"))
+      (benedict-chat-detach session)
+      (benedict-chat--bind live)
+      live)))
 
 ;;;###autoload
 (defun benedict-chat-abort ()

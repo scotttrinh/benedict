@@ -207,6 +207,27 @@
         (dolist (buffer (list first-chat second-chat third-chat))
           (when (buffer-live-p buffer) (kill-buffer buffer)))))))
 
+(ert-deftest benedict-chat-notes-session-titles-are-internal ()
+  "Title notes stay hidden by default and appear when internal notes are shown."
+  (benedict-test-with-clean-registries
+    (let ((benedict-chat-show-internal-notes nil)
+          (session (benedict-session-create)))
+      (benedict-session-set-title session "EARLIER TITLE")
+      (benedict-chat-notes-test--with-chat session
+        (with-current-buffer chat
+          (benedict-chat-set-title "LATER TITLE")
+          (benedict-chat-set-title ""))
+        (let ((cleared (benedict-entry-text (car (last (benedict-session-path session)))))
+              (before (benedict-chat-notes-test--text chat)))
+          (should-not (string-empty-p cleared))
+          (dolist (text (list "EARLIER TITLE" "LATER TITLE" cleared))
+            (should-not (string-search text before)))
+          (with-current-buffer chat (benedict-chat-toggle-internal-notes))
+          (dolist (text (list "EARLIER TITLE" "LATER TITLE" cleared))
+            (should (string-search text (benedict-chat-notes-test--text chat))))
+          (with-current-buffer chat (benedict-chat-toggle-internal-notes))
+          (should (equal before (benedict-chat-notes-test--text chat))))))))
+
 (ert-deftest benedict-chat-notes-toggle-is-bound ()
   "The per-buffer toggle is reachable from the chat keymap."
   (should (eq (lookup-key benedict-chat-mode-map (kbd "C-c C-t"))

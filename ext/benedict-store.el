@@ -1289,6 +1289,16 @@ Signal `benedict-store-error' when publication is uncertain."
           (benedict-session-set-terminal-hook session 'benedict-tool-execution-guard-functions
                                               #'benedict-store-guard-intent)
           (benedict-session-put session :benedict-recovery-journal #'benedict-store-verify-publication)
+          ;; Cache even without a summary: later compaction hides title notes.
+          (let ((history (benedict-store-transcript-history
+                          (benedict-store-transcript store))))
+            (when (seq-some (lambda (entry)
+                              (and (benedict-entry-note-p entry)
+                                   (benedict-entry-meta-member
+                                    entry :benedict-session-title)))
+                            history)
+              (benedict-session-put session :benedict-title
+                                    (benedict-session-history-title history))))
           (when setup (funcall setup session))
           (unless (eq store (benedict-store-for-session session))
             (signal 'benedict-store-error (list "Session writer ownership changed" session)))
